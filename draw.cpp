@@ -11,6 +11,7 @@
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include "gl.hpp"
+#include "env.hpp"
 #include "texture.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -25,6 +26,18 @@ namespace {
   constexpr size_t TRIANGLES_PER_TASK = 256;
   constexpr size_t MATERIAL_COUNT = 6;
   constexpr char const *ASSET_DIR = "assets/flight_helmet/";
+
+  // Filament defaults for the helmet sample.
+  constexpr float EXPOSURE = 1.0f / (1.2f * 32000.0f);   // f/16, 1/125s, ISO 100
+  constexpr float IBL_INTENSITY = 20000.0f;
+  constexpr float SUN_ANGULAR_RADIUS = 1.9f * 3.14159265358979f / 180.0f;
+  constexpr float SUN_HALO_SIZE = 10.0f;
+  constexpr float SUN_HALO_FALLOFF = 80.0f;
+
+  constexpr int BLOOM_LEVELS = 6;
+  constexpr int BLOOM_BASE = 384;
+  constexpr float BLOOM_STRENGTH = 0.2f;
+  constexpr float BLOOM_HIGHLIGHT = 1000.0f;
 }
 
 template<typename T>
@@ -65,10 +78,10 @@ public:
   ATTRIBUTE_IN(position, vec3);
   ATTRIBUTE_IN(normal, vec3);
   ATTRIBUTE_IN(texcoord, vec2);
-  ATTRIBUTE_IN(tangent, vec3);
+  ATTRIBUTE_IN(tangent, vec4);
   VARYING_OUT(vPosition, vec3);
   VARYING_OUT(vNormal, vec3);
-  VARYING_OUT(vTangent, vec3);
+  VARYING_OUT(vTangent, vec4);
   VARYING_OUT(vTexcoord, vec2);
 
   void
@@ -113,21 +126,247 @@ namespace {
     return vec3(c.x, c.y, c.z);
   }
 
+  inline f
+  max3(vec3 const& c) { return max(max(c.x, c.y), c.z); }
+
+  inline f
+  min3(vec3 const& c) { return min(min(c.x, c.y), c.z); }
+
   inline vec3
-  aces(vec3 color) {
-    color = color * f(0.6f);
-    vec3 result(
-      (color.x * (f(2.51f) * color.x + f(0.03f))) /
-        (color.x * (f(2.43f) * color.x + f(0.59f)) + f(0.14f)),
-      (color.y * (f(2.51f) * color.y + f(0.03f))) /
-        (color.y * (f(2.43f) * color.y + f(0.59f)) + f(0.14f)),
-      (color.z * (f(2.51f) * color.z + f(0.03f))) /
-        (color.z * (f(2.43f) * color.z + f(0.59f)) + f(0.14f)));
-    return vec3(clamp(result.x, f(0.0f), f(1.0f)),
-                clamp(result.y, f(0.0f), f(1.0f)),
-                clamp(result.z, f(0.0f), f(1.0f)));
+  vselect(f m, vec3 const& a, vec3 const& b) {
+    return vec3(select(m, a.x, b.x), select(m, a.y, b.y), select(m, a.z, b.z));
+  }
+
+  inline vec3
+  mix3(vec3 const& a, vec3 const& b, f t) { return a + (b - a) * t; }
+
+  inline vec3
+  clamp3(vec3 const& c, f lo, f hi) {
+    return vec3(clamp(c.x, lo, hi), clamp(c.y, lo, hi), clamp(c.z, lo, hi));
+  }
+
+  // Filament's gtaoMultiBounce.
+  inline vec3
+  gtao_multibounce(f v, vec3 const& albedo) {
+    vec3 a = albedo * f(2.0404f) - vec3(f(0.3324f), f(0.3324f), f(0.3324f));
+    vec3 b = vec3(f(0.6417f), f(0.6417f), f(0.6417f)) - albedo * f(4.7951f);
+    vec3 c = albedo * f(2.7552f) + vec3(f(0.6903f), f(0.6903f), f(0.6903f));
+    vec3 r = ((a * v + b) * v + c) * v;
+    return vec3(max(r.x, v), max(r.y, v), max(r.z, v));
+  }
+
+  // -------------------------------------------------------------------------
+  // colour spaces and Filament's ACES_LEGACY tone mapper
+  // -------------------------------------------------------------------------
+
+  inline vec3
+  srgb_to_rec2020(vec3 const& c) {
+    return vec3(
+      0.6275074181f*c.x + 0.3292777095f*c.y + 0.04330387124f*c.z,
+      0.06910773697f*c.x + 0.9195044313f*c.y + 0.01135908159f*c.z,
+      0.0163964798f*c.x + 0.08802434089f*c.y + 0.8955135244f*c.z);
+  }
+
+  inline vec3
+  rec2020_to_srgb(vec3 const& c) {
+    return vec3(
+      1.660213353f*c.x - 0.5875643107f*c.y - 0.07282758224f*c.z,
+      -0.1245520386f*c.x + 1.132946193f*c.y - 0.008348329956f*c.z,
+      -0.01815502653f*c.x - 0.1006047909f*c.y + 1.118831672f*c.z);
+  }
+
+  inline vec3
+  rec2020_to_ap0(vec3 const& c) {
+    return vec3(
+      0.6686802771f*c.x + 0.1518176783f*c.y + 0.177163265f*c.z,
+      0.04490008429f*c.x + 0.8621602747f*c.y + 0.1019073138f*c.z,
+      0.0f*c.x + 0.02782751702f*c.y + 1.051547103f*c.z);
+  }
+
+  inline vec3
+  ap0_to_ap1(vec3 const& c) {
+    return vec3(
+      1.4514393161f*c.x - 0.2365107469f*c.y - 0.2149285693f*c.z,
+      -0.0765537734f*c.x + 1.1762296998f*c.y - 0.0996759264f*c.z,
+      0.0083161484f*c.x - 0.0060324498f*c.y + 0.9977163014f*c.z);
+  }
+
+  inline vec3
+  ap1_to_ap0(vec3 const& c) {
+    return vec3(
+      0.6954522414f*c.x + 0.1406786965f*c.y + 0.1638690622f*c.z,
+      0.0447945634f*c.x + 0.8596711185f*c.y + 0.0955343182f*c.z,
+      -0.0055258826f*c.x + 0.0040252103f*c.y + 1.0015006723f*c.z);
+  }
+
+  inline vec3
+  ap1_to_xyz(vec3 const& c) {
+    return vec3(
+      0.6624541811f*c.x + 0.1340042065f*c.y + 0.1561876870f*c.z,
+      0.2722287168f*c.x + 0.6740817658f*c.y + 0.0536895174f*c.z,
+      -0.0055746495f*c.x + 0.0040607335f*c.y + 1.0103391003f*c.z);
+  }
+
+  inline vec3
+  xyz_to_ap1(vec3 const& c) {
+    return vec3(
+      1.6410233797f*c.x - 0.3248032942f*c.y - 0.2364246952f*c.z,
+      -0.6636628587f*c.x + 1.6153315917f*c.y + 0.0167563477f*c.z,
+      0.0117218943f*c.x - 0.0082844420f*c.y + 0.9883948585f*c.z);
+  }
+
+  inline vec3
+  ap1_to_rec2020(vec3 const& c) {
+    return vec3(
+      1.041798799f*c.x - 0.0107416297f*c.y - 0.006961940224f*c.z,
+      -0.00168308801f*c.x + 1.00035025f*c.y - 0.001408182339f*c.z,
+      -0.00521045607f*c.x - 0.02264482755f*c.y + 0.9524441128f*c.z);
+  }
+
+  inline f
+  rgb_2_saturation(vec3 const& c) {
+    f mi = min3(c), ma = max3(c);
+    return (max(ma, f(1e-5f)) - max(mi, f(1e-5f))) / max(ma, f(1e-2f));
+  }
+
+  inline f
+  rgb_2_yc(vec3 const& c) {
+    f r = c.x, g = c.y, b = c.z;
+    f chroma = sqrt(b*(b - g) + g*(g - r) + r*(r - b));
+    return (b + g + r + f(1.75f) * chroma) * f(1.0f / 3.0f);
+  }
+
+  inline f
+  sigmoid_shaper(f x) {
+    f t = max(f(1.0f) - absf(x * f(0.5f)), f(0.0f));
+    f y = f(1.0f) + signf(x) * (f(1.0f) - t * t);
+    return y * f(0.5f);
+  }
+
+  inline f
+  glow_fwd(f yc, f gain, f mid) {
+    f lo = gain;
+    f midv = gain * (mid / max(yc, f(1e-10f)) - f(0.5f));
+    f r = select(lef(yc, mid * f(2.0f / 3.0f)), lo, midv);
+    return select(gtf(yc, mid * f(2.0f)), f(0.0f), r);
+  }
+
+  inline f
+  rgb_2_hue(vec3 const& c) {
+    f r = c.x, g = c.y, b = c.z;
+    f hue = atan2f(sqrt(f(3.0f)) * (g - b), f(2.0f) * r - g - b) * f(57.29577951308232f);
+    return select(ltf(hue, f(0.0f)), hue + f(360.0f), hue);
+  }
+
+  inline f
+  center_hue(f hue) {
+    return select(gtf(hue, f(180.0f)), hue - f(360.0f), hue);
+  }
+
+  inline vec3
+  dark_surround_to_dim_surround(vec3 const& v) {
+    vec3 xyz = ap1_to_xyz(v);
+    f sum = max(xyz.x + xyz.y + xyz.z, f(1e-5f));
+    f x = xyz.x / sum;
+    f y = xyz.y / sum;
+    f Y = clamp(xyz.y, f(0.0f), f(65504.0f));
+    Y = powf(Y, f(0.9811f));
+    f a = Y / max(y, f(1e-5f));
+    vec3 o(x * a, Y, (f(1.0f) - x - y) * a);
+    return xyz_to_ap1(o);
+  }
+
+  inline vec3
+  aces_legacy(vec3 const& color) {
+    vec3 ap0 = rec2020_to_ap0(color);
+
+    f saturation = rgb_2_saturation(ap0);
+    f ycIn = rgb_2_yc(ap0);
+    f s = sigmoid_shaper((saturation - f(0.4f)) / f(0.2f));
+    f addedGlow = f(1.0f) + glow_fwd(ycIn, f(0.05f) * s, f(0.08f));
+    ap0 = ap0 * addedGlow;
+
+    f hue = rgb_2_hue(ap0);
+    f centered = center_hue(hue);
+    f hueWeight = smoothstepf(f(1.0f) - absf(f(2.0f) * centered / f(135.0f)));
+    hueWeight = hueWeight * hueWeight;
+
+    f redMod = hueWeight * saturation * (f(0.03f) - ap0.x) * f(0.18f);
+    ap0 = vec3(ap0.x + redMod, ap0.y, ap0.z);
+
+    vec3 ap1 = clamp3(ap0_to_ap1(ap0), f(0.0f), f(65504.0f));
+    f lum = dot(ap1, vec3(f(0.272229f), f(0.674082f), f(0.0536895f)));
+    ap1 = mix3(vec3(lum, lum, lum), ap1, f(0.96f));
+    ap1 = ap1 * f(1.0f / 0.6f);
+
+    vec3 rgbPost(
+      (ap1.x * (f(2.785085f) * ap1.x + f(0.107772f))) /
+        (ap1.x * (f(2.936045f) * ap1.x + f(0.887122f)) + f(0.806889f)),
+      (ap1.y * (f(2.785085f) * ap1.y + f(0.107772f))) /
+        (ap1.y * (f(2.936045f) * ap1.y + f(0.887122f)) + f(0.806889f)),
+      (ap1.z * (f(2.785085f) * ap1.z + f(0.107772f))) /
+        (ap1.z * (f(2.936045f) * ap1.z + f(0.887122f)) + f(0.806889f)));
+
+    vec3 linearCV = dark_surround_to_dim_surround(rgbPost);
+    f lum2 = dot(linearCV, vec3(f(0.272229f), f(0.674082f), f(0.0536895f)));
+    linearCV = mix3(vec3(lum2, lum2, lum2), linearCV, f(0.93f));
+    return ap1_to_rec2020(linearCV);
+  }
+
+  inline vec3
+  oetf_srgb(vec3 const& c) {
+    vec3 lo = c * f(12.92f);
+    vec3 hi = vec3(powf(c.x, f(1.0f / 2.4f)),
+                   powf(c.y, f(1.0f / 2.4f)),
+                   powf(c.z, f(1.0f / 2.4f))) * f(1.055f)
+            - vec3(f(0.055f), f(0.055f), f(0.055f));
+    return vec3(select(lef(c.x, f(0.0031308f)), lo.x, hi.x),
+                select(lef(c.y, f(0.0031308f)), lo.y, hi.y),
+                select(lef(c.z, f(0.0031308f)), lo.z, hi.z));
   }
 }
+
+template<typename T>
+class ShadowMesh {
+public:
+  MESH_SHADER(ShadowMesh, T);
+  static constexpr size_t gl_MaxVertices = 3;
+
+  UNIFORM(mvp, mat4);
+  ATTRIBUTE_IN(position, vec3);
+  VARYING_OUT(vDepth, float);
+
+  void
+  main() {
+    vec4 c0 = mvp * vec4(position[0], 1.0);
+    vec4 c1 = mvp * vec4(position[1], 1.0);
+    vec4 c2 = mvp * vec4(position[2], 1.0);
+    if (::gl::area2<T>(vec2(c0), vec2(c1), vec2(c2)) <= 0) {
+      gl_VertexCount = 0;
+      return;
+    }
+    gl_Position[0] = c0;
+    gl_Position[1] = c1;
+    gl_Position[2] = c2;
+    vDepth[0] = c0.w;
+    vDepth[1] = c1.w;
+    vDepth[2] = c2.w;
+    gl_VertexCount = 3;
+  }
+};
+
+template<typename T>
+class ShadowFragment {
+public:
+  FRAGMENT_SHADER(ShadowFragment, T);
+
+  VARYING(vDepth, f);
+
+  void
+  main() {
+    gl_FragColor = vec4(vDepth, vDepth, vDepth, f(1.0f));
+  }
+};
 
 template<typename T>
 class Fragment {
@@ -138,73 +377,106 @@ public:
   UNIFORM(normalMap, ::gl::sampler2D);
   UNIFORM(ormMap, ::gl::sampler2D);
   UNIFORM(cameraPos, vec3);
-  UNIFORM(lightDir, vec3);
-  UNIFORM(lightColor, vec3);
-  UNIFORM(skyTop, vec3);
-  UNIFORM(skyHorizon, vec3);
-  UNIFORM(skyGround, vec3);
-  UNIFORM(fillColor, vec3);
+  UNIFORM(sunDir, vec3);
+  UNIFORM(sunColor, vec3);
+  UNIFORM(sunIntensity, f);
+  UNIFORM(sunArea, vec4);
+  UNIFORM(iblLuminance, f);
+  UNIFORM(sh, ::gl::SH9);
+  UNIFORM(env, ::gl::EnvMap);
+  UNIFORM(dfg, ::gl::DfgLut);
+  UNIFORM(shadowMap, ::gl::ShadowMap);
   VARYING(vPosition, vec3);
   VARYING(vNormal, vec3);
-  VARYING(vTangent, vec3);
+  VARYING(vTangent, vec4);
   VARYING(vTexcoord, vec2);
 
   void
   main() {
-    vec4 bc = ::gl::texture(baseColor, vTexcoord);
+    vec4 bc = ::gl::lane::texture_srgb(baseColor, vTexcoord);
     vec4 nm = ::gl::texture(normalMap, vTexcoord);
     vec4 orm = ::gl::texture(ormMap, vTexcoord);
 
-    vec3 N = normalize(vNormal);
-    vec3 tangent = normalize(vTangent - N * dot(N, vTangent));
-    vec3 B = cross3(N, tangent);
-    vec3 n = normalize(tangent * (nm.x * f(2.0f) - f(1.0f))
-                     + B * (nm.y * f(2.0f) - f(1.0f))
-                     + N * nm.z);
+    // Filament: n and t are unnormalized interpolated values.
+    vec3 n = vNormal;
+    vec3 t = vec3(vTangent.x, vTangent.y, vTangent.z);
+    vec3 b = cross3(n, t) * signf(vTangent.w);
+    vec3 nmTS = vec3(nm.x * f(2.0f) - f(1.0f),
+                     nm.y * f(2.0f) - f(1.0f),
+                     nm.z);
+    vec3 N = normalize(t * nmTS.x + b * nmTS.y + n * nmTS.z);
 
     vec3 V = normalize(cameraPos - vPosition);
-    vec3 L = normalize(lightDir);
-    vec3 H = normalize(V + L);
+    f NoVraw = dot(N, V);
+    vec3 reflected = N * NoVraw * f(2.0f) - V;
+    f NoV = max(NoVraw, f(1e-4f));
 
-    f rough = ::clamp(orm.y, f(0.052f), f(1.0f));
-    f metal = orm.z;
+    vec3 base(bc.x, bc.y, bc.z);
+    vec3 one(f(1.0f), f(1.0f), f(1.0f));
+    f pr = clamp(orm.y, f(0.045f), f(1.0f));
+    f metallic = orm.z;
+    f roughness = pr * pr;
     f ao = orm.x;
 
-    vec3 albedo = vec3(bc.x, bc.y, bc.z);
-    vec3 one = vec3(f(1.0f), f(1.0f), f(1.0f));
-    vec3 F0 = mix(vec3(f(0.04f), f(0.04f), f(0.04f)), albedo, metal);
-    f NdotL = ::clamp(dot(n, L), f(0.0f), f(1.0f));
-    f NdotV = ::max(dot(n, V), f(0.003f));
-    f NdotH = ::clamp(dot(n, H), f(0.0f), f(1.0f));
-    f VdotH = ::clamp(dot(V, H), f(0.0f), f(1.0f));
+    vec3 diffuseColor = base * (one - metallic);
+    vec3 f0 = base * metallic + vec3(f(0.04f), f(0.04f), f(0.04f)) * (one - metallic);
 
-    f a = sqr(rough);
-    f a2 = sqr(a);
-    f d = NdotH * NdotH * (a2 - f(1.0f)) + f(1.0f);
-    f D = a2 / (f(3.14159265f) * d * d + f(1e-6f));
+    // ---- sun (directional light with area-light specular) ----------------
+    f LoR = dot(sunDir, reflected);
+    vec3 shalf = reflected - sunDir * LoR;
+    vec3 Larea = normalize(sunDir * sunArea.x + normalize(shalf) * sunArea.y);
+    vec3 L = vselect(ltf(LoR, sunArea.x) * gtf(sunArea.w, f(-1.0f)), Larea, reflected);
 
-    f k = (rough + f(1.0f)) * (rough + f(1.0f)) / f(8.0f);
-    f Gv = NdotV / (NdotV * (f(1.0f) - k) + k);
-    f Gl = NdotL / (NdotL * (f(1.0f) - k) + k);
-    f G = Gv * Gl;
+    f NoL = clamp(dot(N, L), f(0.0f), f(1.0f));
+    f aperture = f(1.0f) / sqrt(f(1.0f) - min(ao, f(0.9999f)));
+    f micro = clamp(NoL * aperture, f(0.0f), f(1.0f));
+    f visibility = micro * micro;
+    f vis_dbg = ::gl::shadow_visibility(shadowMap, vPosition, N);
+    visibility = visibility * vis_dbg;
+    vec3 H = normalize(V + L);
+    f NoH = clamp(dot(N, H), f(0.0f), f(1.0f));
+    f LoH = clamp(dot(L, H), f(0.0f), f(1.0f));
 
-    vec3 F = F0 + (one - F0) * pow5(f(1.0f) - VdotH);
-    vec3 spec = F * (D * G / (f(4.0f) * NdotV * NdotL + f(1e-4f)));
-    vec3 kd = (one - F) * (f(1.0f) - metal);
-    vec3 diffuse = kd * albedo / f(3.14159265f);
-    vec3 direct = (diffuse + spec) * lightColor * NdotL;
+    f oneMinusNoH2 = f(1.0f) - NoH * NoH;
+    f ah = NoH * roughness;
+    f dk = min(roughness / (oneMinusNoH2 + ah * ah), f(453.5f));
+    f D = dk * (dk * f(0.3183098861837907f));
 
-    f up = f(0.5f) + f(0.5f) * n.y;
-    vec3 env = mix(skyHorizon, skyTop, up * up);
-    env = mix(skyGround, env, ::clamp(f(0.5f) + f(2.0f) * n.y, f(0.0f), f(1.0f)));
-    f rim = f(1.0f) - ::clamp(dot(n, V), f(0.0f), f(1.0f));
-    f gloss = f(1.0f) - rough;
-    vec3 iblSpec = env * (F0 + (one - F0) * pow5(f(1.0f) - NdotV))
-                 * (f(0.25f) + f(1.5f) * gloss * gloss) * (f(0.75f) + f(0.5f) * rim);
-    vec3 iblDiffuse = albedo * env * f(0.55f) * (one - metal * f(0.7f));
-    vec3 ambient = (iblDiffuse + iblSpec) * ao + albedo * fillColor;
+    f a2 = roughness * roughness;
+    f lambdaV = NoL * sqrt((NoV - a2 * NoV) * NoV + a2);
+    f lambdaL = NoV * sqrt((NoL - a2 * NoL) * NoL + a2);
+    f Vis = f(0.5f) / max(lambdaV + lambdaL, f(7.7e-6f));
 
-    vec3 color = direct + ambient;
+    f f90s = clamp((f0.x + f0.y + f0.z) * f(16.5f), f(0.0f), f(1.0f));
+    vec3 f90v(f90s, f90s, f90s);
+    vec3 F = f0 + (f90v - f0) * pow5(f(1.0f) - LoH);
+
+    vec2 dfgv = ::gl::sample_dfg(dfg, NoV, pr);
+    vec3 energyCompensation = one + f0 * (f(1.0f) / dfgv.y - f(1.0f));
+    vec3 Fr = F * (D * Vis) * energyCompensation;
+    vec3 Fd = diffuseColor * f(0.3183098861837907f);
+    vec3 direct = (Fd + Fr) * sunColor * (NoL * visibility * sunIntensity);
+
+    // ---- image based lighting --------------------------------------------
+    vec3 dfgx(dfgv.x, dfgv.x, dfgv.x);
+    vec3 dfgy(dfgv.y, dfgv.y, dfgv.y);
+    vec3 E = dfgx + (dfgy - dfgx) * f0;
+
+    f pr4 = pr * pr * pr * pr;
+    vec3 rdir = mix3(reflected, N, pr4);
+    f lod = f(4.0f) * pr * (f(2.0f) - pr);
+    vec3 prefiltered = ::gl::sample_env(env, rdir, lod);
+    vec3 specularIBL = E * prefiltered * energyCompensation;
+
+    f specAO = clamp(powf(NoV + ao, exp2f(f(-16.0f) * roughness - f(1.0f)))
+                     - f(1.0f) + ao, f(0.0f), f(1.0f));
+    vec3 diffuseIBL = diffuseColor * ::gl::sh_irradiance(sh, N) * (one - E);
+    diffuseIBL = diffuseIBL * gtao_multibounce(ao, diffuseColor);
+    specularIBL = specularIBL * gtao_multibounce(specAO, f0);
+    specularIBL = specularIBL * iblLuminance;
+    diffuseIBL = diffuseIBL * iblLuminance;
+
+    vec3 color = direct + specularIBL + diffuseIBL;
     gl_FragColor = vec4(color, f(1.0f));
   }
 };
@@ -253,23 +525,18 @@ public:
   UNIFORM(cameraRight, vec3);
   UNIFORM(cameraUp, vec3);
   UNIFORM(cameraForward, vec3);
-  UNIFORM(skyTop, vec3);
-  UNIFORM(skyHorizon, vec3);
-  UNIFORM(skyGround, vec3);
+  UNIFORM(env, ::gl::EnvMap);
+  UNIFORM(iblLuminance, f);
   VARYING(vUv, vec2);
 
   void
   main() {
-    vec2 q = vUv * T(2) - T(1);
+    vec2 q = vUv * f(2.0f) - f(1.0f);
     vec3 d = normalize(cameraForward
-                     + cameraRight * q.x * T(0.26794919)
-                     + cameraUp * q.y * T(0.26794919));
-    f up = f(0.5f) + f(0.5f) * d.y;
-    vec3 c = mix(skyHorizon, skyTop, up * up);
-    c = mix(skyGround, c, ::clamp(f(0.5f) + f(2.0f) * d.y, f(0.0f), f(1.0f)));
-    f sun = ::max(dot(d, normalize(vec3(f(-0.3f), f(0.4f), f(-0.86f)))), f(0.0f));
-    c = c + vec3(f(1.0f), f(0.86f), f(0.7f)) * pow5(sun) * f(4.0f);
-    gl_FragColor = vec4(c * f(0.6f), f(1.0f));
+                     + cameraRight * (q.x * f(0.26794919f))
+                     + cameraUp * (q.y * f(0.26794919f)));
+    vec3 c = ::gl::sample_env_base(env, d);
+    gl_FragColor = vec4(c * iblLuminance, f(1.0f));
   }
 };
 
@@ -290,7 +557,6 @@ public:
   MESH_SHADER(PostMesh, T);
   static constexpr size_t gl_MaxVertices = 3;
 
-  
   VARYING_OUT(vUv, vec2);
 
   void
@@ -304,52 +570,128 @@ public:
   }
 };
 
+// Filament bloomDownsample2x: Castano 3x3 gaussian, threshold and fireflies.
 template<typename T>
-class BrightFragment {
+class Downsample2xFragment {
 public:
-  FRAGMENT_SHADER(BrightFragment, T);
+  FRAGMENT_SHADER(Downsample2xFragment, T);
 
   UNIFORM(source, ::gl::sampler2DFloat);
-  UNIFORM(texelSize, ::gl::lane::vec2);
+  UNIFORM(texelSize, vec2);
+  UNIFORM(threshold, f);
+  UNIFORM(fireflies, f);
+  UNIFORM(invHighlight, f);
   VARYING(vUv, vec2);
 
   void
   main() {
-    vec2 uv = vUv;
-    ::gl::lane::vec4 s = ::gl::texture(source, uv);
-    vec3 c = vec3(s.x, s.y, s.z);
-    f y = dot(c, vec3(f(0.2126f), f(0.7152f), f(0.0722f)));
-    f knee = f(0.7f);
-    f w = ::clamp((y - knee) / (f(1.0f) - knee), f(0.0f), f(1.0f));
-    gl_FragColor = vec4(c * w * w, f(1.0f));
-    (void)texelSize;
+    vec2 invSize = texelSize;
+    vec2 size(f(1.0f) / invSize.x, f(1.0f) / invSize.y);
+
+    vec2 uv = vUv * size + f(0.5f);
+    vec2 uvf(floorf(uv.x), floorf(uv.y));
+    vec2 base = (uvf - f(0.5f)) * invSize;
+    vec2 st = uv - uvf;
+    vec2 uw = vec2(f(3.0f) - f(2.0f) * st.x, f(1.0f) + f(2.0f) * st.x);
+    vec2 vw = vec2(f(3.0f) - f(2.0f) * st.y, f(1.0f) + f(2.0f) * st.y);
+    vec2 u = vec2((f(2.0f) - st.x) / uw.x - f(1.0f), st.x / uw.y + f(1.0f)) * invSize.x;
+    vec2 v = vec2((f(2.0f) - st.y) / vw.x - f(1.0f), st.y / vw.y + f(1.0f)) * invSize.y;
+
+    vec3 c0 = tex3(::gl::lane::texture_gl(source, base + vec2(u.x, v.x)));
+    vec3 c1 = tex3(::gl::lane::texture_gl(source, base + vec2(u.y, v.x)));
+    vec3 c2 = tex3(::gl::lane::texture_gl(source, base + vec2(u.x, v.y)));
+    vec3 c3 = tex3(::gl::lane::texture_gl(source, base + vec2(u.y, v.y)));
+
+    f w0 = uw.x * vw.x * f(1.0f / 16.0f);
+    f w1 = uw.y * vw.x * f(1.0f / 16.0f);
+    f w2 = uw.x * vw.y * f(1.0f / 16.0f);
+    f w3 = uw.y * vw.y * f(1.0f / 16.0f);
+
+    f ff = gtf(fireflies, f(0.0f));
+    w0 = w0 / select(ff, f(1.0f) + max3(c0), f(1.0f));
+    w1 = w1 / select(ff, f(1.0f) + max3(c1), f(1.0f));
+    w2 = w2 / select(ff, f(1.0f) + max3(c2), f(1.0f));
+    w3 = w3 / select(ff, f(1.0f) + max3(c3), f(1.0f));
+    f wsum = f(1.0f) / (w0 + w1 + w2 + w3);
+    w0 = w0 * wsum;
+    w1 = w1 * wsum;
+    w2 = w2 * wsum;
+    w3 = w3 * wsum;
+
+    vec3 c = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
+
+    f use = gtf(threshold, f(0.0f));
+    vec3 t = vec3(max(c.x - f(1.0f), f(0.0f)),
+                  max(c.y - f(1.0f), f(0.0f)),
+                  max(c.z - f(1.0f), f(0.0f)));
+    f fm = max3(t);
+    t = t * (f(1.0f) / (f(1.0f) + fm * invHighlight));
+    c = vselect(use, t, c);
+
+    gl_FragColor = vec4(c, f(1.0f));
   }
 };
 
+// Filament bloomDownsample9: 6x6 kernel in 9 bilinear taps.
 template<typename T>
-class BlurFragment {
+class Downsample9Fragment {
 public:
-  FRAGMENT_SHADER(BlurFragment, T);
+  FRAGMENT_SHADER(Downsample9Fragment, T);
 
   UNIFORM(source, ::gl::sampler2DFloat);
-  UNIFORM(texelSize, ::gl::lane::vec2);
-  UNIFORM(direction, ::gl::lane::vec2);
+  UNIFORM(texelSize, vec2);
   VARYING(vUv, vec2);
 
   void
   main() {
-    vec2 d = texelSize * direction * f(2.0f);
-    vec3 sum = vec3(f(0.0f), f(0.0f), f(0.0f));
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(-4.0f))) * f(0.051f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(-3.0f))) * f(0.091f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(-2.0f))) * f(0.118f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(-1.0f))) * f(0.142f);
-    sum = sum + tex3(::gl::texture(source, vUv)) * f(0.196f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(1.0f))) * f(0.142f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(2.0f))) * f(0.118f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(3.0f))) * f(0.091f);
-    sum = sum + tex3(::gl::texture(source, vUv + d * f(4.0f))) * f(0.051f);
-    gl_FragColor = vec4(sum, f(1.0f));
+    f o = f(1.5f + 0.261629f);
+    f wa = f(7.46602f / 32.0f);
+    f wb = f(1.0f) - wa * f(2.0f);
+    f wab = wa * wb;
+    f waa = wa * wa;
+    f wbb = wb * wb;
+
+    vec2 ts = texelSize * o;
+
+    vec3 c = tex3(::gl::lane::texture_gl(source, vUv));
+    vec3 l = tex3(::gl::lane::texture_gl(source, vUv + vec2(-ts.x, f(0.0f))));
+    vec3 r = tex3(::gl::lane::texture_gl(source, vUv + vec2( ts.x, f(0.0f))));
+    vec3 b = tex3(::gl::lane::texture_gl(source, vUv + vec2(f(0.0f), -ts.y)));
+    vec3 t = tex3(::gl::lane::texture_gl(source, vUv + vec2(f(0.0f),  ts.y)));
+    vec3 lb = tex3(::gl::lane::texture_gl(source, vUv + vec2(-ts.x, -ts.y)));
+    vec3 rb = tex3(::gl::lane::texture_gl(source, vUv + vec2( ts.x, -ts.y)));
+    vec3 lt = tex3(::gl::lane::texture_gl(source, vUv + vec2(-ts.x,  ts.y)));
+    vec3 rt = tex3(::gl::lane::texture_gl(source, vUv + vec2( ts.x,  ts.y)));
+
+    vec3 out = c * wbb
+             + (l + r + b + t) * wab
+             + (lb + rb + lt + rt) * waa;
+    gl_FragColor = vec4(out, f(1.0f));
+  }
+};
+
+// Filament bloomUpsample (LOW quality): 4-tap box, one/one into the finer level.
+template<typename T>
+class UpsampleFragment {
+public:
+  FRAGMENT_SHADER(UpsampleFragment, T);
+
+  UNIFORM(source, ::gl::sampler2DFloat);
+  UNIFORM(base, ::gl::sampler2DFloat);
+  UNIFORM(resolution, vec4);
+  VARYING(vUv, vec2);
+
+  void
+  main() {
+    f hx = resolution.z * f(0.5f);
+    f hy = resolution.w * f(0.5f);
+
+    vec3 c = tex3(::gl::lane::texture_gl_nearest(base, vUv));
+    c = c + tex3(::gl::lane::texture_gl(source, vUv + vec2(-hx, -hy))) * f(0.25f);
+    c = c + tex3(::gl::lane::texture_gl(source, vUv + vec2( hx, -hy))) * f(0.25f);
+    c = c + tex3(::gl::lane::texture_gl(source, vUv + vec2( hx,  hy))) * f(0.25f);
+    c = c + tex3(::gl::lane::texture_gl(source, vUv + vec2(-hx,  hy))) * f(0.25f);
+    gl_FragColor = vec4(c, f(1.0f));
   }
 };
 
@@ -360,22 +702,30 @@ public:
 
   UNIFORM(source, ::gl::sampler2DFloat);
   UNIFORM(bloom, ::gl::sampler2DFloat);
-  UNIFORM(texelSize, ::gl::lane::vec2);
+  UNIFORM(bloomStrength, f);
+  UNIFORM(vignetteParams, vec4);
   VARYING(vUv, vec2);
 
   void
   main() {
-    ::gl::lane::vec4 s = ::gl::texture(source, vUv);
-    ::gl::lane::vec4 b = ::gl::texture(bloom, vUv);
-    vec3 c = vec3(s.x, s.y, s.z);
-    vec2 q = (vUv - vec2(f(0.5f), f(0.5f))) * vec2(f(2.0f), f(2.0f));
-    f r2 = dot(q, q);
-    f vignette = ::clamp(f(1.0f) - f(0.25f) * r2 * r2, f(0.0f), f(1.0f));
-    vec3 bloomColor = vec3(b.x, b.y, b.z);
-    c = c + bloomColor * f(0.2f);
-    c = c * vignette;
-    gl_FragColor = vec4(aces(c * f(0.85f)), f(1.0f));
-    (void)texelSize;
+    vec3 c = tex3(::gl::lane::texture_gl(source, vUv));
+    vec3 bl = tex3(::gl::lane::texture_gl(bloom, vUv));
+    c = bl * bloomStrength + c;
+
+    // Filament inline_vignette.fs
+    vec2 d = vec2(absf(vUv.x - f(0.5f)), absf(vUv.y - f(0.5f))) * vignetteParams.x;
+    d.x = d.x * vignetteParams.z;
+    f amount = powf(clamp(f(1.0f) - dot(d, d), f(0.0f), f(1.0f)),
+                    vignetteParams.w * f(5.0f));
+    c = c * amount;
+    // Filament colour grading chain for ACES_LEGACY.
+    c = srgb_to_rec2020(c);
+    c = aces_legacy(c);
+    c = rec2020_to_srgb(c);
+    c = clamp3(c, f(0.0f), f(1.0f));
+    c = oetf_srgb(c);
+
+    gl_FragColor = vec4(c, f(1.0f));
   }
 };
 
@@ -383,11 +733,14 @@ namespace {
   using T = float;
   using vec3 = ::glm::vec<3,T>;
   using vec2 = ::glm::vec<2,T>;
+  using vec4 = ::glm::vec<4,T>;
   using mat4 = ::glm::mat<4,4,T>;
+  using ShadowProgram = ::gl::Link<T, Task, ShadowMesh, ShadowFragment>;
   using Program = ::gl::Link<T, Task, Mesh, Fragment>;
   using SkyProgram = ::gl::Link<T, SkyTask, SkyMesh, SkyFragment>;
-  using BrightProgram = ::gl::Link<T, PostTask, PostMesh, BrightFragment>;
-  using BlurProgram = ::gl::Link<T, PostTask, PostMesh, BlurFragment>;
+  using Down2Program = ::gl::Link<T, PostTask, PostMesh, Downsample2xFragment>;
+  using Down9Program = ::gl::Link<T, PostTask, PostMesh, Downsample9Fragment>;
+  using UpProgram = ::gl::Link<T, PostTask, PostMesh, UpsampleFragment>;
   using CompositeProgram = ::gl::Link<T, PostTask, PostMesh, CompositeFragment>;
 
   struct TextureSet {
@@ -403,16 +756,28 @@ namespace {
   };
 
   struct Scene {
-    std::vector<vec3> position, normal, tangent;
+    std::vector<vec3> position, normal;
+    std::vector<vec4> tangent;
     std::vector<vec2> texcoord;
     std::vector<std::vector<vec3>> bounds_min, bounds_max;
     std::vector<MaterialRange> ranges;
     std::vector<Program> programs;
+    std::vector<ShadowProgram> shadowPrograms;
     SkyProgram skyProgram;
     mat4 mvp;
-    ::gl::lane::vec3 cameraPos, lightDir, lightColor;
+    ::gl::lane::vec3 cameraPos;
     ::gl::lane::vec3 cameraRight, cameraUp, cameraForward;
-    ::gl::lane::vec3 skyTop, skyHorizon, skyGround, fillColor;
+    ::gl::lane::vec3 sunDir, sunColor;
+    ::gl::lane::f sunIntensity;
+    ::gl::lane::vec4 sunArea;
+    ::gl::lane::f iblLuminance;
+    ::gl::EnvMap env, skybox;
+    ::gl::SH9 sh;
+    ::gl::DfgLut dfg;
+    ::gl::ShadowMap shadow;
+    ::std::vector<float> shadow_pixels;
+    ::std::vector<unsigned char> shadow_dummy;
+    mat4 lightVP;
     TextureSet textures[MATERIAL_COUNT];
     vec3 center, eye, up;
     T radius;
@@ -422,8 +787,8 @@ namespace {
 
     void drag(float x) {
       std::lock_guard<std::mutex> lock(mutex);
-    azimuth += (x - last_x) * 0.01f;
-    last_x = x;
+      azimuth += (x - last_x) * 0.01f;
+      last_x = x;
     }
 
     void start_drag(float x) {
@@ -431,30 +796,52 @@ namespace {
       last_x = x;
     }
 
-    ::std::vector<float> hdr_color, bright_color, blur_a, blur_b;
-    ::gl::sampler2DFloat sceneSampler, brightSampler, blurSamplerA, blurSamplerB;
-    ::gl::lane::vec2 texelSize, blurDirH, blurDirV;
+    ::std::vector<float> hdr_color;
+    ::std::vector<float> bloom_data[BLOOM_LEVELS];
+    ::gl::sampler2DFloat sceneSampler;
+    ::gl::sampler2DFloat bloomSamplers[BLOOM_LEVELS];
+    ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
+    int bloom_w[BLOOM_LEVELS], bloom_h[BLOOM_LEVELS];
+    ::gl::lane::vec2 sceneTexel;
+    ::gl::lane::vec4 bloomResolution;
+    ::gl::lane::vec4 vignetteParams;
+    ::gl::lane::f bloomStrength;
+    ::gl::lane::f bloomThreshold, bloomFireflies, bloomInvHighlight;
 
     explicit Scene(char const*)
       :
-        hdr_color(width * height * 4),
-        bright_color(width * height * 4),
-        blur_a(width * height * 4),
-        blur_b(width * height * 4),
-        sceneSampler({hdr_color.data(), width, height}),
-        brightSampler({bright_color.data(), width, height}),
-        blurSamplerA({blur_a.data(), width, height}),
-        blurSamplerB({blur_b.data(), width, height}),
         skyProgram(3, 1),
-        texelSize(::gl::lane::f(1.0f / float(width)), ::gl::lane::f(1.0f / float(height))),
-        blurDirH(::gl::lane::f(1.0f), ::gl::lane::f(0.0f)),
-        blurDirV(::gl::lane::f(0.0f), ::gl::lane::f(1.0f)) {
+        bloomStrength(::gl::lane::f(BLOOM_STRENGTH / float(BLOOM_LEVELS))),
+        bloomThreshold(::gl::lane::f(1.0f)),
+        bloomFireflies(::gl::lane::f(1.0f)),
+        bloomInvHighlight(::gl::lane::f(1.0f / BLOOM_HIGHLIGHT)) {
+
+      hdr_color.assign(width * height * 4, 0.0f);
+      sceneSampler = {hdr_color.data(), width, height};
+      sceneTexel = ::gl::lane::vec2(::gl::lane::f(1.0f / float(width)),
+                                    ::gl::lane::f(1.0f / float(height)));
+
+      for (int l=0; l<BLOOM_LEVELS; ++l) {
+        bloom_w[l] = ::std::max(1, BLOOM_BASE >> l);
+        bloom_h[l] = ::std::max(1, BLOOM_BASE >> l);
+        bloom_data[l].assign(::std::size_t(bloom_w[l]) * bloom_h[l] * 4, 0.0f);
+        bloomSamplers[l] = {bloom_data[l].data(), ::std::size_t(bloom_w[l]),
+                            ::std::size_t(bloom_h[l])};
+        bloomTexel[l] = ::gl::lane::vec2(::gl::lane::f(1.0f / float(bloom_w[l])),
+                                         ::gl::lane::f(1.0f / float(bloom_h[l])));
+      }
+
+      // Filament sample: midPoint 0.8, roundness 0.5, feather 0.5 -> 0.57, 1, 1, 0.5
+      vignetteParams = ::gl::lane::vec4(::gl::lane::f(0.57f), ::gl::lane::f(1.0f),
+                                        ::gl::lane::f(1.0f), ::gl::lane::f(0.5f));
+
       std::string dir = ASSET_DIR;
       std::ifstream in(dir + "helmet.bin", std::ios::binary);
       if (!in) throw std::runtime_error("cannot open helmet.bin");
       uint32_t nv, ni;
       in.read((char*)&nv, 4); in.read((char*)&ni, 4);
-      std::vector<vec3> srcP(nv), srcN(nv), srcTan(nv);
+      std::vector<vec3> srcP(nv), srcN(nv);
+      std::vector<vec4> srcTan(nv);
       std::vector<vec2> srcUV(nv);
       std::vector<int> srcMaterial(nv);
       float v[13];
@@ -463,14 +850,15 @@ namespace {
         srcP[i] = vec3(v[0],v[1],v[2]);
         srcN[i] = vec3(v[3],v[4],v[5]);
         srcUV[i] = vec2(v[6],v[7]);
-        srcTan[i] = vec3(v[8],v[9],v[10]);
+        srcTan[i] = vec4(v[8],v[9],v[10],v[11]);
         srcMaterial[i] = int(v[12] + 0.5f);
       }
       std::vector<uint32_t> index(ni);
       in.read((char*)index.data(), ni * 4);
 
       struct Vertex {
-        vec3 position, normal, tangent;
+        vec3 position, normal;
+        vec4 tangent;
         vec2 texcoord;
         int material;
       };
@@ -484,12 +872,28 @@ namespace {
         int m = src[index[i]].material;
         if (m < 0 || m >= int(MATERIAL_COUNT))
           m = 0;
-        for (uint32_t k=0; k<3; ++k)
-          grouped[m].push_back(src[index[i+k]]);
+        Vertex const &a = src[index[i+0]];
+        Vertex const &b = src[index[i+1]];
+        Vertex const &c = src[index[i+2]];
+        grouped[m].push_back(a);
+        grouped[m].push_back(b);
+        grouped[m].push_back(c);
+
+        // HoseMat is double sided: add the reversed triangle with flipped
+        // normal and tangent (matches Filament's back-face TBN flip).
+        if (m == 0) {
+          Vertex a2 = a, b2 = b, c2 = c;
+          for (Vertex *vv : {&a2, &b2, &c2}) {
+            vv->normal = -vv->normal;
+            vv->tangent = vec4(-vv->tangent.x, -vv->tangent.y,
+                               -vv->tangent.z, -vv->tangent.w);
+          }
+          grouped[m].push_back(a2);
+          grouped[m].push_back(c2);
+          grouped[m].push_back(b2);
+        }
       }
 
-      position.reserve(ni); normal.reserve(ni); tangent.reserve(ni);
-      texcoord.reserve(ni);
       ranges.resize(MATERIAL_COUNT);
       for (size_t m=0; m<MATERIAL_COUNT; ++m) {
         auto& g = grouped[m];
@@ -556,6 +960,52 @@ namespace {
         }
       }
 
+      // Environment: Filament default_env, rotated 180 degrees around Y
+      // (the rotation is baked into the equirectangular conversion).
+      std::string envDir = dir + "env/";
+      env = ::gl::load_env((envDir + "default_env_ibl.ktx").c_str());
+      skybox = ::gl::load_env((envDir + "default_env_skybox.ktx").c_str());
+      sh = ::gl::load_sh9((envDir + "default_env_ibl.ktx").c_str());
+      ::gl::bake_dfg(dfg, 128, 1024);
+
+      iblLuminance = ::gl::lane::f(IBL_INTENSITY * EXPOSURE);
+
+      // Sun direction and intensity estimated from the unrotated SH,
+      // exactly like Filament's IndirectLight.
+      glm::vec3 sc[9];
+      for (int i=0; i<9; ++i)
+        sc[i] = glm::vec3(sh.plain[i*3+0], sh.plain[i*3+1], sh.plain[i*3+2]);
+      glm::vec3 wr = 0.2126f * sc[3] + 0.7152f * sc[1] + 0.0722f * sc[2];
+      glm::vec3 dirEstimate = -glm::normalize(wr);
+      glm::vec3 toLight = -dirEstimate;
+      float Ld[9] = {1.0f, toLight.y, toLight.z, toLight.x,
+                     toLight.y * toLight.x, toLight.y * toLight.z,
+                     3.0f * toLight.z * toLight.z - 1.0f,
+                     toLight.z * toLight.x,
+                     toLight.x * toLight.x - toLight.y * toLight.y};
+      glm::vec3 LdDotLe(0.0f);
+      for (int i=0; i<9; ++i)
+        LdDotLe += Ld[i] * sc[i];
+      LdDotLe *= 3.14159265358979f;
+      LdDotLe = glm::max(LdDotLe, glm::vec3(0.0f));
+      float sunEstIntensity = glm::max(LdDotLe.x, glm::max(LdDotLe.y, LdDotLe.z));
+      glm::vec3 sunEstColor = LdDotLe / sunEstIntensity;
+
+      sunDir = ::gl::lane::vec3(::gl::lane::f(toLight.x), ::gl::lane::f(toLight.y),
+                                ::gl::lane::f(toLight.z));
+      sunColor = ::gl::lane::vec3(::gl::lane::f(sunEstColor.x), ::gl::lane::f(sunEstColor.y),
+                                  ::gl::lane::f(sunEstColor.z));
+      sunIntensity = ::gl::lane::f(sunEstIntensity * IBL_INTENSITY * EXPOSURE);
+
+      float cosR = ::std::cos(SUN_ANGULAR_RADIUS);
+      float sinR = ::std::sin(SUN_ANGULAR_RADIUS);
+      float halo = ::std::min(SUN_ANGULAR_RADIUS * SUN_HALO_SIZE, 1.5707963f);
+      sunArea = ::gl::lane::vec4(
+        ::gl::lane::f(cosR),
+        ::gl::lane::f(sinR),
+        ::gl::lane::f(1.0f / -::std::max(1e-5f, cosR - ::std::cos(halo))),
+        ::gl::lane::f(SUN_HALO_FALLOFF));
+
       vec3 lo = position.front(), hi = lo;
       for (auto const& p : position)
         for (size_t i=0; i<3; ++i) { lo[i]=::std::min(lo[i],p[i]); hi[i]=::std::max(hi[i],p[i]); }
@@ -563,25 +1013,21 @@ namespace {
       radius = length(hi-lo) * T(0.5);
       up = vec3(0.0f, 1.0f, 0.0f);
 
-      lightDir = ::gl::lane::normalize(::gl::lane::vec3(T(-0.4f), T(0.7f), T(0.6f)));
-      lightColor = ::gl::lane::vec3(T(3.2f), T(3.0f), T(2.7f));
-      skyTop = ::gl::lane::vec3(T(0.16f), T(0.28f), T(0.48f));
-      skyHorizon = ::gl::lane::vec3(T(0.58f), T(0.61f), T(0.66f));
-      skyGround = ::gl::lane::vec3(T(0.12f), T(0.13f), T(0.16f));
-      fillColor = ::gl::lane::vec3(T(0.22f), T(0.24f), T(0.28f));
-
       for (size_t m=0; m<MATERIAL_COUNT; ++m) {
         if (ranges[m].count == 0)
           continue;
         Program& prog = programs[m];
         prog.uniform.set("mvp", &mvp);
         prog.uniform.set("cameraPos", &cameraPos);
-        prog.uniform.set("lightDir", &lightDir);
-        prog.uniform.set("lightColor", &lightColor);
-        prog.uniform.set("skyTop", &skyTop);
-        prog.uniform.set("skyHorizon", &skyHorizon);
-        prog.uniform.set("skyGround", &skyGround);
-        prog.uniform.set("fillColor", &fillColor);
+        prog.uniform.set("sunDir", &sunDir);
+        prog.uniform.set("sunColor", &sunColor);
+        prog.uniform.set("sunIntensity", &sunIntensity);
+        prog.uniform.set("sunArea", &sunArea);
+        prog.uniform.set("iblLuminance", &iblLuminance);
+        prog.uniform.set("sh", &sh);
+        prog.uniform.set("env", &env);
+        prog.uniform.set("dfg", &dfg);
+        prog.uniform.set("shadowMap", &shadow);
         prog.uniform.set("baseColor", &textures[m].base);
         prog.uniform.set("normalMap", &textures[m].normal);
         prog.uniform.set("ormMap", &textures[m].orm);
@@ -594,8 +1040,53 @@ namespace {
         prog.mesh_attribute.set("tangent", tangent.data() + offset);
       }
 
-      update_camera();
+      // ---- sun shadow map (light and model are static: render once) -------
+      {
+        constexpr int SHADOW_SIZE = 1024;
+        vec3 L = ::glm::normalize(toLight);
+        T dist = radius * T(3.0f);
+        vec3 lightPos = center + L * dist;
+        mat4 lightView = ::glm::lookAt(lightPos, center, vec3(T(0), T(1), T(0)));
+        T fov = T(2) * ::std::atan(radius * T(1.3f) / dist);
+        mat4 lightProj = ::glm::perspective(fov, T(1.0),
+                                            dist - radius * T(2),
+                                            dist + radius * T(2));
+        lightVP = lightProj * lightView;
+        shadow.lightVP = lightVP;
+        shadow.size = SHADOW_SIZE;
+        shadow.texelWorld = (T(2) * radius * T(1.3f)) / T(SHADOW_SIZE);
+        shadow.constantBias = T(0.001f);
+        shadow.normalBias = T(1.0f);
 
+        shadowPrograms.reserve(MATERIAL_COUNT);
+        for (size_t m=0; m<MATERIAL_COUNT; ++m) {
+          shadowPrograms.emplace_back(ranges[m].count, ranges[m].tasks);
+          ShadowProgram& sp = shadowPrograms.back();
+          sp.uniform.set("mvp", &lightVP);
+          sp.task_attribute.set("bounds_min", bounds_min[m].data());
+          sp.task_attribute.set("bounds_max", bounds_max[m].data());
+          sp.mesh_attribute.set("position", position.data() + ranges[m].begin);
+        }
+
+        std::size_t pixels = std::size_t(SHADOW_SIZE) * SHADOW_SIZE;
+        shadow_pixels.assign(pixels * 4, 1e30f);
+        shadow_dummy.assign(pixels * 4, 0);
+        ::gl::Context shadow_context(SHADOW_SIZE, SHADOW_SIZE,
+                                     (unsigned char (*)[4])shadow_dummy.data(),
+                                     (float (*)[4])shadow_pixels.data());
+        for (size_t m=0; m<MATERIAL_COUNT; ++m)
+          if (ranges[m].count)
+            shadow_context.draw(shadowPrograms[m], TRIANGLES_PER_TASK);
+        shadow.data = shadow_pixels.data();
+      }
+
+      skyProgram.uniform.set("cameraRight", &cameraRight);
+      skyProgram.uniform.set("cameraUp", &cameraUp);
+      skyProgram.uniform.set("cameraForward", &cameraForward);
+      skyProgram.uniform.set("env", &skybox);
+      skyProgram.uniform.set("iblLuminance", &iblLuminance);
+
+      update_camera();
     }
 
     void update_camera() {
@@ -624,42 +1115,67 @@ namespace {
         std::lock_guard<std::mutex> lock(mutex);
         update_camera();
       }
+
       ::std::fill(hdr_color.begin(), hdr_color.end(), 0.0f);
+      {
+        // Sky first, in its own depth buffer so it never occludes geometry.
+        ::gl::Context sky_context(width, height, buffer, (float (*)[4])hdr_color.data());
+        sky_context.draw(skyProgram, 1);
+      }
       ::gl::Context context(width, height, buffer, (float (*)[4])hdr_color.data());
       for (size_t m=0; m<MATERIAL_COUNT; ++m)
         if (ranges[m].count)
           context.draw(programs[m], TRIANGLES_PER_TASK);
 
-      static BrightProgram bright(3, 1);
-      static BlurProgram blur_h(3, 1), blur_v(3, 1);
+      static Down2Program down2(3, 1);
+      static Down9Program down9(3, 1);
+      static UpProgram up(3, 1);
       static CompositeProgram composite(3, 1);
       static bool bound = false;
       if (!bound) {
-        bright.uniform.set("source", &sceneSampler);
-        bright.uniform.set("texelSize", &texelSize);
-        blur_h.uniform.set("source", &brightSampler);
-        blur_h.uniform.set("texelSize", &texelSize);
-        blur_h.uniform.set("direction", &blurDirH);
-        blur_v.uniform.set("source", &blurSamplerA);
-        blur_v.uniform.set("texelSize", &texelSize);
-        blur_v.uniform.set("direction", &blurDirV);
+        down2.uniform.set("source", &sceneSampler);
+        down2.uniform.set("texelSize", &sceneTexel);
+        down2.uniform.set("threshold", &bloomThreshold);
+        down2.uniform.set("fireflies", &bloomFireflies);
+        down2.uniform.set("invHighlight", &bloomInvHighlight);
         composite.uniform.set("source", &sceneSampler);
-        composite.uniform.set("bloom", &blurSamplerB);
-        composite.uniform.set("texelSize", &texelSize);
+        composite.uniform.set("bloom", &bloomSamplers[0]);
+        composite.uniform.set("bloomStrength", &bloomStrength);
+        composite.uniform.set("vignetteParams", &vignetteParams);
         bound = true;
       }
 
-      ::std::fill(bright_color.begin(), bright_color.end(), 0.0f);
-      ::gl::Context bright_context(width, height, buffer, (float (*)[4])bright_color.data());
-      bright_context.draw(bright, 1);
+      // level 0: 512 -> 384 (threshold + fireflies)
+      ::std::fill(bloom_data[0].begin(), bloom_data[0].end(), 0.0f);
+      {
+        ::gl::Context c(bloom_w[0], bloom_h[0], buffer,
+                        (float (*)[4])bloom_data[0].data());
+        c.draw(down2, 1);
+      }
 
-      ::std::fill(blur_a.begin(), blur_a.end(), 0.0f);
-      ::gl::Context blur_context_h(width, height, buffer, (float (*)[4])blur_a.data());
-      blur_context_h.draw(blur_h, 1);
+      // levels 1..5: 9-tap downsample
+      for (int l=1; l<BLOOM_LEVELS; ++l) {
+        ::std::fill(bloom_data[l].begin(), bloom_data[l].end(), 0.0f);
+        down9.uniform.set("source", &bloomSamplers[l-1]);
+        down9.uniform.set("texelSize", &bloomTexel[l-1]);
+        ::gl::Context c(bloom_w[l], bloom_h[l], buffer,
+                        (float (*)[4])bloom_data[l].data());
+        c.draw(down9, 1);
+      }
 
-      ::std::fill(blur_b.begin(), blur_b.end(), 0.0f);
-      ::gl::Context blur_context_v(width, height, buffer, (float (*)[4])blur_b.data());
-      blur_context_v.draw(blur_v, 1);
+      // upsample: additive 4-tap from level l into level l-1
+      for (int l=BLOOM_LEVELS-1; l>=1; --l) {
+        up.uniform.set("source", &bloomSamplers[l]);
+        up.uniform.set("base", &bloomSamplers[l-1]);
+        bloomResolution = ::gl::lane::vec4(
+          ::gl::lane::f(0.0f), ::gl::lane::f(0.0f),
+          ::gl::lane::f(1.0f / float(bloom_w[l-1])),
+          ::gl::lane::f(1.0f / float(bloom_h[l-1])));
+        up.uniform.set("resolution", &bloomResolution);
+        ::gl::Context c(bloom_w[l-1], bloom_h[l-1], buffer,
+                        (float (*)[4])bloom_data[l-1].data());
+        c.draw(up, 1);
+      }
 
       ::gl::Context composite_context(width, height, buffer);
       composite_context.draw(composite, 1);

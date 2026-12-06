@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
   for (size_t y=0; y<height; ++y)
     for (size_t x=0;x<width;++x) {
       unsigned char* p = &buffer[(y*width+x)*4];
-      fwrite(p, 1, 3, f);
+      // buffer is 0x00RRGGBB little-endian: byte 0 is blue.
+      unsigned char rgb[3] = {p[2], p[1], p[0]};
+      fwrite(rgb, 1, 3, f);
     }
   fclose(f);
   ::std::sort(times.begin(), times.end());
