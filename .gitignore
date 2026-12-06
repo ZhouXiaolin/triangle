@@ -3,3 +3,5 @@
 *.elf
 triangle
 demo
+build_win/
+assets/

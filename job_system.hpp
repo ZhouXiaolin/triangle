@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -27,6 +28,11 @@ public:
       threads = ::std::thread::hardware_concurrency();
     if (threads == 0)
       threads = 1;
+    if (char const* s = ::std::getenv("TRIANGLE_THREADS")) {
+      unsigned v = ::std::strtoul(s, nullptr, 10);
+      if (v >= 1)
+        threads = v;
+    }
     if (threads > max_threads)
       threads = max_threads;
 
