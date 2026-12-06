@@ -8,6 +8,7 @@
 
 namespace gl {
   using sampler2D = ::gl::lane::sampler2D;
+  using sampler2DFloat = ::gl::lane::sampler2DFloat;
 
   inline
   void
@@ -96,6 +97,12 @@ namespace gl {
     if (!s.data)
       return ::gl::lane::vec<4>(1.0f, 1.0f, 1.0f, 1.0f);
 
+    return ::gl::lane::texture(s, uv);
+  }
+
+  inline
+  ::gl::lane::vec<4>
+  texture(sampler2DFloat const& s, ::gl::lane::vec<2> const& uv) {
     return ::gl::lane::texture(s, uv);
   }
 }

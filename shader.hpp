@@ -195,7 +195,7 @@ namespace gl {
     template<typename... F>
     struct BINDING_DATA<LIST<F...>> {
       using FIELDS = LIST<F...>;
-      void *ptr[sizeof...(F)];
+      void *ptr[sizeof...(F)]{};
 
       template<typename T>
       inline
@@ -322,7 +322,7 @@ namespace gl {
 
     template<typename Program, typename... M>
     struct INTERPOLATION {
-      alignas(::std::max_align_t) char buf[(0 + ... + sizeof(typename M::TYPE))];
+      alignas(::gl::lane::vec<4>) char buf[(0 + ... + sizeof(typename M::TYPE))];
 
       INTERPOLATION(typename Program::vec3 const& P, decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
         char *p = buf;

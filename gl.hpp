@@ -60,12 +60,13 @@ namespace gl {
 
     const ::std::size_t width, height;
     unsigned char (*buffer)[4];
+    float (*hdr_buffer)[4] = nullptr;
     ::std::vector<float> depth;
     ::std::vector<::std::vector<::std::size_t>> local_bins;
     ::std::size_t const tiles_x, tiles_y, slices;
 
-    Context(::std::size_t width, ::std::size_t height, unsigned char (*buffer)[4])
-      : width(width), height(height), buffer(buffer), depth(width*height, 0.0f),
+    Context(::std::size_t width, ::std::size_t height, unsigned char (*buffer)[4], float (*hdr_buffer)[4] = nullptr)
+      : width(width), height(height), buffer(buffer), hdr_buffer(hdr_buffer), depth(width*height, 0.0f),
         tiles_x((width + tile_size - 1) / tile_size), tiles_y((height + tile_size - 1) / tile_size),
         slices(job_system().threads() + 1) {
       local_bins.resize(slices * tiles_x * tiles_y);
@@ -74,8 +75,6 @@ namespace gl {
     template<program P>
     void
     draw(P& p, ::std::size_t triangles_per_task) {
-      ::std::fill(depth.begin(), depth.end(), 0.0f);
-
       parallel_for(p.tasks, [&p,this](::std::size_t i) {
         run_task(p, i);
       }, 8);
@@ -369,11 +368,19 @@ namespace gl {
                     continue;
 
                   int x1p = x + (l & 1), y1p = y + (l >> 1);
-                  unsigned char (&xrgb)[4] = context.buffer[(context.height-1-y1p)*context.width+x1p];
-                  xrgb[0] = cb[l] * 255;
-                  xrgb[1] = cg[l] * 255;
-                  xrgb[2] = cr[l] * 255;
-                  xrgb[3] = ca[l] * 255;
+                  if (context.hdr_buffer) {
+                    float (&rgba)[4] = context.hdr_buffer[(context.height-1-y1p)*context.width+x1p];
+                    rgba[0] = cr[l];
+                    rgba[1] = cg[l];
+                    rgba[2] = cb[l];
+                    rgba[3] = ca[l];
+                  } else {
+                    unsigned char (&xrgb)[4] = context.buffer[(context.height-1-y1p)*context.width+x1p];
+                    xrgb[0] = cb[l] * 255;
+                    xrgb[1] = cg[l] * 255;
+                    xrgb[2] = cr[l] * 255;
+                    xrgb[3] = ca[l] * 255;
+                  }
                 }
               }
 

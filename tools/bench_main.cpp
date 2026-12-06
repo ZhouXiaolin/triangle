@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
   // Save last frame as PNG via PPM
   FILE* f = fopen("F:/triangle/build_win/frame.ppm", "wb");
   fprintf(f, "P6\n%zu %zu\n255\n", width, height);
-  for (size_t y=height; y-->0;)
+  for (size_t y=0; y<height; ++y)
     for (size_t x=0;x<width;++x) {
       unsigned char* p = &buffer[(y*width+x)*4];
       fwrite(p, 1, 3, f);

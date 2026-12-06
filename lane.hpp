@@ -275,6 +275,11 @@ struct sampler2D {
   int levels = 0;
 };
 
+struct sampler2DFloat {
+  float const *data;
+  ::std::size_t width, height;
+};
+
 inline vec<4>
 texture(sampler2D const& s, vec<2> const& uv) {
   float u[4], v[4];
@@ -320,6 +325,48 @@ texture(sampler2D const& s, vec<2> const& uv) {
       unsigned char const *p = data + (::std::size_t(ty) * width + ::std::size_t(tx)) * 4;
       for (int k=0; k<4; ++k)
         dst[k] = float(p[k]) / 255.0f;
+    };
+
+    float a[4], b[4], c[4], d[4];
+    texel(x0, y0, a);
+    texel(x1, y0, b);
+    texel(x0, y1, c);
+    texel(x1, y1, d);
+
+    for (int k=0; k<4; ++k) {
+      float top = a[k] + (b[k] - a[k]) * fx;
+      float bottom = c[k] + (d[k] - c[k]) * fx;
+      out[k][i] = top + (bottom - top) * fy;
+    }
+  }
+
+  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
+                f(out[1][0], out[1][1], out[1][2], out[1][3]),
+                f(out[2][0], out[2][1], out[2][2], out[2][3]),
+                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+}
+
+inline vec<4>
+texture(sampler2DFloat const& s, vec<2> const& uv) {
+  float u[4], v[4];
+  uv.x.store(u);
+  uv.y.store(v);
+
+  float out[4][4];
+
+  for (int i=0; i<4; ++i) {
+    float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(s.width - 1);
+    float y = (1.0f - ::std::min(::std::max(v[i], 0.0f), 1.0f)) * float(s.height - 1);
+
+    int x0 = int(x), y0 = int(y);
+    int x1 = ::std::min(x0 + 1, int(s.width) - 1);
+    int y1 = ::std::min(y0 + 1, int(s.height) - 1);
+    float fx = x - float(x0), fy = y - float(y0);
+
+    auto texel = [&](int tx, int ty, float *dst) {
+      float const *p = s.data + (::std::size_t(ty) * s.width + ::std::size_t(tx)) * 4;
+      for (int k=0; k<4; ++k)
+        dst[k] = p[k];
     };
 
     float a[4], b[4], c[4], d[4];
