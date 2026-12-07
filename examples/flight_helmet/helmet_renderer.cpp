@@ -809,6 +809,7 @@ struct Renderer::Impl {
 
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
+    ::gl::Context context;
     ::gl::Sampler2DFloat sceneSampler;
     ::gl::Sampler2DFloat bloomSamplers[BLOOM_LEVELS];
     ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
@@ -1136,16 +1137,24 @@ struct Renderer::Impl {
         update_camera();
       }
 
-      ::std::fill(hdr_color.begin(), hdr_color.end(), 0.0f);
-      {
-        // Sky first, in its own depth buffer so it never occludes geometry.
-        ::gl::Context sky_context(width, height, buffer, (float (*)[4])hdr_color.data());
-        sky_context.draw(skyProgram, 1);
-      }
-      ::gl::Context context(width, height, buffer, (float (*)[4])hdr_color.data());
+      // The sky pass and every post pass cover their target completely, so
+      // no buffer clear is needed.
+
+      constexpr ::gl::PipelineState no_depth {
+        ::gl::Cull::None, false, false
+      };
+      constexpr ::gl::PipelineState geometry {
+        ::gl::Cull::Back, true, true
+      };
+
+      // Sky first. It writes no depth, so it never occludes geometry.
+      context.set_target(width, height, buffer, (float (*)[4])hdr_color.data());
+      context.draw_fullscreen(skyProgram, no_depth);
+
+      context.clear_depth();
       for (size_t m=0; m<MATERIAL_COUNT; ++m)
         if (ranges[m].count)
-          context.draw(programs[m], TRIANGLES_PER_TASK);
+          context.draw(programs[m], TRIANGLES_PER_TASK, geometry);
 
       if (!post_bound) {
         down2.uniform.set("source", &sceneSampler);
@@ -1161,21 +1170,17 @@ struct Renderer::Impl {
       }
 
       // level 0: 512 -> 384 (threshold + fireflies)
-      ::std::fill(bloom_data[0].begin(), bloom_data[0].end(), 0.0f);
-      {
-        ::gl::Context c(bloom_w[0], bloom_h[0], buffer,
-                        (float (*)[4])bloom_data[0].data());
-        c.draw(down2, 1);
-      }
+      context.set_target(bloom_w[0], bloom_h[0], buffer,
+                         (float (*)[4])bloom_data[0].data());
+      context.draw_fullscreen(down2, no_depth);
 
       // levels 1..5: 9-tap downsample
       for (int l=1; l<BLOOM_LEVELS; ++l) {
-        ::std::fill(bloom_data[l].begin(), bloom_data[l].end(), 0.0f);
         down9.uniform.set("source", &bloomSamplers[l-1]);
         down9.uniform.set("texelSize", &bloomTexel[l-1]);
-        ::gl::Context c(bloom_w[l], bloom_h[l], buffer,
-                        (float (*)[4])bloom_data[l].data());
-        c.draw(down9, 1);
+        context.set_target(bloom_w[l], bloom_h[l], buffer,
+                           (float (*)[4])bloom_data[l].data());
+        context.draw_fullscreen(down9, no_depth);
       }
 
       // upsample: additive 4-tap from level l into level l-1
@@ -1187,13 +1192,13 @@ struct Renderer::Impl {
           ::gl::lane::f(1.0f / float(bloom_w[l-1])),
           ::gl::lane::f(1.0f / float(bloom_h[l-1])));
         upsample.uniform.set("resolution", &bloomResolution);
-        ::gl::Context c(bloom_w[l-1], bloom_h[l-1], buffer,
-                        (float (*)[4])bloom_data[l-1].data());
-        c.draw(upsample, 1);
+        context.set_target(bloom_w[l-1], bloom_h[l-1], buffer,
+                           (float (*)[4])bloom_data[l-1].data());
+        context.draw_fullscreen(upsample, no_depth);
       }
 
-      ::gl::Context composite_context(width, height, buffer);
-      composite_context.draw(composite, 1);
+      context.set_target(width, height, buffer, nullptr);
+      context.draw_fullscreen(composite, no_depth);
     }
 };
 
