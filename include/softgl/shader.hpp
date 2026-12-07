@@ -10,21 +10,191 @@
 // which record their names and types at compile time. Link then validates the
 // interfaces and exposes typed bindings through uniform, task_attribute,
 // mesh_attribute and varying. Shaders run with a struct of the same name; the
-// stages are invoked once per task, once per triangle and once per 2x2 quad.
+// task stage runs once per task workgroup, the mesh stage once per mesh
+// workgroup and the fragment stage once per 2x2 quad.
 
 #include <new>
 #include <concepts>
+#include <coroutine>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "math.hpp"
 
 #include "lane.hpp"
 
 namespace gl {
+  // Task emission. A task shader calls EmitMeshTasks, which copies the
+  // current task payload into a work queue. The queue is consumed later by
+  // mesh workgroups, one record per workgroup.
+  namespace detail {
+    struct TaskEmitContext {
+      void (*emit)(void *owner, unsigned task, void const *payload,
+                   ::std::size_t size, unsigned x, unsigned y, unsigned z);
+      void *owner;
+      unsigned task;
+    };
+
+    // Workgroup execution. One shader invocation is one coroutine. The
+    // scheduler resumes invocations one at a time on the calling thread. An
+    // invocation that reaches a barrier suspends. When all invocations arrive,
+    // the scheduler releases them together. The model gives the memory
+    // ordering of a workgroup barrier without running the invocations on
+    // separate threads.
+    struct CoroutineArena {
+      // A block never moves once allocated. A coroutine frame stays valid
+      // while the arena adds blocks for later frames.
+      struct Block {
+        ::std::vector<unsigned char> data;
+        ::std::size_t used = 0;
+      };
+
+      ::std::vector<Block> blocks;
+
+      void reset() {
+        for (Block& b : blocks)
+          b.used = 0;
+      }
+
+      void *allocate(::std::size_t size) {
+        constexpr ::std::size_t align = alignof(::std::max_align_t);
+        size = (size + align - 1) & ~(align - 1);
+
+        for (Block& b : blocks)
+          if (b.data.size() - b.used >= size) {
+            void *p = b.data.data() + b.used;
+            b.used += size;
+            return p;
+          }
+
+        Block block;
+        block.data.resize(size > 4096 ? size : 4096);
+        block.used = size;
+        blocks.push_back(::std::move(block));
+        return blocks.back().data.data();
+      }
+    };
+
+    inline thread_local CoroutineArena *active_arena = nullptr;
+    inline thread_local CoroutineArena workgroup_arena;
+
+    struct WorkgroupTask;
+
+    struct WorkgroupPromise {
+      ::std::size_t index = 0;
+
+      WorkgroupTask get_return_object();
+      ::std::suspend_always initial_suspend() noexcept { return {}; }
+      ::std::suspend_always final_suspend() noexcept { return {}; }
+      void return_void() noexcept {}
+      void unhandled_exception() noexcept { ::std::abort(); }
+
+      static void *operator new(::std::size_t size) {
+        if (active_arena)
+          return active_arena->allocate(size);
+        return ::operator new(size);
+      }
+
+      static void operator delete(void *p) noexcept {
+        if (!active_arena)
+          ::operator delete(p);
+      }
+
+      static void operator delete(void *p, ::std::size_t) noexcept {
+        if (!active_arena)
+          ::operator delete(p);
+      }
+    };
+
+    struct WorkgroupTask {
+      using promise_type = WorkgroupPromise;
+      ::std::coroutine_handle<WorkgroupPromise> handle;
+    };
+
+    inline WorkgroupTask
+    WorkgroupPromise::get_return_object() {
+      return { ::std::coroutine_handle<WorkgroupPromise>::from_promise(*this) };
+    }
+
+    struct WorkgroupScheduler {
+      static constexpr ::std::size_t max_local_size = 1024;
+
+      enum class State { ready, running, barrier, done };
+
+      struct Slot {
+        ::std::coroutine_handle<WorkgroupPromise> handle;
+        State state = State::ready;
+      };
+
+      Slot slots[max_local_size];
+      ::std::size_t ready[max_local_size];
+      ::std::size_t count = 0;
+      ::std::size_t head = 0;
+      ::std::size_t tail = 0;
+      ::std::size_t arrived = 0;
+
+      void push(::std::size_t index) {
+        ready[tail % max_local_size] = index;
+        ++tail;
+      }
+
+      bool pop(::std::size_t &index) {
+        if (head == tail)
+          return false;
+        index = ready[head % max_local_size];
+        ++head;
+        return true;
+      }
+
+      void arrive(::std::size_t index) {
+        slots[index].state = State::barrier;
+        if (++arrived != count)
+          return;
+
+        arrived = 0;
+        for (::std::size_t i=0; i<count; ++i)
+          if (slots[i].state == State::barrier) {
+            slots[i].state = State::ready;
+            push(i);
+          }
+      }
+
+      void run() {
+        for (::std::size_t i=0; i<count; ++i)
+          push(i);
+
+        ::std::size_t index = 0;
+        while (pop(index)) {
+          slots[index].state = State::running;
+          slots[index].handle.resume();
+          if (slots[index].handle.done())
+            slots[index].state = State::done;
+        }
+
+        for (::std::size_t i=0; i<count; ++i)
+          if (slots[i].handle)
+            slots[i].handle.destroy();
+      }
+    };
+
+    inline thread_local WorkgroupScheduler *active_scheduler = nullptr;
+
+    struct BarrierAwaiter {
+      bool await_ready() const noexcept { return false; }
+
+      void await_suspend(::std::coroutine_handle<WorkgroupPromise> h) const noexcept {
+        active_scheduler->arrive(h.promise().index);
+      }
+
+      void await_resume() const noexcept {}
+    };
+  }
+
   template<typename T, typename U>
   U
   interpolate(::gl::vec<3,T> const& P, U const& x, U const& y, U const& z) {
@@ -328,7 +498,7 @@ namespace gl {
     };
 
 
-    enum class kind { uniform, attribute, varying };
+    enum class kind { uniform, attribute, varying, shared };
 
     template<kind, typename, size_t>
     struct Counter {
@@ -415,6 +585,87 @@ namespace gl {
 
     };
 
+    // A task stage that declares TASK_PAYLOAD and uses TASK_SHADER_EMIT
+    // drives a dynamic mesh workgroup queue instead of the legacy mask.
+    template<typename T, typename = void>
+    struct task_emits_tasks : ::std::false_type {};
+
+    template<typename T>
+    struct task_emits_tasks<T, ::std::void_t<typename T::__emits_mesh_tasks>> : ::std::true_type {};
+
+    // A mesh stage that declares gl_MaxPrimitives emits vertices plus
+    // triangle indices. Without it, the output is a triangle list.
+    template<typename T, typename = void>
+    struct mesh_writes_indices : ::std::false_type {};
+
+    template<typename T>
+    struct mesh_writes_indices<T, ::std::void_t<decltype(T::gl_MaxPrimitives)>> : ::std::true_type {};
+
+    template<typename T, typename = void>
+    struct has_payload : ::std::false_type {};
+
+    template<typename T>
+    struct has_payload<T, ::std::void_t<typename T::__payload_type>> : ::std::true_type {};
+
+    template<typename T, bool = has_payload<T>::value>
+    struct payload_type_of {
+      using TYPE = void;
+    };
+
+    template<typename T>
+    struct payload_type_of<T, true> {
+      using TYPE = typename T::__payload_type;
+    };
+
+    template<typename T, bool = has_payload<T>::value>
+    struct payload_bytes_of : ::std::integral_constant<size_t, 0> {};
+
+    template<typename T>
+    struct payload_bytes_of<T, true> : ::std::integral_constant<size_t, sizeof(typename T::__payload_type)> {};
+
+    template<bool, typename A, typename B>
+    struct same_payload : ::std::true_type {};
+
+    template<typename A, typename B>
+    struct same_payload<true, A, B> : ::std::is_same<A, B> {};
+
+    template<bool, typename V>
+    struct copyable_payload : ::std::true_type {};
+
+    template<typename V>
+    struct copyable_payload<true, V> : ::std::is_trivially_copyable<V> {};
+
+    template<typename M, bool = mesh_writes_indices<M>::value>
+    struct max_primitives_of {
+      static constexpr size_t VALUE = M::gl_MaxVertices / 3;
+    };
+
+    template<typename M>
+    struct max_primitives_of<M, true> {
+      static constexpr size_t VALUE = M::gl_MaxPrimitives;
+    };
+
+    template<typename T, typename = void>
+    struct local_size_of : ::std::integral_constant<size_t, 1> {};
+
+    template<typename T>
+    struct local_size_of<T, ::std::void_t<decltype(T::gl_LocalSize)>>
+      : ::std::integral_constant<size_t, T::gl_LocalSize> {};
+
+    template<typename T, typename = void>
+    struct workgroup_stage : ::std::false_type {};
+
+    template<typename T>
+    struct workgroup_stage<T, ::std::void_t<typename T::__workgroup>> : ::std::true_type {};
+
+    template<typename L>
+    struct shared_bytes_of;
+
+    template<typename... F>
+    struct shared_bytes_of<LIST<F...>> {
+      static constexpr size_t VALUE = (0 + ... + (sizeof(typename F::TYPE) + alignof(typename F::TYPE)));
+    };
+
     template<typename T>
     concept task_stage = requires (T &t) {
       typename T::vec4;
@@ -455,6 +706,8 @@ namespace gl {
       using mesh_attributes = MEMBERS<kind::attribute, Mesh>;
       using mesh_varyings = MEMBERS<kind::varying, Mesh>;
       using fragment_varyings = MEMBERS<kind::varying, Fragment>;
+      using task_shared = MEMBERS<kind::shared, Task>;
+      using mesh_shared = MEMBERS<kind::shared, Mesh>;
 
       BINDING<
         MAKE_PAIR_LIST<task_uniforms, mesh_uniforms, fragment_uniforms>,
@@ -479,34 +732,111 @@ namespace gl {
         PAIR<Fragment, fragment_varyings>
         > varying;
 
+      static constexpr bool dynamic = task_emits_tasks<Task>::value;
+      static constexpr bool indexed = mesh_writes_indices<Mesh>::value;
+      static constexpr bool task_group = workgroup_stage<Task>::value;
+      static constexpr bool mesh_group = workgroup_stage<Mesh>::value;
+      static constexpr size_t task_local_size = local_size_of<Task>::value;
+      static constexpr size_t mesh_local_size = local_size_of<Mesh>::value;
+      static constexpr size_t task_shared_bytes = shared_bytes_of<task_shared>::VALUE;
+      static constexpr size_t mesh_shared_bytes = shared_bytes_of<mesh_shared>::VALUE;
+
+      static_assert(task_local_size >= 1 && task_local_size <= 1024,
+                    "task local size is outside 1..1024");
+      static_assert(mesh_local_size >= 1 && mesh_local_size <= 1024,
+                    "mesh local size is outside 1..1024");
+
+      static_assert(!dynamic || has_payload<Task>::value,
+                    "an emitting task shader needs TASK_PAYLOAD");
+      static_assert(!dynamic || has_payload<Mesh>::value,
+                    "a mesh shader for an emitting task needs MESH_PAYLOAD");
+      static_assert(!dynamic || same_payload<dynamic,
+                      typename payload_type_of<Task>::TYPE,
+                      typename payload_type_of<Mesh>::TYPE>::value,
+                    "task and mesh payload types differ");
+      static_assert(!dynamic || copyable_payload<dynamic,
+                      typename payload_type_of<Task>::TYPE>::value,
+                    "the task payload must be trivially copyable");
+
+      static constexpr size_t payload_bytes = payload_bytes_of<Task>::value;
+
       static constexpr size_t max_vertices = Mesh::gl_MaxVertices;
-      static_assert(max_vertices >= 3 && max_vertices % 3 == 0);
+      static_assert(max_vertices >= 3);
+      static_assert(indexed || max_vertices % 3 == 0,
+                    "a triangle-list mesh stage emits a multiple of three vertices");
 
-      // A near-plane clip turns one triangle into two, so the output needs
-      // twice the vertices of the mesh stage. Each invocation owns one slab:
-      // [mesh output, clipped output].
-      static constexpr size_t max_clipped = 2 * max_vertices;
-      static constexpr size_t slab_vertices = max_vertices + max_clipped;
+      // A primitive crosses the near plane at most once, so clipping adds at
+      // most two vertices and two triangles per primitive. One mesh workgroup
+      // owns one slab: output vertices first, then clip vertices. The triangle
+      // slab keeps the input index list and the clipped list apart.
+      static constexpr size_t max_primitives = max_primitives_of<Mesh>::VALUE;
+      static_assert(max_primitives >= 1);
+      static_assert(!indexed || (max_vertices <= 256 && max_primitives <= 256),
+                    "indexed mesh output exceeds the 256 vertex/primitive limit");
+      static constexpr size_t slab_vertices = max_vertices + 2 * max_primitives;
+      static constexpr size_t slab_triangles = 3 * max_primitives;
 
-      size_t vertices;
+      // mesh_groups is the number of mesh workgroups. A legacy program fixes
+      // it at link time. An emitting task shader fills a queue of at most
+      // mesh_groups records, split evenly across task workgroups.
+      size_t mesh_groups;
       size_t tasks;
       size_t invocations;
+      size_t emit_per_task = 0;
       vec4 *gl_Position;
       unsigned *gl_VertexCount;
       unsigned *gl_VertexBase;
+      unsigned *gl_PrimitiveBase;
+      unsigned *gl_TriangleCount;
+      unsigned *gl_Triangles;
       unsigned *gl_TaskCount;
 
-      Link(size_t vertices, size_t tasks)
-        : vertices(vertices), tasks(tasks), invocations(vertices / 3) {
+      struct EmitInfo {
+        unsigned id[3];
+      };
+
+      ::std::vector<EmitInfo> emit_info;
+      ::std::vector<unsigned char> emit_payload;
+      ::std::vector<unsigned> emit_count;
+      ::std::vector<detail::TaskEmitContext> emit_context;
+
+      Link(size_t groups, size_t task_count)
+        : mesh_groups(groups), tasks(task_count) {
+        if constexpr (dynamic) {
+          emit_per_task = tasks ? (mesh_groups + tasks - 1) / tasks : 0;
+          invocations = tasks * emit_per_task;
+        } else {
+          invocations = mesh_groups;
+        }
+
         gl_Position = (vec4 *)::std::malloc(sizeof(vec4) * invocations * slab_vertices);
         gl_VertexCount = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
         gl_VertexBase = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
+        gl_PrimitiveBase = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
+        gl_TriangleCount = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
+        gl_Triangles = (unsigned *)::std::malloc(sizeof(unsigned) * invocations * slab_triangles * 3);
         gl_TaskCount = (unsigned *)::std::malloc(sizeof(unsigned) * tasks);
         varying.data.alloc(invocations * slab_vertices);
 
-        // An invocation without clipping reads its vertices in place.
-        for (size_t i=0; i<invocations; ++i)
+        for (size_t i=0; i<invocations; ++i) {
+          gl_VertexCount[i] = 0;
+          gl_TriangleCount[i] = 0;
           gl_VertexBase[i] = unsigned(i * slab_vertices);
+          gl_PrimitiveBase[i] = unsigned(i * slab_triangles * 3 + max_primitives * 3);
+        }
+
+        for (size_t i=0; i<tasks; ++i)
+          gl_TaskCount[i] = 0;
+
+        if constexpr (dynamic) {
+          emit_info.resize(invocations);
+          emit_payload.resize(invocations * payload_bytes);
+          emit_count.assign(tasks, 0);
+          emit_context.resize(tasks);
+
+          for (size_t i=0; i<tasks; ++i)
+            emit_context[i] = { &Link::emit_thunk, this, unsigned(i) };
+        }
       }
 
       Link(Link const&) = delete;
@@ -515,16 +845,30 @@ namespace gl {
       Link(Link&& other) noexcept
         : uniform(other.uniform), task_attribute(other.task_attribute),
           mesh_attribute(other.mesh_attribute), varying(other.varying),
-          vertices(other.vertices), tasks(other.tasks), invocations(other.invocations),
+          mesh_groups(other.mesh_groups), tasks(other.tasks),
+          invocations(other.invocations), emit_per_task(other.emit_per_task),
           gl_Position(other.gl_Position), gl_VertexCount(other.gl_VertexCount),
-          gl_VertexBase(other.gl_VertexBase), gl_TaskCount(other.gl_TaskCount) {
-        other.vertices = other.tasks = other.invocations = 0;
+          gl_VertexBase(other.gl_VertexBase), gl_PrimitiveBase(other.gl_PrimitiveBase),
+          gl_TriangleCount(other.gl_TriangleCount), gl_Triangles(other.gl_Triangles),
+          gl_TaskCount(other.gl_TaskCount),
+          emit_info(::std::move(other.emit_info)),
+          emit_payload(::std::move(other.emit_payload)),
+          emit_count(::std::move(other.emit_count)),
+          emit_context(::std::move(other.emit_context)) {
+        other.mesh_groups = other.tasks = other.invocations = other.emit_per_task = 0;
         other.gl_Position = nullptr;
         other.gl_VertexCount = nullptr;
         other.gl_VertexBase = nullptr;
+        other.gl_PrimitiveBase = nullptr;
+        other.gl_TriangleCount = nullptr;
+        other.gl_Triangles = nullptr;
         other.gl_TaskCount = nullptr;
         for (void*& p : other.varying.data.ptr)
           p = nullptr;
+
+        // Emission contexts point back at the queue owner.
+        for (auto& c : emit_context)
+          c.owner = this;
       }
 
       ~Link() {
@@ -532,12 +876,96 @@ namespace gl {
         free(gl_Position);
         free(gl_VertexCount);
         free(gl_VertexBase);
+        free(gl_PrimitiveBase);
+        free(gl_TriangleCount);
+        free(gl_Triangles);
         free(gl_TaskCount);
+      }
+
+      static
+      void
+      emit_thunk(void *owner, unsigned task, void const *payload, size_t size,
+                 unsigned x, unsigned y, unsigned z) {
+        Link *self = static_cast<Link *>(owner);
+        if (size != payload_bytes || task >= self->tasks || self->emit_per_task == 0)
+          return;
+
+        size_t base = size_t(task) * self->emit_per_task;
+        size_t n = self->emit_count[task];
+        size_t total = size_t(x) * size_t(y) * size_t(z);
+
+        for (size_t e = 0; e < total && n < self->emit_per_task; ++e) {
+          size_t slot = base + n;
+
+          self->emit_info[slot].id[0] = unsigned(e % x);
+          self->emit_info[slot].id[1] = unsigned((e / x) % y);
+          self->emit_info[slot].id[2] = unsigned(e / (size_t(x) * y));
+
+          if (payload_bytes)
+            ::std::memcpy(self->emit_payload.data() + slot * payload_bytes,
+                          payload, payload_bytes);
+
+          ++n;
+        }
+
+        self->emit_count[task] = unsigned(n);
+      }
+
+      void
+      reset_emissions() {
+        if constexpr (dynamic)
+          for (unsigned& c : emit_count)
+            c = 0;
+      }
+
+      bool
+      emitted(size_t i) const {
+        if constexpr (dynamic) {
+          if (!emit_per_task)
+            return false;
+
+          size_t task = i / emit_per_task;
+          return task < tasks && (i - task * emit_per_task) < emit_count[task];
+        } else {
+          (void)i;
+          return true;
+        }
       }
 
       bool
       visible(size_t task) const {
         return gl_TaskCount[task] != 0;
+      }
+
+      bool
+      active_group(size_t i, size_t triangles_per_task) const {
+        if constexpr (dynamic) {
+          (void)triangles_per_task;
+          return emitted(i);
+        } else {
+          return visible(i / triangles_per_task);
+        }
+      }
+
+      size_t
+      mesh_group_count() const {
+        if constexpr (dynamic) {
+          size_t n = 0;
+          for (unsigned c : emit_count)
+            n += c;
+          return n;
+        } else {
+          return invocations;
+        }
+      }
+
+      size_t
+      rendered_triangles(size_t triangles_per_task = 1) const {
+        size_t n = 0;
+        for (size_t i=0; i<invocations; ++i)
+          if (active_group(i, triangles_per_task))
+            n += gl_TriangleCount[i];
+        return n;
       }
 
       template<typename L=mesh_varyings>
@@ -587,6 +1015,74 @@ namespace gl {
       interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, LIST<U...>) {
         return INTERPOLATION<Link, U...>(P, varying.data, i0, i1, i2);
       }
+
+      template<typename S, typename... M>
+      static
+      void
+      bind_shared(S *s, void *base, LIST<M...>) {
+        size_t offset = 0;
+
+        auto f = [&](auto m) {
+          using V = typename decltype(m)::TYPE;
+          offset = (offset + alignof(V) - 1) & ~(alignof(V) - 1);
+          s->*(decltype(m)::POINTER) =
+            reinterpret_cast<V *>(static_cast<char *>(base) + offset);
+          offset += sizeof(V);
+        };
+
+        (f(M()),...);
+      }
+
+      void
+      bind_task_shared(Task *t, void *base) const {
+        bind_shared(t, base, task_shared{});
+      }
+
+      void
+      bind_mesh_shared(Mesh *m, void *base) const {
+        bind_shared(m, base, mesh_shared{});
+      }
+
+      // Run one workgroup. A plain stage runs its body once. A workgroup stage
+      // runs local_size coroutine invocations, one per local index, and
+      // releases them together at each barrier.
+      template<bool Group, typename Stage>
+      static
+      void
+      run_stage(Stage *stages, size_t count) {
+        if constexpr (Group) {
+          detail::workgroup_arena.reset();
+          detail::CoroutineArena *previous_arena = detail::active_arena;
+          detail::active_arena = &detail::workgroup_arena;
+
+          detail::WorkgroupScheduler scheduler;
+          scheduler.count = count;
+
+          for (size_t j=0; j<count; ++j) {
+            auto task = stages[j].main();
+            task.handle.promise().index = j;
+            scheduler.slots[j] = { task.handle, detail::WorkgroupScheduler::State::ready };
+          }
+
+          detail::WorkgroupScheduler *previous_scheduler = detail::active_scheduler;
+          detail::active_scheduler = &scheduler;
+          scheduler.run();
+          detail::active_scheduler = previous_scheduler;
+          detail::active_arena = previous_arena;
+        } else {
+          stages[0].main();
+        }
+      }
+
+      void
+      run_task_stage(Task *tasks) const {
+        run_stage<task_group>(tasks, task_local_size);
+      }
+
+      void
+      run_mesh_stage(Mesh *meshes) const {
+        run_stage<mesh_group>(meshes, mesh_local_size);
+      }
     };
   }
 
@@ -626,12 +1122,31 @@ namespace gl {
 #define VARYING(v, ...) _VAR(::gl::shader::kind::varying, v, __VA_ARGS__)
 #define VARYING_OUT(v, ...) _VAR_OUT(::gl::shader::kind::varying, v, __VA_ARGS__)
 
+// Workgroup shared memory. The name is a reference to an array with N
+// elements. Every invocation of one workgroup sees the same storage, and the
+// storage is zeroed before the workgroup starts.
+#define SHARED(v, N, ...)                                               \
+  union {                                                               \
+    struct {                                                            \
+      __VA_ARGS__ (&v)[N];                                              \
+    };                                                                  \
+    __VA_ARGS__ (*_ptr_##v)[N];                                         \
+  };                                                                    \
+  friend constexpr ::gl::shader::MEMBER<                                \
+    ::gl::shader::KEY<#v>, __CLASS__, __VA_ARGS__[N],                   \
+    &__CLASS__::_ptr_##v> *                                             \
+  gl_shader_member_probe(                                               \
+    ::gl::shader::Counter<::gl::shader::kind::shared, __CLASS__,        \
+      __COUNTER__ - __CLASS__::__counter_base>,                         \
+    __CLASS__ *) { return nullptr; }
+
 
 #define TASK_SHADER(T,F)                                                \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
   using vec2 = ::gl::vec<2,F>;                                          \
   using vec3 = ::gl::vec<3,F>;                                          \
+  using uvec3 = ::gl::vec<3,unsigned>;                                  \
   using vec4 = ::gl::vec<4,F>;                                          \
   using mat4 = ::gl::mat<4,4,F>;                                        \
   union {                                                               \
@@ -639,17 +1154,90 @@ namespace gl {
       unsigned& gl_TaskCount;                                           \
     };                                                                  \
     unsigned* _ptr_gl_TaskCount;                                        \
-  }
+  };                                                                    \
+  uvec3 gl_WorkGroupID
+
+// A task shader that emits mesh workgroups. EmitMeshTasks snapshots the
+// payload into the work queue, and gl_WorkGroupID.x selects the instance.
+#define TASK_SHADER_EMIT(T,F)                                           \
+  TASK_SHADER(T,F);                                                     \
+  ::gl::detail::TaskEmitContext *__emit_context;                        \
+  using __emits_mesh_tasks = void;                                      \
+  void EmitMeshTasks(unsigned x, unsigned y, unsigned z) {              \
+    __emit_context->emit(__emit_context->owner, __emit_context->task,   \
+                         &taskPayloadSharedEXT,                         \
+                         sizeof(taskPayloadSharedEXT), x, y, z);        \
+  }                                                                     \
+  void EmitMeshTasks(unsigned count) { EmitMeshTasks(count, 1, 1); }
+
+#define TASK_PAYLOAD(...)                                               \
+  using __payload_type = __VA_ARGS__;                                   \
+  __VA_ARGS__ taskPayloadSharedEXT
 
 #define MESH_SHADER(T,F)                                                \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
   using vec2 = ::gl::vec<2,F>;                                          \
   using vec3 = ::gl::vec<3,F>;                                          \
+  using uvec3 = ::gl::vec<3,unsigned>;                                  \
   using vec4 = ::gl::vec<4,F>;                                          \
   using mat4 = ::gl::mat<4,4,F>;                                        \
   vec4 *gl_Position;                                                    \
-  unsigned gl_VertexCount
+  union {                                                               \
+    struct {                                                            \
+      unsigned& gl_VertexCount;                                         \
+    };                                                                  \
+    unsigned* _ptr_gl_VertexCount;                                      \
+  };                                                                    \
+  uvec3 gl_WorkGroupID
+
+// A mesh shader with an independent primitive limit. It writes unique
+// vertices to gl_Position and triangle indices to
+// gl_PrimitiveTriangleIndicesEXT, then sets gl_VertexCount and
+// gl_PrimitiveCount. Vertices can be shared inside one workgroup.
+#define MESH_SHADER_INDEXED(T,F)                                        \
+  MESH_SHADER(T,F);                                                     \
+  uvec3 *gl_PrimitiveTriangleIndicesEXT;                                \
+  union {                                                               \
+    struct {                                                            \
+      unsigned& gl_PrimitiveCount;                                      \
+    };                                                                  \
+    unsigned* _ptr_gl_PrimitiveCount;                                   \
+  };                                                                    \
+  void SetMeshOutputsEXT(unsigned v, unsigned p) {                      \
+    gl_VertexCount = v;                                                 \
+    gl_PrimitiveCount = p;                                              \
+  }
+
+#define MESH_PAYLOAD(...) TASK_PAYLOAD(__VA_ARGS__)
+
+// A workgroup shader. Its body is a coroutine: one invocation per local index.
+// GROUP_MAIN replaces void main(), and the body ends with co_return.
+#define GROUP_MAIN() ::gl::detail::WorkgroupTask main()
+
+#define TASK_SHADER_GROUP(T,F,N)                                        \
+  TASK_SHADER_EMIT(T,F);                                                \
+  using __workgroup = void;                                             \
+  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  unsigned gl_LocalInvocationIndex;                                     \
+  uvec3 gl_LocalInvocationID;                                           \
+  ::gl::detail::BarrierAwaiter barrier() { return {}; }
+
+#define MESH_SHADER_GROUP(T,F,N)                                        \
+  MESH_SHADER(T,F);                                                     \
+  using __workgroup = void;                                             \
+  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  unsigned gl_LocalInvocationIndex;                                     \
+  uvec3 gl_LocalInvocationID;                                           \
+  ::gl::detail::BarrierAwaiter barrier() { return {}; }
+
+#define MESH_SHADER_INDEXED_GROUP(T,F,N)                                \
+  MESH_SHADER_INDEXED(T,F);                                             \
+  using __workgroup = void;                                             \
+  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  unsigned gl_LocalInvocationIndex;                                     \
+  uvec3 gl_LocalInvocationID;                                           \
+  ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
 #define FRAGMENT_SHADER(T,F)                                            \
   using __CLASS__ = T;                                                  \

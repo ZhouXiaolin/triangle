@@ -182,7 +182,7 @@ namespace {
     Scene()
       : position(make_grid()),
         tasks((position.size() / 3 + TRIANGLES_PER_TASK - 1) / TRIANGLES_PER_TASK),
-        prog(position.size(), tasks),
+        prog(position.size() / 3, tasks),
         bounds_min(tasks),
         bounds_max(tasks),
         light(::gl::lane::normalize(::gl::lane::vec3(T(1), T(-0.6), T(1.2)))) {

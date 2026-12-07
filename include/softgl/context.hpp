@@ -7,7 +7,8 @@
 //
 //   gl::Context context;
 //   context.set_target(width, height, bgra_pixels, hdr_pixels);
-//   context.draw(program, triangles_per_task, state);
+//   context.draw(program, state);                      // task emits workgroups
+//   context.draw(program, triangles_per_task, state);  // fixed task mask
 //
 // set_target reuses the depth and bin storage, so a frame loop reconfigures
 // per-pass targets without allocating. The color target is BGRA8, or RGBA32F
@@ -36,6 +37,26 @@ namespace gl {
     job_system().parallel_for(n, f, chunk);
   }
 
+  namespace detail {
+    // Per-thread storage for one workgroup. The buffers grow to the largest
+    // workgroup and are reused for every workgroup on the thread.
+    inline void *
+    workgroup_registers(::std::size_t bytes) {
+      thread_local ::std::vector<unsigned char> buffer;
+      if (buffer.size() < bytes)
+        buffer.resize(bytes);
+      return buffer.data();
+    }
+
+    inline void *
+    workgroup_shared(::std::size_t bytes) {
+      thread_local ::std::vector<unsigned char> buffer;
+      if (buffer.size() < bytes)
+        buffer.resize(bytes);
+      return buffer.data();
+    }
+  }
+
   inline unsigned char
   unorm8(float v) {
     v = ::std::min(::std::max(v, 0.0f), 1.0f);
@@ -51,14 +72,22 @@ namespace gl {
     typename P::Fragment;
     typename P::Float;
     typename P::vec3;
-    { pc.vertices } -> ::std::convertible_to<::std::size_t>;
+    { pc.mesh_groups } -> ::std::convertible_to<::std::size_t>;
     { pc.tasks } -> ::std::convertible_to<::std::size_t>;
     { pc.invocations } -> ::std::convertible_to<::std::size_t>;
     { pc.max_vertices } -> ::std::convertible_to<::std::size_t>;
+    { pc.max_primitives } -> ::std::convertible_to<::std::size_t>;
+    { P::dynamic } -> ::std::convertible_to<bool>;
     p.gl_Position;
     p.gl_VertexCount;
     p.gl_VertexBase;
+    p.gl_PrimitiveBase;
+    p.gl_TriangleCount;
+    p.gl_Triangles;
     p.gl_TaskCount;
+    p.mesh_group_count();
+    p.active_group(n, n);
+    p.emitted(n);
     p.uniform;
     p.task_attribute;
     p.mesh_attribute;
@@ -167,15 +196,52 @@ namespace gl {
       }, 4096);
     }
 
+    // Dynamic draw. The task shader emits mesh workgroups, and every emitted
+    // workgroup runs. This is the modern task/mesh dataflow.
+    template<program P>
+    void
+    draw(P& p, PipelineState const& state = {}) {
+      static_assert(P::dynamic,
+                    "use draw(program, triangles_per_task) for a fixed task mask");
+      draw_impl(p, 0, p.tasks, state);
+    }
+
+    // Indirect draw. The first word of the buffer is the number of task
+    // workgroups for this draw. The value is clamped to the linked task count.
+    template<program P>
+    void
+    draw_indirect(P& p, unsigned const *count, PipelineState const& state = {}) {
+      static_assert(P::dynamic,
+                    "indirect dispatch needs an emitting task shader");
+      ::std::size_t tasks = count ? ::std::size_t(count[0]) : 0;
+      if (tasks > p.tasks)
+        tasks = p.tasks;
+      draw_impl(p, 0, tasks, state);
+    }
+
+    // Legacy draw. Each task sets gl_TaskCount, and a mesh invocation runs
+    // when its task is visible.
     template<program P>
     void
     draw(P& p, ::std::size_t triangles_per_task, PipelineState const& state = {}) {
-      parallel_for(p.tasks, [&p,this](::std::size_t i) {
+      static_assert(!P::dynamic,
+                    "an emitting task shader does not use triangles_per_task");
+      draw_impl(p, triangles_per_task, p.tasks, state);
+    }
+
+    template<program P>
+    void
+    draw_impl(P& p, ::std::size_t triangles_per_task, ::std::size_t task_count,
+              PipelineState const& state) {
+      if constexpr (P::dynamic)
+        p.reset_emissions();
+
+      parallel_for(task_count, [&p,this](::std::size_t i) {
         run_task(p, i);
       }, 64);
 
       parallel_for(p.invocations, [&p,this,triangles_per_task](::std::size_t i) {
-        if (p.visible(i / triangles_per_task))
+        if (p.active_group(i, triangles_per_task))
           run_mesh(p, i);
       }, 64);
 
@@ -196,16 +262,17 @@ namespace gl {
         Bin* out = local_bins.data() + k * tiles;
 
         for (::std::size_t i=begin; i<end; ++i) {
-          if (!p.visible(i / triangles_per_task))
+          if (!p.active_group(i, triangles_per_task))
             continue;
 
-          ::std::size_t base = p.gl_VertexBase[i];
-          ::std::size_t count = p.gl_VertexCount[i] / 3;
+          ::std::size_t tri_base = p.gl_PrimitiveBase[i];
+          ::std::size_t count = p.gl_TriangleCount[i];
 
           for (::std::size_t t=0; t<count; ++t) {
-            auto v0 = p.gl_Position[base + 3*t];
-            auto v1 = p.gl_Position[base + 3*t + 1];
-            auto v2 = p.gl_Position[base + 3*t + 2];
+            unsigned const *idx = p.gl_Triangles + tri_base + 3*t;
+            auto v0 = p.gl_Position[idx[0]];
+            auto v1 = p.gl_Position[idx[1]];
+            auto v2 = p.gl_Position[idx[2]];
 
             if (!accept_triangle<T>(v0, v1, v2, state))
               continue;
@@ -253,9 +320,10 @@ namespace gl {
             continue;
 
           for (BinItem const& item : bin.items) {
-            ::std::size_t base = p.gl_VertexBase[item.invocation] + 3 * item.triangle;
+            unsigned const *idx = p.gl_Triangles + p.gl_PrimitiveBase[item.invocation]
+                                     + 3 * item.triangle;
 
-            draw_triangle(*this, p, base, base + 1, base + 2, x0, x1, y0, y1, state);
+            draw_triangle(*this, p, idx[0], idx[1], idx[2], x0, x1, y0, y1, state);
           }
         }
       });
@@ -267,17 +335,26 @@ namespace gl {
     template<program P>
     void
     draw_fullscreen(P& p, PipelineState const& state = {}) {
+      if constexpr (P::dynamic)
+        p.reset_emissions();
+
       parallel_for(p.tasks, [&p,this](::std::size_t i) {
         run_task(p, i);
       }, 64);
 
-      parallel_for(p.invocations, [&p,this](::std::size_t i) {
-        if (p.visible(0))
-          run_mesh(p, i);
-      }, 64);
+      if constexpr (P::dynamic) {
+        parallel_for(p.invocations, [&p,this](::std::size_t i) {
+          if (p.emitted(i))
+            run_mesh(p, i);
+        }, 64);
+      } else {
+        if (!p.visible(0))
+          return;
 
-      if (!p.visible(0))
-        return;
+        parallel_for(p.invocations, [&p,this](::std::size_t i) {
+          run_mesh(p, i);
+        }, 64);
+      }
 
       ::std::size_t const raster_x = (width + fullscreen_tile_size - 1) / fullscreen_tile_size;
       ::std::size_t const raster_y = (height + fullscreen_tile_size - 1) / fullscreen_tile_size;
@@ -291,12 +368,18 @@ namespace gl {
         int y1 = int(::std::min(height, ::std::size_t(y0) + fullscreen_tile_size));
 
         for (::std::size_t i=0; i<p.invocations; ++i) {
-          ::std::size_t base = p.gl_VertexBase[i];
-          ::std::size_t count = p.gl_VertexCount[i] / 3;
+          if constexpr (P::dynamic)
+            if (!p.emitted(i))
+              continue;
 
-          for (::std::size_t t=0; t<count; ++t)
-            draw_triangle(*this, p, base + 3*t, base + 3*t + 1, base + 3*t + 2,
+          ::std::size_t tri_base = p.gl_PrimitiveBase[i];
+          ::std::size_t count = p.gl_TriangleCount[i];
+
+          for (::std::size_t t=0; t<count; ++t) {
+            unsigned const *idx = p.gl_Triangles + tri_base + 3*t;
+            draw_triangle(*this, p, idx[0], idx[1], idx[2],
                           x0, x1, y0, y1, state);
+          }
         }
       }, 4);
     }
@@ -305,16 +388,40 @@ namespace gl {
     void
     run_task(P& p, ::std::size_t i) {
       using Task = typename P::Task;
+      constexpr ::std::size_t local = P::task_local_size;
 
-      alignas(Task) char buf[sizeof(Task)] = {0};
-      auto t = (Task *)buf;
+      unsigned char *storage = static_cast<unsigned char *>(
+        detail::workgroup_registers(sizeof(Task) * local));
+      ::std::memset(storage, 0, sizeof(Task) * local);
+      auto tasks = reinterpret_cast<Task *>(storage);
+
+      unsigned char *shared = static_cast<unsigned char *>(
+        detail::workgroup_shared(P::task_shared_bytes));
+      if constexpr (P::task_shared_bytes > 0)
+        ::std::memset(shared, 0, P::task_shared_bytes);
 
       unsigned count = 0;
 
-      t->_ptr_gl_TaskCount = &count;
-      p.uniform.bind(t);
-      p.task_attribute.bind(t, i);
-      t->main();
+      for (::std::size_t j=0; j<local; ++j) {
+        Task *t = tasks + j;
+
+        t->_ptr_gl_TaskCount = &count;
+        t->gl_WorkGroupID = ::gl::vec<3,unsigned>(unsigned(i), 0u, 0u);
+
+        if constexpr (P::task_group) {
+          t->gl_LocalInvocationIndex = unsigned(j);
+          t->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+        }
+
+        if constexpr (P::dynamic)
+          t->__emit_context = &p.emit_context[i];
+
+        p.uniform.bind(t);
+        p.task_attribute.bind(t, i);
+        p.bind_task_shared(t, shared);
+      }
+
+      p.run_task_stage(tasks);
 
       p.gl_TaskCount[i] = count;
     }
@@ -325,114 +432,182 @@ namespace gl {
       using T = typename P::Float;
       using Mesh = typename P::Mesh;
       constexpr ::std::size_t max_vertices = P::max_vertices;
+      constexpr ::std::size_t max_primitives = P::max_primitives;
       constexpr ::std::size_t slab = P::slab_vertices;
+      constexpr ::std::size_t slab_triangles = P::slab_triangles;
+      constexpr ::std::size_t local = P::mesh_local_size;
 
-      alignas(Mesh) char buf[sizeof(Mesh)] = {0};
-      auto m = (Mesh *)buf;
+      unsigned char *storage = static_cast<unsigned char *>(
+        detail::workgroup_registers(sizeof(Mesh) * local));
+      ::std::memset(storage, 0, sizeof(Mesh) * local);
+      auto meshes = reinterpret_cast<Mesh *>(storage);
+
+      unsigned char *shared = static_cast<unsigned char *>(
+        detail::workgroup_shared(P::mesh_shared_bytes));
+      if constexpr (P::mesh_shared_bytes > 0)
+        ::std::memset(shared, 0, P::mesh_shared_bytes);
+
       ::std::size_t const in = i * slab;
+      ::std::size_t const tri_base = i * slab_triangles * 3;
 
-      m->gl_Position = p.gl_Position + in;
-      m->gl_VertexCount = 0;
-      p.uniform.bind(m);
-      p.mesh_attribute.bind(m, i * 3);
-      p.varying.bind(m, in);
-      m->main();
+      unsigned vertex_count = 0;
+      unsigned primitive_count = 0;
 
-      ::std::size_t count = m->gl_VertexCount;
-      if (count > max_vertices)
-        count = max_vertices;
-      count -= count % 3;
+      for (::std::size_t j=0; j<local; ++j) {
+        Mesh *m = meshes + j;
+
+        m->_ptr_gl_VertexCount = &vertex_count;
+        m->gl_Position = p.gl_Position + in;
+
+        if constexpr (P::dynamic) {
+          auto const& info = p.emit_info[i];
+          m->gl_WorkGroupID = ::gl::vec<3,unsigned>(info.id[0], info.id[1], info.id[2]);
+
+          if constexpr (P::payload_bytes > 0)
+            ::std::memcpy(&m->taskPayloadSharedEXT,
+                          p.emit_payload.data() + i * P::payload_bytes,
+                          P::payload_bytes);
+        } else {
+          m->gl_WorkGroupID = ::gl::vec<3,unsigned>(unsigned(i), 0u, 0u);
+        }
+
+        if constexpr (P::indexed) {
+          m->_ptr_gl_PrimitiveCount = &primitive_count;
+          m->gl_PrimitiveTriangleIndicesEXT =
+            reinterpret_cast<::gl::vec<3,unsigned> *>(p.gl_Triangles + tri_base);
+        }
+
+        if constexpr (P::mesh_group) {
+          m->gl_LocalInvocationIndex = unsigned(j);
+          m->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+        }
+
+        p.uniform.bind(m);
+        p.mesh_attribute.bind(m, i * 3);
+        p.varying.bind(m, in);
+        p.bind_mesh_shared(m, shared);
+      }
+
+      p.run_mesh_stage(meshes);
+
+      Mesh *m = meshes;
+
+      ::std::size_t vertices = vertex_count;
+      if (vertices > max_vertices)
+        vertices = max_vertices;
+
+      ::std::size_t primitives;
+      if constexpr (P::indexed) {
+        primitives = primitive_count;
+        if (primitives > max_primitives)
+          primitives = max_primitives;
+      } else {
+        vertices -= vertices % 3;
+        primitives = vertices / 3;
+      }
 
       // Clip at w = 1e-3 instead of w = 0. A vertex almost on the plane
       // divides into huge pixel coordinates, and the edge values lose
       // precision there. The 1e-3 guard keeps them small enough.
       T const eps = T(1e-3);
 
-      bool crossing = false;
-      for (::std::size_t k=0; k<count; ++k)
-        if (!(p.gl_Position[in + k].w > eps)) {
-          crossing = true;
-          break;
+      ::std::size_t out_vertices = vertices;
+      ::std::size_t out_triangles = 0;
+      constexpr ::std::size_t clip_capacity = 2 * max_primitives;
+      unsigned *triangles = p.gl_Triangles + tri_base + max_primitives * 3;
+
+      auto add_triangle = [&](::std::size_t a, ::std::size_t b, ::std::size_t c) {
+        if (out_triangles >= clip_capacity)
+          return;
+
+        triangles[3 * out_triangles + 0] = unsigned(a);
+        triangles[3 * out_triangles + 1] = unsigned(b);
+        triangles[3 * out_triangles + 2] = unsigned(c);
+        ++out_triangles;
+      };
+
+      for (::std::size_t t=0; t<primitives; ++t) {
+        ::std::size_t ia, ib, ic;
+
+        if constexpr (P::indexed) {
+          auto idx = m->gl_PrimitiveTriangleIndicesEXT[t];
+          if (idx.x >= vertices || idx.y >= vertices || idx.z >= vertices)
+            continue;
+
+          ia = in + idx.x;
+          ib = in + idx.y;
+          ic = in + idx.z;
+        } else {
+          ia = in + 3*t;
+          ib = ia + 1;
+          ic = ia + 2;
         }
 
-      ::std::size_t out = in;
-      ::std::size_t out_count = count;
+        T wa = p.gl_Position[ia].w;
+        T wb = p.gl_Position[ib].w;
+        T wc = p.gl_Position[ic].w;
+        bool ina = wa > eps, inb = wb > eps, inc = wc > eps;
 
-      if (crossing) {
-        out = in + max_vertices;
-        out_count = 0;
+        if (ina && inb && inc) {
+          add_triangle(ia, ib, ic);
+          continue;
+        }
 
-        struct Point {
-          ::std::size_t a, b;
-          T t;
-        };
+        if (!ina && !inb && !inc)
+          continue;
 
-        for (::std::size_t t=0; t<count; t+=3) {
-          Point poly[4];
-          int n = 0;
+        // The plane crosses one or two edges. The polygon has three or four
+        // points; the fan reuses those points across its triangles.
+        ::std::size_t poly[4];
+        int n = 0;
 
-          for (int e=0; e<3; ++e) {
-            ::std::size_t a = in + t + e;
-            ::std::size_t b = in + t + (e + 1) % 3;
-            T wa = p.gl_Position[a].w;
-            T wb = p.gl_Position[b].w;
-            bool ina = wa > eps;
-            bool inb = wb > eps;
+        ::std::size_t const v[3] = { ia, ib, ic };
+        for (int e=0; e<3; ++e) {
+          ::std::size_t a = v[e];
+          ::std::size_t b = v[(e + 1) % 3];
+          T w0 = p.gl_Position[a].w;
+          T w1 = p.gl_Position[b].w;
 
-            if (ina)
-              poly[n++] = { a, a, T(0) };
+          if (w0 > eps)
+            poly[n++] = a;
 
-            if (ina != inb) {
-              T k = (eps - wa) / (wb - wa);
+          if ((w0 > eps) != (w1 > eps)) {
+            T k = (eps - w0) / (w1 - w0);
+            if (k < 0) k = 0;
+            if (k > 1) k = 1;
 
-              if (k < 0) k = 0;
-              if (k > 1) k = 1;
-              poly[n++] = { a, b, k };
-            }
-          }
-
-          // Fan the polygon: three points give one triangle, four give two.
-          for (int f=1; f+1<n; ++f) {
-            int const corner[3] = { 0, f, f + 1 };
-
-            for (int q=0; q<3; ++q) {
-              Point const& pt = poly[corner[q]];
-              ::std::size_t dst = out + out_count;
-
-              if (pt.a == pt.b) {
-                p.gl_Position[dst] = p.gl_Position[pt.a];
-                p.varying.data.copy(dst, pt.a);
-              } else {
-                auto pa = p.gl_Position[pt.a];
-                auto pb = p.gl_Position[pt.b];
-                p.gl_Position[dst] = pa + (pb - pa) * pt.t;
-                p.varying.data.lerp(dst, pt.a, pt.b, float(pt.t));
-              }
-
-              ++out_count;
-            }
+            ::std::size_t dst = in + out_vertices;
+            p.gl_Position[dst] = p.gl_Position[a] + (p.gl_Position[b] - p.gl_Position[a]) * k;
+            p.varying.data.lerp(dst, a, b, float(k));
+            poly[n++] = dst;
+            ++out_vertices;
           }
         }
+
+        for (int f=1; f+1<n; ++f)
+          add_triangle(poly[0], poly[f], poly[f+1]);
       }
 
       // Divide by w and map to pixels. The varyings are premultiplied by 1/w
       // so the fragment stage interpolates them in screen space.
-      T w[2 * max_vertices];
+      T w[slab];
 
-      for (::std::size_t k=0; k<out_count; ++k) {
-        auto q = p.gl_Position[out + k];
+      for (::std::size_t k=0; k<out_vertices; ++k) {
+        auto q = p.gl_Position[in + k];
         auto ndc = ::gl::vec<3,T>(q) / q.w;
         auto invw = T(1.0) / q.w;
-        p.gl_Position[out + k] = ::gl::vec<4,T>(
+        p.gl_Position[in + k] = ::gl::vec<4,T>(
           (ndc + T(1.0)) * T(0.5) * ::gl::vec<3,T>(T(width), T(height), T(1.0)), invw);
         w[k] = invw;
       }
 
-      p.varying.bind(m, out);
-      P::fix_varying(m, w, out_count);
+      p.varying.bind(m, in);
+      P::fix_varying(m, w, out_vertices);
 
-      p.gl_VertexBase[i] = unsigned(out);
-      p.gl_VertexCount[i] = unsigned(out_count);
+      p.gl_VertexBase[i] = unsigned(in);
+      p.gl_VertexCount[i] = unsigned(out_vertices);
+      p.gl_PrimitiveBase[i] = unsigned(tri_base + max_primitives * 3);
+      p.gl_TriangleCount[i] = unsigned(out_triangles);
     }
   };
 

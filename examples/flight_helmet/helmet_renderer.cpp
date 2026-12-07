@@ -824,11 +824,11 @@ struct Renderer::Impl {
         asset_dir(std::move(directory)),
         width(width),
         height(height),
-        skyProgram(3, 1),
-        down2(3, 1),
-        down9(3, 1),
-        upsample(3, 1),
-        composite(3, 1),
+        skyProgram(1, 1),
+        down2(1, 1),
+        down9(1, 1),
+        upsample(1, 1),
+        composite(1, 1),
         bloomStrength(::gl::lane::f(BLOOM_STRENGTH / float(BLOOM_LEVELS))),
         bloomThreshold(::gl::lane::f(1.0f)),
         bloomFireflies(::gl::lane::f(1.0f)),
@@ -940,7 +940,7 @@ struct Renderer::Impl {
           programs.emplace_back(0, 0);
           continue;
         }
-        programs.emplace_back(count, tasks);
+        programs.emplace_back(count / 3, tasks);
         bounds_min[m].resize(tasks);
         bounds_max[m].resize(tasks);
         for (size_t t=0; t<tasks; ++t) {
@@ -1080,7 +1080,7 @@ struct Renderer::Impl {
 
         shadowPrograms.reserve(MATERIAL_COUNT);
         for (size_t m=0; m<MATERIAL_COUNT; ++m) {
-          shadowPrograms.emplace_back(ranges[m].count, ranges[m].tasks);
+          shadowPrograms.emplace_back(ranges[m].count / 3, ranges[m].tasks);
           ShadowProgram& sp = shadowPrograms.back();
           sp.uniform.set("mvp", &lightVP);
           sp.task_attribute.set("bounds_min", bounds_min[m].data());

@@ -14,9 +14,15 @@ interpolation, tile binning and parallel rasterization.
 - **Shader language in C++.** `TASK_SHADER`, `MESH_SHADER` and `FRAGMENT_SHADER`
   declare stages; `UNIFORM`, `ATTRIBUTE_IN`, `VARYING_OUT` and `VARYING` declare
   their interfaces. Names and types are checked when the program is linked.
-- **Task, mesh and fragment stages.** A task shader culls groups of triangles, a
-  mesh shader can emit a variable number of vertices, and a fragment shader runs
-  once per 2x2 quad.
+- **Task, mesh and fragment stages.** A task shader culls work and emits mesh
+  workgroups through a payload queue. A mesh shader writes vertices plus
+  triangle indices, or a plain triangle list. A fragment shader runs once per
+  2x2 quad.
+- **Workgroup execution.** A task or mesh shader can declare a local size. Each
+  local invocation runs as a coroutine. `SHARED` memory belongs to one
+  workgroup. `co_await barrier()` releases all invocations together.
+- **Indirect dispatch.** `draw_indirect` reads the task count from a buffer.
+  The task stage then emits the mesh workgroups.
 - **Parallel by default.** Job groups, mesh work, binning and tile rasterization
   all use the same work-stealing job system.
 - **No external renderer.** softgl has no dependencies. Windowed examples use
@@ -37,6 +43,7 @@ include/softgl/          public API (header-only)
 examples/
   triangle/              minimal one-triangle program
   terrain/               task culling and mesh tessellation
+  meshlet/               clustered mesh with task and mesh culling
   flight_helmet/         Filament-style PBR renderer, view and benchmark
     ibl.hpp              environment map, SH, DFG and shadow helpers
 
@@ -84,9 +91,16 @@ structs.
 ```sh
 ./build/examples/triangle/triangle        # esc quits
 ./build/examples/terrain/terrain          # keys 1-4 change tessellation
+./build/examples/meshlet/meshlet_view     # grid of clustered tori
+./build/examples/meshlet/meshlet_bench 60 frame_meshlet.ppm 3 0
 ./build/examples/flight_helmet/helmet_view
 ./build/examples/flight_helmet/helmet_bench assets/flight_helmet 60 frame.ppm
 ```
+
+`meshlet_view` orbits with the left mouse button, zooms with the wheel, switches
+between the cluster and triangle mesh paths with `m`, selects culling with
+`1`-`4` (none, cone, frustum, both), and toggles auto rotation with space.
+`meshlet_bench` takes `[frames] [output.ppm] [culling] [mode]`.
 
 `helmet_view` rotates while the left mouse button is held. `helmet_bench` takes
 `[asset-dir] [frames] [output.ppm]` and prints average, median and percentile
@@ -164,14 +178,14 @@ Link the stages, create a program, and bind its inputs:
 ```cpp
 using Program = gl::Link<float, Task, Mesh, Fragment>;
 
-Program program(3, 1);          // vertices, tasks
+Program program(1, 1);          // mesh workgroups, tasks
 program.uniform.set("mvp", &mvp);
 program.mesh_attribute.set("position", position);
 program.mesh_attribute.set("color", color);
 ```
 
-Create a context, point it at a target, and draw. The last argument is the
-number of triangles in one task:
+Create a context, point it at a target, and draw. A fixed program uses the
+legacy task mask and passes the number of triangles in one task:
 
 ```cpp
 gl::Context context;
@@ -179,6 +193,62 @@ context.set_target(width, height, pixels);   // pixels are BGRA8
 context.clear_depth();
 context.draw(program, 1, { gl::Cull::Back, true, true });
 ```
+
+An emitting program does not need that argument. The task shader fills the
+mesh workgroup queue, and every emitted workgroup runs:
+
+```cpp
+context.draw(program, { gl::Cull::Back, true, true });
+```
+
+The task count can also come from a buffer. The first word is the count:
+
+```cpp
+unsigned dispatch = 4;
+context.draw_indirect(program, &dispatch, state);
+```
+
+A workgroup stage declares its size and uses a coroutine body. `SHARED(name,
+count, type)` gives every invocation of one workgroup the same storage:
+
+```cpp
+struct Item { unsigned instance; };
+
+template<typename T>
+struct Task {
+  TASK_SHADER_GROUP(Task, T, 32);       // 32 local invocations
+  TASK_PAYLOAD(Item);                   // the mesh stage declares the same type
+  SHARED(scratch, 32, unsigned);
+
+  GROUP_MAIN() {
+    scratch[gl_LocalInvocationIndex] = gl_LocalInvocationIndex;
+
+    co_await barrier();                 // all 32 writes are visible here
+
+    if (gl_LocalInvocationIndex == 0) {
+      taskPayloadSharedEXT.instance = 0;
+      EmitMeshTasks(1, 1, 1);
+    }
+
+    co_return;
+  }
+};
+```
+
+`gl_LocalInvocationIndex` is the invocation number. `gl_LocalSize` is the
+declared size. `barrier()` suspends until every invocation arrives. The
+scheduler then releases all of them together. The meshlet example uses the
+same pattern to cull clusters, compact a shared list, and emit the survivors.
+A mesh stage uses `MESH_SHADER_INDEXED_GROUP` or `MESH_SHADER_GROUP`.
+
+For that program, both stages declare the same payload type with
+`TASK_PAYLOAD` and `MESH_PAYLOAD`. The task stage uses `TASK_SHADER_EMIT`,
+writes `taskPayloadSharedEXT`, and calls `EmitMeshTasks(x, y, z)`. The mesh
+stage reads the payload and `gl_WorkGroupID`. An indexed mesh stage uses
+`MESH_SHADER_INDEXED`, declares `gl_MaxVertices` and `gl_MaxPrimitives`, and
+writes `gl_Position`, `gl_PrimitiveTriangleIndicesEXT`, `gl_VertexCount` and
+`gl_PrimitiveCount`. A mesh shader without `gl_MaxPrimitives` writes a
+triangle list and keeps the older interface.
 
 `set_target` can be called again for another target. It keeps the depth and bin
 storage, so per-pass targets do not allocate. `PipelineState` selects culling
@@ -191,18 +261,35 @@ and is used for fullscreen post-processing passes.
 `__COUNTER__`. `gl::Link` collects the probe lists of all stages, checks that a
 name has one type across stages, and builds name-indexed binding tables.
 
-**Vertex assembly.** A mesh shader runs once per triangle and writes into its
-own slab of `gl_MaxVertices` output vertices. `gl_Position` and the mesh
-varyings point into that slab, so a mesh invocation never allocates.
+**Vertex assembly.** A mesh workgroup runs its shader body and writes into its
+own slab. `gl_Position` and the mesh varyings point into that slab, so a mesh
+workgroup never allocates. A mesh shader with `gl_MaxPrimitives` writes unique
+vertices and triangle indices; the vertex and primitive limits are independent.
+A mesh shader without it writes a triangle list.
 
-**Clipping.** A mesh triangle that crosses the near plane splits into one or two
-triangles. The new vertices interpolate position and varyings. The clip plane is
-w = 1e-3, not w = 0. A vertex on the plane divides into huge pixel coordinates.
-The 1e-3 guard keeps the edge values in range.
+**Task emission.** A task shader that uses `TASK_SHADER_EMIT` and
+`TASK_PAYLOAD` calls `EmitMeshTasks(x, y, z)`. Each call appends the current
+payload to a work queue. The draw runs one mesh workgroup per record, and the
+mesh shader reads its payload plus `gl_WorkGroupID`, the position inside the
+emitted batch. The mesh workgroup count is the sum of the emissions, so culling
+and LOD selection shape the work before any mesh shader runs. A legacy task
+shader instead sets `gl_TaskCount`, and a fixed mesh invocation mask selects
+the work.
 
-**Binning.** After the mesh stage, the renderer projects each primitive, clips
-it against the screen, and appends it to per-slice bins for every 16x16 tile it
-touches. Binning is parallel over invocation ranges.
+**Clipping.** Each emitted primitive crosses the near plane at most once. A
+fully visible primitive is appended unchanged. A crossing primitive becomes a
+three or four point polygon, split into one or two triangles. The new vertices
+interpolate position and varyings and join the workgroup vertex pool. The
+clipped list is separate from the mesh index list, so a new triangle never
+overwrites an unread primitive. The clip plane is w = 1e-3, not w = 0. A vertex
+on the plane divides into huge pixel coordinates. The 1e-3 guard keeps the edge
+values in range.
+
+**Binning.** After the mesh stage, the renderer projects the workgroup vertex
+pool, turns its primitive list into raster triangles, and appends each triangle
+to per-slice bins for every 16x16 tile it touches. Binning is parallel over
+workgroup ranges. The bins store triangle indices, so a vertex shared by
+several primitives is projected and interpolated once.
 
 **Rasterization.** One 16x16 bin is one job. Inside the job, a triangle is
 tested against a tile with its edge functions sampled at the four tile corners.
@@ -213,6 +300,53 @@ This is the hierarchical traversal used by Larrabee. A triangle is tested in
 2x2 quads: one coverage mask drives a single fragment-shader invocation per
 quad, and the four colors are spilled to the four covered pixels. Depth is
 perspective-correct and strictly greater-wins.
+
+**Meshlets.** The meshlet example builds clusters on the CPU. Triangles grow
+over shared-edge adjacency until a cluster holds 64 vertices or 126 triangles.
+Each cluster stores a bounding sphere, a normal cone and its triangles as
+8-bit local indices, four triangles packed into three words. One task
+workgroup of 32 invocations runs per instance. The invocations cull the
+clusters in a strided loop and write a visibility flag for each cluster. A
+barrier follows. Invocation 0 compacts the flags in cluster order, and a
+second barrier follows. Invocation 0 then emits one mesh workgroup for each
+surviving cluster, with `{instance, cluster}` in the payload. A cluster is
+rejected when the bounding sphere misses the camera frustum or when
+`dot(view, axis) < -sin(cone angle)`: the whole normal cone then faces away.
+The test is conservative, so culling off and on produce the same image.
+
+The cluster mesh workgroup uses 8 invocations. Invocation 0 sets the output
+counts, a barrier follows, and the invocations then write disjoint vertices
+and primitives. It writes the 64 unique vertices once and indexes 126
+primitives into them. The primitive path makes the task emit one workgroup per
+primitive instead, and each workgroup writes three vertices. Both paths draw
+the same clusters and produce the same pixels. On a 230k triangle scene the
+cluster path is about two and a half times as fast as the primitive path,
+because it transforms each shared vertex once and enters binning once per
+cluster. The task emission cost is part of the measurement.
+
+**Workgroup execution.** A task or mesh stage can declare a local size N. The
+stage then runs N invocation objects. Each invocation is a coroutine. The
+scheduler resumes the invocations one at a time on one thread and keeps all N
+objects alive. A barrier suspends the current invocation and records its
+arrival. When the last invocation arrives, the scheduler marks every waiting
+invocation ready and resumes them. Shared memory is one zeroed block per
+workgroup, and every invocation binds the same block. The barrier supplies the
+ordering. A data race in the shader stays a data race. The model does not run
+the invocations on separate threads. It gives the same result as a lockstep
+workgroup when the shader uses uniform barrier control flow. Separate
+workgroups still run in parallel on the job system. The model does not provide
+subgroup operations or atomics. A shader that needs them is outside its scope.
+
+**Indirect task dispatch.** `draw_indirect` reads the task count from a
+buffer. The count is clamped to the linked task count. Each task owns a fixed
+slice of the emission queue, so a smaller count does not change the per-task
+quota. The mesh workgroup count still comes from the task emissions.
+
+The pipeline implements the dataflow of the modern task/mesh stages: dynamic
+workgroup creation, a task payload, `gl_WorkGroupID` inside the emitted batch,
+independent vertex and primitive output limits, indexed primitives shared
+inside a workgroup, local invocations, shared memory, barriers, and indirect
+task dispatch.
 
 **Scheduling.** The work-stealing pool spins for a short while before a worker
 blocks. Consecutive passes therefore do not pay a scheduler wake-up per

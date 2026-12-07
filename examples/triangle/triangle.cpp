@@ -76,7 +76,7 @@ main() {
   std::vector<std::uint32_t> buffer(WIDTH * HEIGHT);
   auto pixels = (unsigned char (*)[4])buffer.data();
 
-  Program program(3, 1);
+  Program program(1, 1);
 
   vec3 position[] = {
     {-0.6f, -0.6f, -2.0f},
