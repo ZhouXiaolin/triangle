@@ -19,18 +19,15 @@
 #include <cstddef>
 #include <vector>
 
-#include <glm/glm.hpp>
-
 #include "job_system.hpp"
 #include "shader.hpp"
 
 namespace gl {
+  // Twice the signed area of the triangle (x, y) of three clip positions.
   template<typename T>
   T
-  area2(::glm::vec<2,T> const& v0, ::glm::vec<2,T> const& v1, ::glm::vec<2,T> const& v2) {
-    auto a = ::glm::vec<3,T>(v1.x - v0.x, v1.y - v0.y, T(0));
-    auto b = ::glm::vec<3,T>(v2.x - v0.x, v2.y - v0.y, T(0));
-    return ::glm::cross(a, b).z;
+  area2(::gl::vec<2,T> const& v0, ::gl::vec<2,T> const& v1, ::gl::vec<2,T> const& v2) {
+    return (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
   }
 
   template<typename F>
@@ -86,7 +83,7 @@ namespace gl {
 
   template<typename T>
   bool
-  accept_triangle(::glm::vec<4,T> const& v0, ::glm::vec<4,T> const& v1, ::glm::vec<4,T> const& v2,
+  accept_triangle(::gl::vec<4,T> const& v0, ::gl::vec<4,T> const& v1, ::gl::vec<4,T> const& v2,
                   PipelineState const& state) {
     if (v0.w <= 0 || v1.w <= 0 || v2.w <= 0)
       return false;
@@ -408,7 +405,7 @@ namespace gl {
               } else {
                 auto pa = p.gl_Position[pt.a];
                 auto pb = p.gl_Position[pt.b];
-                p.gl_Position[dst] = ::glm::vec<4,T>(pa) + (::glm::vec<4,T>(pb) - ::glm::vec<4,T>(pa)) * pt.t;
+                p.gl_Position[dst] = pa + (pb - pa) * pt.t;
                 p.varying.data.lerp(dst, pt.a, pt.b, float(pt.t));
               }
 
@@ -424,10 +421,10 @@ namespace gl {
 
       for (::std::size_t k=0; k<out_count; ++k) {
         auto q = p.gl_Position[out + k];
-        auto ndc = ::glm::vec<3,T>(q) / q.w;
+        auto ndc = ::gl::vec<3,T>(q) / q.w;
         auto invw = T(1.0) / q.w;
-        p.gl_Position[out + k] = ::glm::vec<4,T>(
-          (ndc + T(1.0)) * T(0.5) * ::glm::vec<3,T>(T(width), T(height), T(1.0)), invw);
+        p.gl_Position[out + k] = ::gl::vec<4,T>(
+          (ndc + T(1.0)) * T(0.5) * ::gl::vec<3,T>(T(width), T(height), T(1.0)), invw);
         w[k] = invw;
       }
 
@@ -579,7 +576,7 @@ namespace gl {
 
       // Bounding-box quads that cover no pixel stop here, so the
       // perspective divide runs only for quads that shade.
-      ::glm::vec<3,T> P[lane::width];
+      ::gl::vec<3,T> P[lane::width];
 
       for (int l=0; l<lane::width; ++l) {
         int dx = l & 1, dy = l >> 1;
@@ -589,7 +586,7 @@ namespace gl {
         T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
         T inv = T(1) / (rd + T(dx) * dax + T(dy) * day);
 
-        P[l] = ::glm::vec<3,T> {w0 * inv, w1 * inv, w2 * inv};
+        P[l] = ::gl::vec<3,T> {w0 * inv, w1 * inv, w2 * inv};
       }
 
       if (!bound) {

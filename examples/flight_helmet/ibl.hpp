@@ -8,7 +8,8 @@
 //   DfgLut      prefiltered split-sum BRDF lookup table (multiscatter variant).
 //   ShadowMap   light-space depth map and a 3x3 PCF visibility query.
 //
-// These are optional utilities; the core rasterizer does not depend on them.
+// These helpers belong to the example; the core rasterizer does not depend
+// on them.
 
 #include <algorithm>
 #include <cmath>
@@ -19,10 +20,10 @@
 #include <string>
 #include <vector>
 
-#include <glm/glm.hpp>
+#include <softgl/math.hpp>
 
-#include "lane.hpp"
-#include "texture.hpp"
+#include <softgl/lane.hpp>
+#include <softgl/texture.hpp>
 
 namespace gl {
 
@@ -64,7 +65,7 @@ struct SH9 {
 struct ShadowMap {
   float const *data = nullptr;   // size*size RGBA float, linear light-space depth in x
   int size = 0;
-  ::glm::mat4 lightVP = ::glm::mat4(1.0f);
+  ::gl::mat4 lightVP = ::gl::mat4(1.0f);
   float texelWorld = 0.001f;
   float constantBias = 0.001f;
   float normalBias = 1.0f;
@@ -398,7 +399,7 @@ sample_env(EnvMap const &env, ::gl::lane::vec3 const &dir, ::gl::lane::f lod) {
     for (int k=0; k<3; ++k)
       out[k][i] = a[k] + (b[k] - a[k]) * t;
   }
-  return vec3(pack(out[0]), pack(out[1]), pack(out[2]));
+  return ::gl::lane::vec3(pack(out[0]), pack(out[1]), pack(out[2]));
 }
 
 inline ::gl::lane::vec3
@@ -431,7 +432,7 @@ sample_dfg(DfgLut const &lut, ::gl::lane::f NoV, ::gl::lane::f pr) {
       out[k][i] = top + (bottom - top) * dy;
     }
   }
-  return vec2(pack(out[0]), pack(out[1]));
+  return ::gl::lane::vec2(pack(out[0]), pack(out[1]));
 }
 
 // Filament reads the SH with the rotated normal (-x, y, -z).
@@ -439,7 +440,7 @@ inline ::gl::lane::vec3
 sh_irradiance(SH9 const &sh, ::gl::lane::vec3 const &n) {
   using namespace ::gl::lane;
   f nx = -n.x, ny = n.y, nz = -n.z;
-  vec3 r = sh.c[0];
+  ::gl::lane::vec3 r = sh.c[0];
   r = r + sh.c[1] * ny;
   r = r + sh.c[2] * nz;
   r = r + sh.c[3] * nx;
@@ -448,13 +449,13 @@ sh_irradiance(SH9 const &sh, ::gl::lane::vec3 const &n) {
   r = r + sh.c[6] * (f(3.0f) * nz * nz - f(1.0f));
   r = r + sh.c[7] * (nz * nx);
   r = r + sh.c[8] * (nx * nx - ny * ny);
-  return vec3(max(r.x, f(0.0f)), max(r.y, f(0.0f)), max(r.z, f(0.0f)));
+  return ::gl::lane::vec3(max(r.x, f(0.0f)), max(r.y, f(0.0f)), max(r.z, f(0.0f)));
 }
 
 inline ::gl::lane::vec4
-mul(::glm::mat4 const &m, ::gl::lane::vec3 const &p, ::gl::lane::f w) {
+mul(::gl::mat4 const &m, ::gl::lane::vec3 const &p, ::gl::lane::f w) {
   using namespace ::gl::lane;
-  return vec4(
+  return ::gl::lane::vec4(
     m[0][0] * p.x + m[1][0] * p.y + m[2][0] * p.z + m[3][0] * w,
     m[0][1] * p.x + m[1][1] * p.y + m[2][1] * p.z + m[3][1] * w,
     m[0][2] * p.x + m[1][2] * p.y + m[2][2] * p.z + m[3][2] * w,
@@ -469,8 +470,8 @@ shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
   if (!smap.data || smap.size == 0)
     return f(1.0f);
 
-  vec3 wp = p + n * f(smap.normalBias * smap.texelWorld);
-  vec4 clip = mul(smap.lightVP, wp, f(1.0f));
+  ::gl::lane::vec3 wp = p + n * f(smap.normalBias * smap.texelWorld);
+  ::gl::lane::vec4 clip = mul(smap.lightVP, wp, f(1.0f));
   f invw = f(1.0f) / clip.w;
   f u = clip.x * invw * f(0.5f) + f(0.5f);
   f v = clip.y * invw * f(0.5f) + f(0.5f);
@@ -481,8 +482,8 @@ shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
   f sum = f(0.0f);
   for (int j=-1; j<=1; ++j) {
     for (int i=-1; i<=1; ++i) {
-      vec2 uv = vec2(u + f(float(i)) * texel, v + f(float(j)) * texel);
-      vec4 t = texture_gl_nearest(sm, uv);
+      ::gl::lane::vec2 uv = ::gl::lane::vec2(u + f(float(i)) * texel, v + f(float(j)) * texel);
+      ::gl::lane::vec4 t = texture_gl_nearest(sm, uv);
       f stored = t.x;
       f inside = ltf(f(0.0f), uv.x) * gtf(f(1.0f), uv.x)
                * ltf(f(0.0f), uv.y) * gtf(f(1.0f), uv.y);

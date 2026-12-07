@@ -6,9 +6,6 @@
 #include <vector>
 
 #include <MiniFB.h>
-#include <glm/glm.hpp>
-#include <glm/gtc/constants.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 #include <softgl/softgl.hpp>
 
 namespace {
@@ -17,9 +14,9 @@ constexpr std::size_t WIDTH = 800;
 constexpr std::size_t HEIGHT = 600;
 
 using T = float;
-using vec2 = ::glm::vec<2,T>;
-using vec3 = ::glm::vec<3,T>;
-using mat4 = ::glm::mat<4,4,T>;
+using vec2 = ::gl::vec<2,T>;
+using vec3 = ::gl::vec<3,T>;
+using mat4 = ::gl::mat<4,4,T>;
 
 template<typename T>
 class Task {
@@ -109,9 +106,9 @@ main() {
 
     T t = std::chrono::duration<T>(std::chrono::steady_clock::now() - start).count();
 
-    mat4 model = ::glm::rotate(::glm::mat4(1.0f), t * T(0.8), vec3(T(0), T(1), T(0)));
-    mat4 view = ::glm::lookAt(vec3(T(0), T(0), T(0)), vec3(T(0), T(0), T(-1)), vec3(T(0), T(1), T(0)));
-    mat4 projection = ::glm::perspective(::glm::pi<T>() * T(0.25),
+    mat4 model = ::gl::rotate(::gl::mat4(1.0f), t * T(0.8), vec3(T(0), T(1), T(0)));
+    mat4 view = ::gl::lookAt(vec3(T(0), T(0), T(0)), vec3(T(0), T(0), T(-1)), vec3(T(0), T(1), T(0)));
+    mat4 projection = ::gl::perspective(::gl::pi<T>() * T(0.25),
                                         T(WIDTH) / T(HEIGHT), T(0.1), T(10.0));
     mvp = projection * view * model;
 

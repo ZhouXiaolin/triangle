@@ -19,28 +19,29 @@ interpolation, tile binning and parallel rasterization.
   once per 2x2 quad.
 - **Parallel by default.** Job groups, mesh work, binning and tile rasterization
   all use the same work-stealing job system.
-- **No external renderer.** Only `glm` is required. Windowed examples use
+- **No external renderer.** softgl has no dependencies. Windowed examples use
   `MiniFB`, image decoding uses `stb_image`.
 
 ## Layout
 
 ```
 include/softgl/          public API (header-only)
+  math.hpp               vec2/vec3/vec4, mat4 and camera helpers
   lane.hpp               4-wide scalar and vector math
   texture.hpp            Sampler2D, Sampler2DFloat and mip generation
   shader.hpp             shader macros and gl::Link
   context.hpp            depth buffer, tile bins and rasterizer
   job_system.hpp         work-stealing thread pool
-  ibl.hpp                optional environment map, SH, DFG and shadow helpers
   softgl.hpp             umbrella header
 
 examples/
   triangle/              minimal one-triangle program
   terrain/               task culling and mesh tessellation
   flight_helmet/         Filament-style PBR renderer, view and benchmark
+    ibl.hpp              environment map, SH, DFG and shadow helpers
 
 third_party/stb/         stb_image.h
-glm/                     submodule
+glm/                     external math library, not used by softgl
 minifb/                  submodule
 assets/                  local model and texture data (not in git)
 tools/                   asset conversion scripts
@@ -225,3 +226,9 @@ The algorithm is written once. The default is SSE. Define `SOFTGL_LANE8` with
 3 ms slower per frame, because the fragment stage is limited by texture
 sampling and memory, not by lane arithmetic. Texture sampling, `dFdx`/`dFdy`
 and most vector operations are defined on those types.
+
+**Math.** `math.hpp` provides the plain types `gl::vec2/3/4` and `gl::mat4`.
+Uniforms, attributes and CPU code use these types. The header also provides
+`dot`, `cross`, `normalize`, `min`, `max`, `lookAt`, `perspective` and `rotate`.
+The plain types and the lane types stay separate. softgl does not depend on an
+external math library.

@@ -6,9 +6,6 @@
 #include <vector>
 
 #include <MiniFB.h>
-#include <glm/glm.hpp>
-#include <glm/gtc/constants.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 #include <softgl/softgl.hpp>
 
 namespace {
@@ -16,9 +13,9 @@ namespace {
   constexpr ::std::size_t HEIGHT = 600;
 
   using T = float;
-  using vec2 = ::glm::vec<2,T>;
-  using vec3 = ::glm::vec<3,T>;
-  using mat4 = ::glm::mat<4,4,T>;
+  using vec2 = ::gl::vec<2,T>;
+  using vec3 = ::gl::vec<3,T>;
+  using mat4 = ::gl::mat<4,4,T>;
 
   constexpr int GRID = 20;
   constexpr T EXTENT = 12;
@@ -224,8 +221,8 @@ namespace {
       T angle = t * T(0.25);
       vec3 eye(::std::cos(angle) * T(16), ::std::sin(angle) * T(16), T(9));
 
-      mvp = ::glm::perspective(::glm::pi<T>() * T(0.25), T(WIDTH) / T(HEIGHT), T(0.5), T(80.0))
-          * ::glm::lookAt(eye, vec3(T(0)), vec3(T(0), T(0), T(1)));
+      mvp = ::gl::perspective(::gl::pi<T>() * T(0.25), T(WIDTH) / T(HEIGHT), T(0.5), T(80.0))
+          * ::gl::lookAt(eye, vec3(T(0)), vec3(T(0), T(0), T(1)));
     }
 
     ::std::size_t

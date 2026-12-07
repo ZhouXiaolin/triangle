@@ -23,7 +23,6 @@ add_library(softgl::softgl ALIAS softgl)
 
 target_include_directories(softgl INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/glm>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb>)
 
 target_compile_features(softgl INTERFACE cxx_std_23)

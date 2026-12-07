@@ -20,14 +20,14 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include <glm/glm.hpp>
+#include "math.hpp"
 
 #include "lane.hpp"
 
 namespace gl {
   template<typename T, typename U>
   U
-  interpolate(::glm::vec<3,T> const& P, U const& x, U const& y, U const& z) {
+  interpolate(::gl::vec<3,T> const& P, U const& x, U const& y, U const& z) {
     return P.x * x + P.y * y + P.z * z;
   }
 
@@ -43,17 +43,17 @@ namespace gl {
 
   template<>
   struct plain<::gl::lane::vec<2>> {
-    using TYPE = ::glm::vec<2,float>;
+    using TYPE = ::gl::vec<2,float>;
   };
 
   template<>
   struct plain<::gl::lane::vec<3>> {
-    using TYPE = ::glm::vec<3,float>;
+    using TYPE = ::gl::vec<3,float>;
   };
 
   template<>
   struct plain<::gl::lane::vec<4>> {
-    using TYPE = ::glm::vec<4,float>;
+    using TYPE = ::gl::vec<4,float>;
   };
 
   template<typename T>
@@ -74,17 +74,17 @@ namespace gl {
   }
 
   inline ::gl::lane::vec<2>
-  pack_lanes(::glm::vec<2,float> const (&v)[lane::width]) {
+  pack_lanes(::gl::vec<2,float> const (&v)[lane::width]) {
     return ::gl::lane::vec<2>(pack_lanes(v, 0), pack_lanes(v, 1));
   }
 
   inline ::gl::lane::vec<3>
-  pack_lanes(::glm::vec<3,float> const (&v)[lane::width]) {
+  pack_lanes(::gl::vec<3,float> const (&v)[lane::width]) {
     return ::gl::lane::vec<3>(pack_lanes(v, 0), pack_lanes(v, 1), pack_lanes(v, 2));
   }
 
   inline ::gl::lane::vec<4>
-  pack_lanes(::glm::vec<4,float> const (&v)[lane::width]) {
+  pack_lanes(::gl::vec<4,float> const (&v)[lane::width]) {
     return ::gl::lane::vec<4>(pack_lanes(v, 0), pack_lanes(v, 1), pack_lanes(v, 2), pack_lanes(v, 3));
   }
 
@@ -443,12 +443,10 @@ namespace gl {
       using Mesh = MeshStage<T>;
       using Fragment = F<T>;
 
-      using vec2 = ::glm::vec<2,T>;
-      using vec3 = ::glm::vec<3,T>;
-      using vec4 = ::glm::vec<4,T>;
-      using mat2 = ::glm::mat<2,2,T>;
-      using mat3 = ::glm::mat<3,3,T>;
-      using mat4 = ::glm::mat<4,4,T>;
+      using vec2 = ::gl::vec<2,T>;
+      using vec3 = ::gl::vec<3,T>;
+      using vec4 = ::gl::vec<4,T>;
+      using mat4 = ::gl::mat<4,4,T>;
 
       using task_uniforms = MEMBERS<kind::uniform, Task>;
       using mesh_uniforms = MEMBERS<kind::uniform, Mesh>;
@@ -632,12 +630,10 @@ namespace gl {
 #define TASK_SHADER(T,F)                                                \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
-  using vec2 = ::glm::vec<2,F>;                                         \
-  using vec3 = ::glm::vec<3,F>;                                         \
-  using vec4 = ::glm::vec<4,F>;                                         \
-  using mat2 = ::glm::mat<2,2,F>;                                       \
-  using mat3 = ::glm::mat<3,3,F>;                                       \
-  using mat4 = ::glm::mat<4,4,F>;                                       \
+  using vec2 = ::gl::vec<2,F>;                                          \
+  using vec3 = ::gl::vec<3,F>;                                          \
+  using vec4 = ::gl::vec<4,F>;                                          \
+  using mat4 = ::gl::mat<4,4,F>;                                        \
   union {                                                               \
     struct {                                                            \
       unsigned& gl_TaskCount;                                           \
@@ -648,12 +644,10 @@ namespace gl {
 #define MESH_SHADER(T,F)                                                \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
-  using vec2 = ::glm::vec<2,F>;                                         \
-  using vec3 = ::glm::vec<3,F>;                                         \
-  using vec4 = ::glm::vec<4,F>;                                         \
-  using mat2 = ::glm::mat<2,2,F>;                                       \
-  using mat3 = ::glm::mat<3,3,F>;                                       \
-  using mat4 = ::glm::mat<4,4,F>;                                       \
+  using vec2 = ::gl::vec<2,F>;                                          \
+  using vec3 = ::gl::vec<3,F>;                                          \
+  using vec4 = ::gl::vec<4,F>;                                          \
+  using mat4 = ::gl::mat<4,4,F>;                                        \
   vec4 *gl_Position;                                                    \
   unsigned gl_VertexCount
 
@@ -663,9 +657,7 @@ namespace gl {
   using vec2 = ::gl::lane::vec<2>;                                      \
   using vec3 = ::gl::lane::vec<3>;                                      \
   using vec4 = ::gl::lane::vec<4>;                                      \
-  using mat2 = ::glm::mat<2,2,F>;                                       \
-  using mat3 = ::glm::mat<3,3,F>;                                       \
-  using mat4 = ::glm::mat<4,4,F>;                                       \
+  using mat4 = ::gl::mat<4,4,F>;                                        \
   union {                                                               \
     struct {                                                            \
       vec4& gl_FragColor;                                               \

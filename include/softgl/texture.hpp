@@ -14,8 +14,6 @@
 #include <cstring>
 #include <vector>
 
-#include <glm/glm.hpp>
-
 #include "lane.hpp"
 
 namespace gl {

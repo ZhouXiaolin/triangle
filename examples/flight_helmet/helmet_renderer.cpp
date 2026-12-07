@@ -11,10 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <glm/glm.hpp>
-#include <glm/gtc/constants.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 #include <softgl/softgl.hpp>
+
+#include "ibl.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -728,10 +727,10 @@ public:
 };
 
 using T = float;
-using vec3 = ::glm::vec<3,T>;
-  using vec2 = ::glm::vec<2,T>;
-  using vec4 = ::glm::vec<4,T>;
-  using mat4 = ::glm::mat<4,4,T>;
+using vec3 = ::gl::vec<3,T>;
+  using vec2 = ::gl::vec<2,T>;
+  using vec4 = ::gl::vec<4,T>;
+  using mat4 = ::gl::mat<4,4,T>;
   using ShadowProgram = ::gl::Link<T, Task, ShadowMesh, ShadowFragment>;
   using Program = ::gl::Link<T, Task, Mesh, Fragment>;
   using SkyProgram = ::gl::Link<T, SkyTask, SkyMesh, SkyFragment>;
@@ -756,9 +755,9 @@ using vec3 = ::glm::vec<3,T>;
 namespace helmet {
 
 struct Renderer::Impl {
-    using vec2 = ::glm::vec<2,float>;
-    using vec3 = ::glm::vec<3,float>;
-    using vec4 = ::glm::vec<4,float>;
+    using vec2 = ::gl::vec<2,float>;
+    using vec3 = ::gl::vec<3,float>;
+    using vec4 = ::gl::vec<4,float>;
 
     std::string asset_dir;
     size_t width, height;
@@ -949,8 +948,8 @@ struct Renderer::Impl {
           size_t e = ::std::min(b + TRIANGLES_PER_TASK * 3, begin + count);
           vec3 lo = position[b], hi = lo;
           for (size_t i=b+1; i<e; ++i) {
-            lo = ::glm::min(lo, position[i]);
-            hi = ::glm::max(hi, position[i]);
+            lo = ::gl::min(lo, position[i]);
+            hi = ::gl::max(hi, position[i]);
           }
           bounds_min[m][t] = lo;
           bounds_max[m][t] = hi;
@@ -993,24 +992,24 @@ struct Renderer::Impl {
 
       // Sun direction and intensity estimated from the unrotated SH,
       // exactly like Filament's IndirectLight.
-      glm::vec3 sc[9];
+      ::gl::vec3 sc[9];
       for (int i=0; i<9; ++i)
-        sc[i] = glm::vec3(sh.plain[i*3+0], sh.plain[i*3+1], sh.plain[i*3+2]);
-      glm::vec3 wr = 0.2126f * sc[3] + 0.7152f * sc[1] + 0.0722f * sc[2];
-      glm::vec3 dirEstimate = -glm::normalize(wr);
-      glm::vec3 toLight = -dirEstimate;
+        sc[i] = ::gl::vec3(sh.plain[i*3+0], sh.plain[i*3+1], sh.plain[i*3+2]);
+      ::gl::vec3 wr = 0.2126f * sc[3] + 0.7152f * sc[1] + 0.0722f * sc[2];
+      ::gl::vec3 dirEstimate = -::gl::normalize(wr);
+      ::gl::vec3 toLight = -dirEstimate;
       float Ld[9] = {1.0f, toLight.y, toLight.z, toLight.x,
                      toLight.y * toLight.x, toLight.y * toLight.z,
                      3.0f * toLight.z * toLight.z - 1.0f,
                      toLight.z * toLight.x,
                      toLight.x * toLight.x - toLight.y * toLight.y};
-      glm::vec3 LdDotLe(0.0f);
+      ::gl::vec3 LdDotLe(0.0f);
       for (int i=0; i<9; ++i)
         LdDotLe += Ld[i] * sc[i];
       LdDotLe *= 3.14159265358979f;
-      LdDotLe = glm::max(LdDotLe, glm::vec3(0.0f));
-      float sunEstIntensity = glm::max(LdDotLe.x, glm::max(LdDotLe.y, LdDotLe.z));
-      glm::vec3 sunEstColor = LdDotLe / sunEstIntensity;
+      LdDotLe = ::gl::max(LdDotLe, ::gl::vec3(0.0f));
+      float sunEstIntensity = std::max(LdDotLe.x, std::max(LdDotLe.y, LdDotLe.z));
+      ::gl::vec3 sunEstColor = LdDotLe / sunEstIntensity;
 
       sunDir = ::gl::lane::vec3(::gl::lane::f(toLight.x), ::gl::lane::f(toLight.y),
                                 ::gl::lane::f(toLight.z));
@@ -1064,12 +1063,12 @@ struct Renderer::Impl {
       // ---- sun shadow map (light and model are static: render once) -------
       {
         constexpr int SHADOW_SIZE = 1024;
-        vec3 L = ::glm::normalize(toLight);
+        vec3 L = ::gl::normalize(toLight);
         T dist = radius * T(3.0f);
         vec3 lightPos = center + L * dist;
-        mat4 lightView = ::glm::lookAt(lightPos, center, vec3(T(0), T(1), T(0)));
+        mat4 lightView = ::gl::lookAt(lightPos, center, vec3(T(0), T(1), T(0)));
         T fov = T(2) * ::std::atan(radius * T(1.3f) / dist);
-        mat4 lightProj = ::glm::perspective(fov, T(1.0),
+        mat4 lightProj = ::gl::perspective(fov, T(1.0),
                                             dist - radius * T(2),
                                             dist + radius * T(2));
         lightVP = lightProj * lightView;
@@ -1126,8 +1125,8 @@ struct Renderer::Impl {
       cameraUp = ::gl::lane::vec3(trueUp.x,trueUp.y,trueUp.z);
       cameraForward = ::gl::lane::vec3(look.x,look.y,look.z);
       T aspect = T(width) / T(height);
-      mat4 projection = ::glm::perspective(::glm::pi<T>() / T(6.0f), aspect, T(0.05), T(50.0));
-      mat4 view = ::glm::lookAt(eye, target, up);
+      mat4 projection = ::gl::perspective(::gl::pi<T>() / T(6.0f), aspect, T(0.05), T(50.0));
+      mat4 view = ::gl::lookAt(eye, target, up);
       mvp = projection * view;
     }
 
