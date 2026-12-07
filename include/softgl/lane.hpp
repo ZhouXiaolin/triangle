@@ -330,6 +330,10 @@ inline f
 floorf(f x) {
 #if defined(GL_LANE_SSE) && defined(__SSE4_1__)
   return f(_mm_round_ps(x.v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+#elif defined(GL_LANE_SSE)
+  alignas(16) float a[4];
+  _mm_storeu_ps(a, x.v);
+  return f(::std::floor(a[0]), ::std::floor(a[1]), ::std::floor(a[2]), ::std::floor(a[3]));
 #else
   return f(::std::floor(x.v[0]), ::std::floor(x.v[1]), ::std::floor(x.v[2]), ::std::floor(x.v[3]));
 #endif

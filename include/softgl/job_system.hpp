@@ -19,6 +19,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define SOFTGL_JOB_PAUSE() _mm_pause()
+#else
+#define SOFTGL_JOB_PAUSE() ::std::this_thread::yield()
+#endif
+
 namespace gl {
 
 class JobSystem {
@@ -28,8 +35,12 @@ public:
 
   explicit JobSystem(::std::size_t threads = 0)
     : stop_(false), queued_(0), mutex_(), wake_(), done_() {
-    if (threads == 0)
+    if (threads == 0) {
       threads = ::std::thread::hardware_concurrency();
+      // The calling thread runs range work too, so leave one core for it.
+      if (threads > 1)
+        --threads;
+    }
     if (threads == 0)
       threads = 1;
     if (char const* s = ::std::getenv("SOFTGL_THREADS")) {
@@ -89,10 +100,15 @@ public:
     ForData<F> data {f, count, chunk, helpers, *this};
     ::std::array<Job, max_threads> jobs;
 
-    for (::std::size_t i=0; i<helpers; ++i) {
-      jobs[i] = Job {&ForData<F>::entry, &data};
-      put(&jobs[i]);
+    {
+      ::std::lock_guard lock(mutex_);
+      for (::std::size_t i=0; i<helpers; ++i) {
+        jobs[i] = Job {&ForData<F>::entry, &data};
+        queued_.fetch_add(1, ::std::memory_order_relaxed);
+        submit_->queue.push(&jobs[i]);
+      }
     }
+    wake_.notify_all();
 
     data.run();
     data.wait();
@@ -135,6 +151,14 @@ private:
 
     void
     wait() {
+      // Stay on the CPU for a short while: waking through the condition
+      // variable costs hundreds of microseconds on some systems.
+      for (int spin=0; spin<2000; ++spin) {
+        if (remaining.load(::std::memory_order_acquire) == 0)
+          return;
+        SOFTGL_JOB_PAUSE();
+      }
+
       ::std::unique_lock lock(system.mutex_);
       system.done_.wait(lock, [this] {
         return remaining.load(::std::memory_order_acquire) == 0;
@@ -157,16 +181,6 @@ private:
       self.finish();
     }
   };
-
-  void
-  put(Job* job) {
-    {
-      ::std::lock_guard lock(mutex_);
-      queued_.fetch_add(1, ::std::memory_order_seq_cst);
-      submit_->queue.push(job);
-    }
-    wake_.notify_all();
-  }
 
   Job*
   take(::std::size_t index) {
@@ -210,6 +224,19 @@ private:
         job->function(job->data);
         continue;
       }
+
+      // Spin briefly before blocking so consecutive parallel_for calls do not
+      // pay a scheduler wake-up for every phase.
+      bool ready = false;
+      for (int spin=0; spin<2000; ++spin) {
+        if (queued_.load(::std::memory_order_acquire) > 0) {
+          ready = true;
+          break;
+        }
+        SOFTGL_JOB_PAUSE();
+      }
+      if (ready)
+        continue;
 
       ::std::unique_lock lock(mutex_);
       wake_.wait(lock, [this] {
