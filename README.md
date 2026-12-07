@@ -6,8 +6,8 @@ evaluated four pixels at a time.
 
 The project started as an exercise: OpenGL tutorials explain the API, but not
 how the pipeline fits together. softgl implements the interesting parts —
-shader linking, task/mesh/fragment stages, triangle setup, perspective-correct
-interpolation, tile binning and parallel rasterization.
+shader linking, task/mesh/fragment stages, compute dispatch, triangle setup,
+perspective-correct interpolation, tile binning and parallel rasterization.
 
 ## Features
 
@@ -18,13 +18,25 @@ interpolation, tile binning and parallel rasterization.
   workgroups through a payload queue. A mesh shader writes vertices plus
   triangle indices, or a plain triangle list. A fragment shader runs once per
   2x2 quad.
-- **Workgroup execution.** A task or mesh shader can declare a local size. Each
-  local invocation runs as a coroutine. `SHARED` memory belongs to one
-  workgroup. `co_await barrier()` releases all invocations together.
-- **Indirect dispatch.** `draw_indirect` reads the task count from a buffer.
-  The task stage then emits the mesh workgroups.
-- **Parallel by default.** Job groups, mesh work, binning and tile rasterization
-  all use the same work-stealing job system.
+- **Workgroup execution.** A task, mesh or compute shader can declare a local
+  size. Each local invocation is a coroutine. `SHARED` memory belongs to one
+  workgroup. `co_await barrier()` suspends the invocation until every local
+  invocation arrives, then releases the whole phase together.
+- **Compute.** `COMPUTE_SHADER` runs each invocation as plain job-system work.
+  `COMPUTE_SHADER_GROUP` runs each local invocation as a coroutine on the same
+  work-stealing pool as the graphics stages, so barriers never block a worker.
+  `BUFFER` exposes read-only or read-write storage buffers, and `atomicAdd`,
+  `atomicMin`, `atomicMax` and the other atomics operate on them.
+  `context.dispatch(program, x, y, z)` maps global invocations to workgroups.
+- **Indirect mesh tasks.** `draw_indirect` reads `MeshTasksIndirect` records.
+  Each record supplies a task count and a base instance. `gl_DrawID` and
+  `gl_BaseInstance` reach the task and mesh stages.
+- **Blending.** `PipelineState::blend` selects source and destination factors
+  and the blend operation for color and alpha.
+- **Runtime textures.** `Texture2D` uses one type for RGBA8, sRGB and RGBA32F
+  data, with an optional mip chain.
+- **Parallel by default.** Job groups, compute work, mesh work, binning and
+  tile rasterization all use the same work-stealing job system.
 - **No external renderer.** softgl has no dependencies. Windowed examples use
   `MiniFB`, image decoding uses `stb_image`.
 
@@ -34,14 +46,16 @@ interpolation, tile binning and parallel rasterization.
 include/softgl/          public API (header-only)
   math.hpp               vec2/vec3/vec4, mat4 and camera helpers
   lane.hpp               4-wide scalar and vector math
-  texture.hpp            Sampler2D, Sampler2DFloat and mip generation
-  shader.hpp             shader macros and gl::Link
+  texture.hpp            Texture2D with runtime formats and mip generation
+  shader.hpp             shader macros, Program concepts and GraphicsLink/ComputeLink
   context.hpp            depth buffer, tile bins and rasterizer
   job_system.hpp         work-stealing thread pool
   softgl.hpp             umbrella header
 
 examples/
   triangle/              minimal one-triangle program
+  blend/                 offscreen blend check
+  compute/               storage buffers, shared memory and atomics
   terrain/               task culling and mesh tessellation
   meshlet/               clustered mesh with task and mesh culling
   flight_helmet/         Filament-style PBR renderer, view and benchmark
@@ -90,6 +104,8 @@ structs.
 
 ```sh
 ./build/examples/triangle/triangle        # esc quits
+./build/examples/blend/blend              # offscreen blend check
+./build/examples/compute/compute          # compute storage/atomics check
 ./build/examples/terrain/terrain          # keys 1-4 change tessellation
 ./build/examples/meshlet/meshlet_view     # grid of clustered tori
 ./build/examples/meshlet/meshlet_bench 60 frame_meshlet.ppm 3 0
@@ -176,7 +192,7 @@ struct Fragment {
 Link the stages, create a program, and bind its inputs:
 
 ```cpp
-using Program = gl::Link<float, Task, Mesh, Fragment>;
+using Program = gl::GraphicsLink<float, Task, Mesh, Fragment>;
 
 Program program(1, 1);          // mesh workgroups, tasks
 program.uniform.set("mvp", &mvp);
@@ -201,15 +217,24 @@ mesh workgroup queue, and every emitted workgroup runs:
 context.draw(program, { gl::Cull::Back, true, true });
 ```
 
-The task count can also come from a buffer. The first word is the count:
+The task count can also come from buffers. Each record supplies a task count
+and a base instance:
 
 ```cpp
-unsigned dispatch = 4;
-context.draw_indirect(program, &dispatch, state);
+gl::MeshTasksIndirect dispatch[2] = {
+  { 1, 0 },
+  { 3, 1 }
+};
+
+context.draw_indirect(program, dispatch, 2, state);
 ```
 
-A workgroup stage declares its size and uses a coroutine body. `SHARED(name,
-count, type)` gives every invocation of one workgroup the same storage:
+The record index reaches the shaders as `gl_DrawID`. `gl_BaseInstance` is the
+record's base instance. `gl_WorkGroupID.x` is local to the record.
+
+A task or mesh workgroup stage declares its size and uses a coroutine body.
+`SHARED(name, count, type)` gives every invocation of one workgroup the same
+storage:
 
 ```cpp
 struct Item { unsigned instance; };
@@ -250,15 +275,103 @@ writes `gl_Position`, `gl_PrimitiveTriangleIndicesEXT`, `gl_VertexCount` and
 `gl_PrimitiveCount`. A mesh shader without `gl_MaxPrimitives` writes a
 triangle list and keeps the older interface.
 
+A plain compute shader runs each global invocation as one job. It cannot use
+`SHARED` or `barrier()`:
+
+```cpp
+template<typename T>
+struct Scale {
+  COMPUTE_SHADER(Scale, T, 64);
+
+  UNIFORM(count, unsigned);
+  BUFFER(input, float const *);
+  BUFFER(output, float *);
+
+  void main() {
+    unsigned i = gl_GlobalInvocationID.x;
+
+    if (i < count)
+      output[i] = input[i] * 2.0f;
+  }
+};
+```
+
+A compute shader that needs shared memory uses the workgroup variant. Each
+local invocation is a coroutine on the shared work-stealing pool. A barrier
+suspends the invocation and returns the worker to the pool, so no worker
+blocks:
+
+```cpp
+template<typename T>
+struct Reduce {
+  COMPUTE_SHADER_GROUP(Reduce, T, 64);
+
+  UNIFORM(count, unsigned);
+  BUFFER(input, float const *);
+  BUFFER(sum, float *);
+  SHARED(tile, 64, float);
+
+  GROUP_MAIN() {
+    unsigned i = gl_GlobalInvocationID.x;
+    tile[gl_LocalInvocationIndex] = i < count ? input[i] : 0.0f;
+
+    co_await barrier();
+
+    if (gl_LocalInvocationIndex == 0) {
+      float s = 0.0f;
+
+      for (unsigned j=0; j<64; ++j)
+        s += tile[j];
+
+      atomicAdd(sum, s);
+    }
+  }
+};
+
+gl::ComputeLink<float, Reduce> program;
+program.uniform.set("count", &count);
+program.buffer.set("input", &input_ptr);
+program.buffer.set("sum", &sum_ptr);
+
+context.dispatch(program, (count + 63) / 64);
+```
+
+`BUFFER(name, type)` declares a storage buffer. A `float const *` binding is
+read-only; a `float *` binding is read-write. `atomicAdd`, `atomicMin`,
+`atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicExchange` and
+`atomicCompSwap` operate on buffer elements. Shared memory is zeroed before
+each workgroup. The local size is the declared workgroup size. A dispatch
+returns after every invocation has finished.
+
 `set_target` can be called again for another target. It keeps the depth and bin
-storage, so per-pass targets do not allocate. `PipelineState` selects culling
-and depth test/write per draw. `draw_fullscreen(program, state)` skips binning
-and is used for fullscreen post-processing passes.
+storage, so per-pass targets do not allocate. `PipelineState` selects culling,
+depth test/write and blending per draw. For blending:
+
+```cpp
+state.blend.enable = true;
+state.blend.src_color = gl::BlendFactor::SrcAlpha;
+state.blend.dst_color = gl::BlendFactor::OneMinusSrcAlpha;
+```
+
+`draw_fullscreen(program, state)` skips binning and is used for fullscreen
+post-processing passes.
+
+`Texture2D` holds one resource with a runtime `TextureFormat`:
+
+```cpp
+gl::Texture2D texture(pixels, width, height, gl::TextureFormat::RGBA8_sRGB);
+gl::build_mipmaps(texture, mip_storage);
+```
+
+The formats are `RGBA8`, `RGBA8_sRGB` and `RGBA32F`. `texture()` filters and
+decodes sRGB data. `texture_gl()` and `texture_gl_nearest()` use GL
+conventions. `build_mipmaps` has an overload for RGBA8 byte storage and one for
+RGBA32F float storage.
 
 ## How it works
 
 **Linking.** Shader members are recorded with hidden friend probes counted by
-`__COUNTER__`. `gl::Link` collects the probe lists of all stages, checks that a
+`__COUNTER__`. `gl::GraphicsLink` collects the probe lists of all stages, checks that a
 name has one type across stages, and builds name-indexed binding tables.
 
 **Vertex assembly.** A mesh workgroup runs its shader body and writes into its
@@ -324,32 +437,45 @@ cluster path is about two and a half times as fast as the primitive path,
 because it transforms each shared vertex once and enters binning once per
 cluster. The task emission cost is part of the measurement.
 
-**Workgroup execution.** A task or mesh stage can declare a local size N. The
-stage then runs N invocation objects. Each invocation is a coroutine. The
-scheduler resumes the invocations one at a time on one thread and keeps all N
-objects alive. A barrier suspends the current invocation and records its
-arrival. When the last invocation arrives, the scheduler marks every waiting
-invocation ready and resumes them. Shared memory is one zeroed block per
-workgroup, and every invocation binds the same block. The barrier supplies the
-ordering. A data race in the shader stays a data race. The model does not run
-the invocations on separate threads. It gives the same result as a lockstep
-workgroup when the shader uses uniform barrier control flow. Separate
-workgroups still run in parallel on the job system. The model does not provide
-subgroup operations or atomics. A shader that needs them is outside its scope.
+**Workgroup execution.** A task, mesh or compute stage can declare a local size
+N. The stage runs N invocation objects. Each invocation is a coroutine. A
+barrier suspends the invocation and records its arrival. When the last
+invocation arrives, the scheduler releases every waiter together.
 
-**Indirect task dispatch.** `draw_indirect` reads the task count from a
-buffer. The count is clamped to the linked task count. Each task owns a fixed
-slice of the emission queue, so a smaller count does not change the per-task
-quota. The mesh workgroup count still comes from the task emissions.
+Small graphics workgroups run cooperatively on the calling worker. Thousands of
+workgroups then keep every core busy without a task per invocation. Larger
+graphics workgroups and every compute workgroup submit each invocation to the
+same work-stealing pool. A suspended invocation returns its worker to the pool,
+so a barrier never blocks a worker. Each workgroup owns an arena for its
+coroutine frames.
+
+A plain `COMPUTE_SHADER` has no workgroup. Its invocations run as independent
+job-system jobs.
+
+A barrier must be in uniform control flow. An invocation that returns before a
+barrier can deadlock the workgroup. A data race in the shader stays a data race.
+Storage-buffer atomics coordinate workgroups. The model does not provide
+subgroup operations.
+
+**Indirect mesh tasks.** `draw_indirect` reads an array of
+`MeshTasksIndirect` records. A record supplies a task count and a base
+instance. The records are flattened into the linked task capacity. Within a
+record, `gl_WorkGroupID.x` starts at zero. `gl_DrawID` is the record index and
+`gl_BaseInstance` is the record's base. A task owns a fixed slice of the
+emission queue, so a smaller count does not change the per-task quota. The
+mesh workgroup count still comes from the task emissions.
 
 The pipeline implements the dataflow of the modern task/mesh stages: dynamic
 workgroup creation, a task payload, `gl_WorkGroupID` inside the emitted batch,
 independent vertex and primitive output limits, indexed primitives shared
 inside a workgroup, local invocations, shared memory, barriers, and indirect
-task dispatch.
+mesh-task dispatch. Graphics and compute use the same workgroup coroutine
+model and the same work-stealing pool: a barrier suspends an invocation and
+never blocks a worker.
 
-**Scheduling.** The work-stealing pool spins for a short while before a worker
-blocks. Consecutive passes therefore do not pay a scheduler wake-up per
+**Scheduling.** Task, mesh, fragment, group compute, binning and rasterization
+all use the same work-stealing pool. The pool spins for a short while before a
+worker blocks. Consecutive passes therefore do not pay a scheduler wake-up per
 `parallel_for`. By default the pool creates one worker per hardware thread
 minus one, because the calling thread also runs range work.
 

@@ -9,6 +9,7 @@
 //   context.set_target(width, height, bgra_pixels, hdr_pixels);
 //   context.draw(program, state);                      // task emits workgroups
 //   context.draw(program, triangles_per_task, state);  // fixed task mask
+//   context.dispatch(compute_link, x, y, z);           // compute workgroups
 //
 // set_target reuses the depth and bin storage, so a frame loop reconfigures
 // per-pass targets without allocating. The color target is BGRA8, or RGBA32F
@@ -18,6 +19,8 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <vector>
 
 #include "job_system.hpp"
@@ -38,8 +41,8 @@ namespace gl {
   }
 
   namespace detail {
-    // Per-thread storage for one workgroup. The buffers grow to the largest
-    // workgroup and are reused for every workgroup on the thread.
+    // Per-thread storage for a plain stage. A workgroup stage owns its
+    // storage, because its invocations can resume on any worker.
     inline void *
     workgroup_registers(::std::size_t bytes) {
       thread_local ::std::vector<unsigned char> buffer;
@@ -63,15 +66,26 @@ namespace gl {
     return static_cast<unsigned char>(v * 255.0f + 0.5f);
   }
 
+  // Every linked program exposes the shader numeric types and the uniform
+  // binding block. Graphics and compute programs refine this base.
   template<typename P>
-  concept program = requires (P &p, P const &pc, ::std::size_t n,
-                              typename P::Mesh &v, typename P::Float const *w,
-                              typename P::vec3 const &q) {
+  concept program = requires (P &p) {
+    typename P::Float;
+    typename P::vec2;
+    typename P::vec3;
+    typename P::vec4;
+    typename P::mat4;
+    p.uniform;
+  };
+
+  template<typename P>
+  concept graphics_program = program<P> &&
+    requires (P &p, P const &pc, ::std::size_t n,
+              typename P::Mesh &v, typename P::Float const *w,
+              typename P::vec3 const &q) {
     typename P::Task;
     typename P::Mesh;
     typename P::Fragment;
-    typename P::Float;
-    typename P::vec3;
     { pc.mesh_groups } -> ::std::convertible_to<::std::size_t>;
     { pc.tasks } -> ::std::convertible_to<::std::size_t>;
     { pc.invocations } -> ::std::convertible_to<::std::size_t>;
@@ -88,12 +102,22 @@ namespace gl {
     p.mesh_group_count();
     p.active_group(n, n);
     p.emitted(n);
-    p.uniform;
     p.task_attribute;
     p.mesh_attribute;
     p.varying;
     { P::fix_varying(&v, w, n) };
     p.interpolate(q, n, n, n);
+  };
+
+  template<typename P>
+  concept compute_program = program<P> &&
+    requires (P &p, typename P::Shader *s, void *base) {
+    typename P::Shader;
+    { P::local_size } -> ::std::convertible_to<::std::size_t>;
+    { P::shared_bytes } -> ::std::convertible_to<::std::size_t>;
+    { P::group } -> ::std::convertible_to<bool>;
+    p.buffer;
+    p.bind_shared(s, base);
   };
 
   enum class Cull {
@@ -102,11 +126,116 @@ namespace gl {
     Front
   };
 
+  enum class BlendFactor {
+    Zero,
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    SrcAlphaSaturate
+  };
+
+  enum class BlendOp {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max
+  };
+
+  struct BlendState {
+    bool enable = false;
+    BlendFactor src_color = BlendFactor::One;
+    BlendFactor dst_color = BlendFactor::Zero;
+    BlendOp color_op = BlendOp::Add;
+    BlendFactor src_alpha = BlendFactor::One;
+    BlendFactor dst_alpha = BlendFactor::Zero;
+    BlendOp alpha_op = BlendOp::Add;
+  };
+
   struct PipelineState {
     Cull cull = Cull::Back;
     bool depth_test = true;
     bool depth_write = true;
+    BlendState blend;
   };
+
+  // One mesh-task indirect record. task_count is the number of 1D task
+  // workgroups. base_instance reaches the task and mesh shaders as
+  // gl_BaseInstance, and the record index reaches them as gl_DrawID.
+  struct MeshTasksIndirect {
+    unsigned task_count = 0;
+    unsigned base_instance = 0;
+  };
+
+  namespace detail {
+
+    inline float
+    blend_factor(BlendFactor f, float s, float d, float sa, float da, bool alpha) {
+      switch (f) {
+        case BlendFactor::Zero: return 0.0f;
+        case BlendFactor::One: return 1.0f;
+        case BlendFactor::SrcColor: return s;
+        case BlendFactor::OneMinusSrcColor: return 1.0f - s;
+        case BlendFactor::DstColor: return d;
+        case BlendFactor::OneMinusDstColor: return 1.0f - d;
+        case BlendFactor::SrcAlpha: return sa;
+        case BlendFactor::OneMinusSrcAlpha: return 1.0f - sa;
+        case BlendFactor::DstAlpha: return da;
+        case BlendFactor::OneMinusDstAlpha: return 1.0f - da;
+        case BlendFactor::SrcAlphaSaturate:
+          return alpha ? 1.0f : ::std::min(sa, 1.0f - da);
+      }
+
+      return 0.0f;
+    }
+
+    inline float
+    blend_op(BlendOp op, float s, float d) {
+      switch (op) {
+        case BlendOp::Add: return s + d;
+        case BlendOp::Subtract: return s - d;
+        case BlendOp::ReverseSubtract: return d - s;
+        case BlendOp::Min: return ::std::min(s, d);
+        case BlendOp::Max: return ::std::max(s, d);
+      }
+
+      return s;
+    }
+
+    // Combines one fragment with the value already in the target. src and dst
+    // are RGBA in the target's stored color space.
+    inline void
+    blend_color(BlendState const& b, float const src[4], float const dst[4],
+                float out[4]) {
+      float sa = src[3], da = dst[3];
+
+      auto combine = [](BlendOp op, BlendFactor sf, BlendFactor df,
+                        float s, float d, float sa, float da, bool alpha) {
+        if (op == BlendOp::Min)
+          return ::std::min(s, d);
+        if (op == BlendOp::Max)
+          return ::std::max(s, d);
+
+        float fs = blend_factor(sf, s, d, sa, da, alpha);
+        float fd = blend_factor(df, s, d, sa, da, alpha);
+        return blend_op(op, fs * s, fd * d);
+      };
+
+      for (int k=0; k<3; ++k)
+        out[k] = combine(b.color_op, b.src_color, b.dst_color,
+                         src[k], dst[k], sa, da, false);
+
+      out[3] = combine(b.alpha_op, b.src_alpha, b.dst_alpha,
+                       sa, da, sa, da, true);
+    }
+
+  } // namespace detail
 
   struct Context;
 
@@ -129,7 +258,7 @@ namespace gl {
     return true;
   }
 
-  template<program Prog>
+  template<graphics_program Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,
@@ -198,30 +327,131 @@ namespace gl {
 
     // Dynamic draw. The task shader emits mesh workgroups, and every emitted
     // workgroup runs. This is the modern task/mesh dataflow.
-    template<program P>
+    template<graphics_program P>
     void
     draw(P& p, PipelineState const& state = {}) {
       static_assert(P::dynamic,
                     "use draw(program, triangles_per_task) for a fixed task mask");
+      p.reset_task_draws();
       draw_impl(p, 0, p.tasks, state);
     }
 
-    // Indirect draw. The first word of the buffer is the number of task
-    // workgroups for this draw. The value is clamped to the linked task count.
-    template<program P>
+    // Mesh-task indirect draw. Each record supplies a 1D task count and a
+    // base instance. The record index becomes gl_DrawID. Tasks beyond the
+    // linked task capacity are dropped.
+    template<graphics_program P>
     void
-    draw_indirect(P& p, unsigned const *count, PipelineState const& state = {}) {
+    draw_indirect(P& p, MeshTasksIndirect const *records, ::std::size_t count,
+                  PipelineState const& state = {}) {
       static_assert(P::dynamic,
                     "indirect dispatch needs an emitting task shader");
-      ::std::size_t tasks = count ? ::std::size_t(count[0]) : 0;
-      if (tasks > p.tasks)
-        tasks = p.tasks;
+
+      p.reset_task_draws();
+
+      ::std::size_t tasks = 0;
+
+      if (records) {
+        for (::std::size_t r=0; r<count && tasks<p.tasks; ++r) {
+          unsigned n = records[r].task_count;
+
+          for (unsigned k=0; k<n && tasks<p.tasks; ++k, ++tasks) {
+            p.task_group_id[tasks] = k;
+            p.task_draw_id[tasks] = unsigned(r);
+            p.task_base_instance[tasks] = records[r].base_instance;
+          }
+        }
+      }
+
       draw_impl(p, 0, tasks, state);
+    }
+
+    // Compute dispatch. A plain shader runs one invocation per job. A
+    // workgroup shader submits one coroutine per local invocation to the same
+    // work-stealing pool that runs the graphics stages.
+    template<compute_program P>
+    void
+    dispatch(P& p, unsigned groups_x, unsigned groups_y = 1, unsigned groups_z = 1) {
+      using Shader = typename P::Shader;
+      constexpr ::std::size_t local = P::local_size;
+
+      if (!groups_x || !groups_y || !groups_z)
+        return;
+
+      ::std::size_t groups = ::std::size_t(groups_x) * groups_y * groups_z;
+
+      if constexpr (P::group) {
+        parallel_for(groups, [&p,groups_x,groups_y,groups_z,local](::std::size_t group) {
+          ::std::size_t const bytes = sizeof(Shader) * local;
+          ::std::unique_ptr<unsigned char[]> storage(new unsigned char[bytes]);
+          ::std::memset(storage.get(), 0, bytes);
+          Shader *stages = reinterpret_cast<Shader *>(storage.get());
+
+          ::std::unique_ptr<unsigned char[]> shared_storage;
+          unsigned char *shared = nullptr;
+
+          if constexpr (P::shared_bytes > 0) {
+            shared_storage = ::std::make_unique<unsigned char[]>(P::shared_bytes);
+            ::std::memset(shared_storage.get(), 0, P::shared_bytes);
+            shared = shared_storage.get();
+          }
+
+          unsigned gx = unsigned(group % groups_x);
+          unsigned gy = unsigned((group / groups_x) % groups_y);
+          unsigned gz = unsigned(group / (::std::size_t(groups_x) * groups_y));
+
+          for (::std::size_t j=0; j<local; ++j) {
+            Shader *s = stages + j;
+
+            s->gl_WorkGroupID = ::gl::vec<3,unsigned>(gx, gy, gz);
+            s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+            s->gl_LocalInvocationIndex = unsigned(j);
+            s->gl_GlobalInvocationID = ::gl::vec<3,unsigned>(
+              gx * unsigned(local) + unsigned(j), gy, gz);
+            s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(groups_x, groups_y, groups_z);
+            s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(unsigned(local), 1u, 1u);
+
+            p.uniform.bind(s);
+            p.buffer.bind(s);
+
+            if constexpr (P::shared_bytes > 0)
+              p.bind_shared(s, shared);
+          }
+
+          p.run(stages, local);
+        }, 1);
+      } else {
+        ::std::size_t invocations = groups * local;
+
+        parallel_for(invocations, [&p,groups_x,groups_y,groups_z](::std::size_t index) {
+          unsigned local_index = unsigned(index % local);
+          unsigned workgroup = unsigned(index / local);
+          unsigned gx = workgroup % groups_x;
+          unsigned gy = (workgroup / groups_x) % groups_y;
+          unsigned gz = workgroup / (unsigned(groups_x) * groups_y);
+
+          unsigned char *storage = static_cast<unsigned char *>(
+            detail::workgroup_registers(sizeof(Shader)));
+          ::std::memset(storage, 0, sizeof(Shader));
+          Shader *s = reinterpret_cast<Shader *>(storage);
+
+          s->gl_WorkGroupID = ::gl::vec<3,unsigned>(gx, gy, gz);
+          s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(local_index, 0u, 0u);
+          s->gl_LocalInvocationIndex = local_index;
+          s->gl_GlobalInvocationID = ::gl::vec<3,unsigned>(
+            gx * unsigned(local) + local_index, gy, gz);
+          s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(groups_x, groups_y, groups_z);
+          s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(unsigned(local), 1u, 1u);
+
+          p.uniform.bind(s);
+          p.buffer.bind(s);
+          s->main();
+        }, 64);
+      }
     }
 
     // Legacy draw. Each task sets gl_TaskCount, and a mesh invocation runs
     // when its task is visible.
-    template<program P>
+    template<graphics_program P>
     void
     draw(P& p, ::std::size_t triangles_per_task, PipelineState const& state = {}) {
       static_assert(!P::dynamic,
@@ -229,21 +459,24 @@ namespace gl {
       draw_impl(p, triangles_per_task, p.tasks, state);
     }
 
-    template<program P>
+    template<graphics_program P>
     void
     draw_impl(P& p, ::std::size_t triangles_per_task, ::std::size_t task_count,
               PipelineState const& state) {
       if constexpr (P::dynamic)
         p.reset_emissions();
 
+      constexpr ::std::size_t task_chunk = P::task_group ? 1 : 64;
+      constexpr ::std::size_t mesh_chunk = P::mesh_group ? 1 : 64;
+
       parallel_for(task_count, [&p,this](::std::size_t i) {
         run_task(p, i);
-      }, 64);
+      }, task_chunk);
 
       parallel_for(p.invocations, [&p,this,triangles_per_task](::std::size_t i) {
         if (p.active_group(i, triangles_per_task))
           run_mesh(p, i);
-      }, 64);
+      }, mesh_chunk);
 
       if (++bin_generation == 0) {
         for (auto& bin : local_bins)
@@ -332,28 +565,33 @@ namespace gl {
     // Rasterizes the emitted triangles over the whole target. Use this for
     // fullscreen passes: it skips binning and the depth buffer. The program
     // should emit one fullscreen triangle.
-    template<program P>
+    template<graphics_program P>
     void
     draw_fullscreen(P& p, PipelineState const& state = {}) {
-      if constexpr (P::dynamic)
+      if constexpr (P::dynamic) {
         p.reset_emissions();
+        p.reset_task_draws();
+      }
+
+      constexpr ::std::size_t task_chunk = P::task_group ? 1 : 64;
+      constexpr ::std::size_t mesh_chunk = P::mesh_group ? 1 : 64;
 
       parallel_for(p.tasks, [&p,this](::std::size_t i) {
         run_task(p, i);
-      }, 64);
+      }, task_chunk);
 
       if constexpr (P::dynamic) {
         parallel_for(p.invocations, [&p,this](::std::size_t i) {
           if (p.emitted(i))
             run_mesh(p, i);
-        }, 64);
+        }, mesh_chunk);
       } else {
         if (!p.visible(0))
           return;
 
         parallel_for(p.invocations, [&p,this](::std::size_t i) {
           run_mesh(p, i);
-        }, 64);
+        }, mesh_chunk);
       }
 
       ::std::size_t const raster_x = (width + fullscreen_tile_size - 1) / fullscreen_tile_size;
@@ -384,21 +622,40 @@ namespace gl {
       }, 4);
     }
 
-    template<program P>
+    template<graphics_program P>
     void
     run_task(P& p, ::std::size_t i) {
       using Task = typename P::Task;
       constexpr ::std::size_t local = P::task_local_size;
 
-      unsigned char *storage = static_cast<unsigned char *>(
-        detail::workgroup_registers(sizeof(Task) * local));
-      ::std::memset(storage, 0, sizeof(Task) * local);
-      auto tasks = reinterpret_cast<Task *>(storage);
+      ::std::size_t const task_bytes = sizeof(Task) * local;
 
-      unsigned char *shared = static_cast<unsigned char *>(
-        detail::workgroup_shared(P::task_shared_bytes));
-      if constexpr (P::task_shared_bytes > 0)
+      ::std::unique_ptr<unsigned char[]> storage;
+      unsigned char *raw = nullptr;
+
+      if constexpr (P::task_group) {
+        storage = ::std::make_unique<unsigned char[]>(task_bytes);
+        raw = storage.get();
+      } else {
+        raw = static_cast<unsigned char *>(
+          detail::workgroup_registers(task_bytes));
+      }
+
+      ::std::memset(raw, 0, task_bytes);
+      auto tasks = reinterpret_cast<Task *>(raw);
+
+      ::std::unique_ptr<unsigned char[]> shared_storage;
+      unsigned char *shared = nullptr;
+      if constexpr (P::task_shared_bytes > 0) {
+        if constexpr (P::task_group) {
+          shared_storage = ::std::make_unique<unsigned char[]>(P::task_shared_bytes);
+          shared = shared_storage.get();
+        } else {
+          shared = static_cast<unsigned char *>(
+            detail::workgroup_shared(P::task_shared_bytes));
+        }
         ::std::memset(shared, 0, P::task_shared_bytes);
+      }
 
       unsigned count = 0;
 
@@ -406,7 +663,14 @@ namespace gl {
         Task *t = tasks + j;
 
         t->_ptr_gl_TaskCount = &count;
-        t->gl_WorkGroupID = ::gl::vec<3,unsigned>(unsigned(i), 0u, 0u);
+        t->gl_WorkGroupID = ::gl::vec<3,unsigned>(p.task_group_id[i], 0u, 0u);
+        t->gl_DrawID = 0;
+        t->gl_BaseInstance = 0;
+
+        if constexpr (P::dynamic) {
+          t->gl_DrawID = p.task_draw_id[i];
+          t->gl_BaseInstance = p.task_base_instance[i];
+        }
 
         if constexpr (P::task_group) {
           t->gl_LocalInvocationIndex = unsigned(j);
@@ -426,7 +690,7 @@ namespace gl {
       p.gl_TaskCount[i] = count;
     }
 
-    template<program P>
+    template<graphics_program P>
     void
     run_mesh(P& p, ::std::size_t i) {
       using T = typename P::Float;
@@ -437,15 +701,34 @@ namespace gl {
       constexpr ::std::size_t slab_triangles = P::slab_triangles;
       constexpr ::std::size_t local = P::mesh_local_size;
 
-      unsigned char *storage = static_cast<unsigned char *>(
-        detail::workgroup_registers(sizeof(Mesh) * local));
-      ::std::memset(storage, 0, sizeof(Mesh) * local);
-      auto meshes = reinterpret_cast<Mesh *>(storage);
+      ::std::size_t const mesh_bytes = sizeof(Mesh) * local;
 
-      unsigned char *shared = static_cast<unsigned char *>(
-        detail::workgroup_shared(P::mesh_shared_bytes));
-      if constexpr (P::mesh_shared_bytes > 0)
+      ::std::unique_ptr<unsigned char[]> storage;
+      unsigned char *raw = nullptr;
+
+      if constexpr (P::mesh_group) {
+        storage = ::std::make_unique<unsigned char[]>(mesh_bytes);
+        raw = storage.get();
+      } else {
+        raw = static_cast<unsigned char *>(
+          detail::workgroup_registers(mesh_bytes));
+      }
+
+      ::std::memset(raw, 0, mesh_bytes);
+      auto meshes = reinterpret_cast<Mesh *>(raw);
+
+      ::std::unique_ptr<unsigned char[]> shared_storage;
+      unsigned char *shared = nullptr;
+      if constexpr (P::mesh_shared_bytes > 0) {
+        if constexpr (P::mesh_group) {
+          shared_storage = ::std::make_unique<unsigned char[]>(P::mesh_shared_bytes);
+          shared = shared_storage.get();
+        } else {
+          shared = static_cast<unsigned char *>(
+            detail::workgroup_shared(P::mesh_shared_bytes));
+        }
         ::std::memset(shared, 0, P::mesh_shared_bytes);
+      }
 
       ::std::size_t const in = i * slab;
       ::std::size_t const tri_base = i * slab_triangles * 3;
@@ -462,6 +745,8 @@ namespace gl {
         if constexpr (P::dynamic) {
           auto const& info = p.emit_info[i];
           m->gl_WorkGroupID = ::gl::vec<3,unsigned>(info.id[0], info.id[1], info.id[2]);
+          m->gl_DrawID = info.draw_id;
+          m->gl_BaseInstance = info.base_instance;
 
           if constexpr (P::payload_bytes > 0)
             ::std::memcpy(&m->taskPayloadSharedEXT,
@@ -469,6 +754,8 @@ namespace gl {
                           P::payload_bytes);
         } else {
           m->gl_WorkGroupID = ::gl::vec<3,unsigned>(unsigned(i), 0u, 0u);
+          m->gl_DrawID = 0;
+          m->gl_BaseInstance = 0;
         }
 
         if constexpr (P::indexed) {
@@ -614,7 +901,7 @@ namespace gl {
   // Rasterizes one triangle over one rectangle of the target. The setup and
   // the hierarchical traversal share the same edge values, so both run here,
   // once per tile that the triangle touches.
-  template<program Prog>
+  template<graphics_program Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,
@@ -785,14 +1072,46 @@ namespace gl {
           continue;
 
         int x1p = x + (l & 1), y1p = y + (l >> 1);
-        if (context.hdr_buffer) {
-          float (&rgba)[4] = context.hdr_buffer[(context.height-1-y1p)*context.width+x1p];
+        ::std::size_t index = (context.height-1-y1p)*context.width+x1p;
+
+        if (state.blend.enable) {
+          float src[4] = {cr[l], cg[l], cb[l], ca[l]};
+          float dst[4];
+          float out[4];
+
+          if (context.hdr_buffer) {
+            float const (&rgba)[4] = context.hdr_buffer[index];
+            for (int k=0; k<4; ++k)
+              dst[k] = rgba[k];
+          } else {
+            unsigned char const (&xrgb)[4] = context.buffer[index];
+            dst[0] = float(xrgb[2]) / 255.0f;
+            dst[1] = float(xrgb[1]) / 255.0f;
+            dst[2] = float(xrgb[0]) / 255.0f;
+            dst[3] = float(xrgb[3]) / 255.0f;
+          }
+
+          detail::blend_color(state.blend, src, dst, out);
+
+          if (context.hdr_buffer) {
+            float (&rgba)[4] = context.hdr_buffer[index];
+            for (int k=0; k<4; ++k)
+              rgba[k] = out[k];
+          } else {
+            unsigned char (&xrgb)[4] = context.buffer[index];
+            xrgb[0] = unorm8(out[2]);
+            xrgb[1] = unorm8(out[1]);
+            xrgb[2] = unorm8(out[0]);
+            xrgb[3] = unorm8(out[3]);
+          }
+        } else if (context.hdr_buffer) {
+          float (&rgba)[4] = context.hdr_buffer[index];
           rgba[0] = cr[l];
           rgba[1] = cg[l];
           rgba[2] = cb[l];
           rgba[3] = ca[l];
         } else {
-          unsigned char (&xrgb)[4] = context.buffer[(context.height-1-y1p)*context.width+x1p];
+          unsigned char (&xrgb)[4] = context.buffer[index];
           xrgb[0] = unorm8(cb[l]);
           xrgb[1] = unorm8(cg[l]);
           xrgb[2] = unorm8(cr[l]);

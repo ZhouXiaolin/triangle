@@ -63,7 +63,7 @@ public:
   }
 };
 
-using Program = ::gl::Link<T, Task, Mesh, Fragment>;
+using Program = ::gl::GraphicsLink<T, Task, Mesh, Fragment>;
 
 } // namespace
 

@@ -1,14 +1,22 @@
 #ifndef SOFTGL_JOB_SYSTEM_HPP
 #define SOFTGL_JOB_SYSTEM_HPP
 
-// Work-stealing thread pool. parallel_for() runs index ranges on all worker
-// threads and falls back to a serial loop when the range is small or when the
-// system has no worker threads.
+// Persistent work-stealing scheduler.
+//
+// Every worker owns a deque. A worker runs its own work first and steals from
+// other workers when its deque is empty. The calling thread also helps. Two
+// task shapes use the same pool:
+//
+//   parallel_for()  independent index ranges
+//   Task            one resumable coroutine invocation
+//
+// A workgroup submits one invocation task per local invocation. A barrier
+// suspends the coroutine and returns the worker to the pool. The last arrival
+// submits every waiter again. Workers therefore never block at a barrier.
 
 #include "detail/work_stealing_dequeue.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -30,20 +38,27 @@ namespace gl {
 
 class JobSystem {
 public:
-  static constexpr ::std::size_t max_jobs = 1 << 14;
+  static constexpr ::std::size_t max_tasks = 1 << 16;
   static constexpr ::std::size_t max_threads = 32;
 
+  struct Task {
+    void (*run)(void *) = nullptr;
+    void *data = nullptr;
+
+    explicit operator bool() const noexcept { return run != nullptr; }
+  };
+
   explicit JobSystem(::std::size_t threads = 0)
-    : stop_(false), queued_(0), mutex_(), wake_(), done_() {
+    : stop_(false), queued_(0), mutex_(), wake_() {
     if (threads == 0) {
       threads = ::std::thread::hardware_concurrency();
-      // The calling thread runs range work too, so leave one core for it.
+      // The calling thread helps too, so leave one core for it.
       if (threads > 1)
         --threads;
     }
     if (threads == 0)
       threads = 1;
-    if (char const* s = ::std::getenv("SOFTGL_THREADS")) {
+    if (char const *s = ::std::getenv("SOFTGL_THREADS")) {
       unsigned v = ::std::strtoul(s, nullptr, 10);
       if (v >= 1)
         threads = v;
@@ -66,12 +81,13 @@ public:
       stop_ = true;
     }
     wake_.notify_all();
-    for (auto& worker : workers_)
+
+    for (auto &worker : workers_)
       worker->thread.join();
   }
 
-  JobSystem(JobSystem const&) = delete;
-  JobSystem& operator=(JobSystem const&) = delete;
+  JobSystem(JobSystem const &) = delete;
+  JobSystem &operator=(JobSystem const &) = delete;
 
   ::std::size_t
   threads() const {
@@ -80,7 +96,7 @@ public:
 
   template<typename F>
   void
-  parallel_for(::std::size_t count, F const& f, ::std::size_t chunk = 1) {
+  parallel_for(::std::size_t count, F const &f, ::std::size_t chunk = 1) {
     if (count == 0)
       return;
     if (chunk == 0)
@@ -97,46 +113,104 @@ public:
       return;
     }
 
-    ForData<F> data {f, count, chunk, helpers, *this};
-    ::std::array<Job, max_threads> jobs;
+    ForData<F> data {f, count, chunk, helpers};
 
-    {
-      ::std::lock_guard lock(mutex_);
-      for (::std::size_t i=0; i<helpers; ++i) {
-        jobs[i] = Job {&ForData<F>::entry, &data};
-        queued_.fetch_add(1, ::std::memory_order_relaxed);
-        submit_->queue.push(&jobs[i]);
-      }
-    }
-    wake_.notify_all();
+    for (::std::size_t i=0; i<helpers; ++i)
+      submit(Task {&ForData<F>::entry, &data});
 
     data.run();
-    data.wait();
+    wait_until([&data] {
+      return data.remaining.load(::std::memory_order_acquire) == 0;
+    });
+  }
+
+  void
+  submit(Task task) {
+    if (!task.run)
+      return;
+
+    queued_.fetch_add(1, ::std::memory_order_relaxed);
+
+    int index = worker_index;
+    Worker *worker = index >= 0
+      ? workers_[::std::size_t(index)].get()
+      : submit_.get();
+
+    if (!worker->queue.try_push(task))
+      spill_.push(task);
+
+    wake_.notify_one();
+  }
+
+  template<typename Pred>
+  void
+  wait_until(Pred pred) {
+    ::std::size_t spins = 0;
+
+    while (!pred()) {
+      Task task = take_for_wait();
+
+      if (task.run) {
+        task.run(task.data);
+        spins = 0;
+        continue;
+      }
+
+      if (++spins < 2000)
+        SOFTGL_JOB_PAUSE();
+      else
+        ::std::this_thread::yield();
+    }
   }
 
 private:
-  struct Job {
-    void (*function)(void*);
-    void* data;
+  // A worker deque is fixed size. A rare full deque pushes here instead of
+  // overwriting a task.
+  struct Spill {
+    ::std::mutex mutex;
+    ::std::vector<Task> tasks;
+    ::std::atomic<::std::size_t> count {0};
+
+    void
+    push(Task task) {
+      ::std::lock_guard lock(mutex);
+      tasks.push_back(task);
+      count.fetch_add(1, ::std::memory_order_relaxed);
+    }
+
+    Task
+    pop() {
+      if (count.load(::std::memory_order_acquire) == 0)
+        return {};
+
+      ::std::lock_guard lock(mutex);
+      if (tasks.empty())
+        return {};
+
+      Task task = tasks.back();
+      tasks.pop_back();
+      count.fetch_sub(1, ::std::memory_order_relaxed);
+      return task;
+    }
   };
 
   struct alignas(64) Worker {
-    detail::WorkStealingDequeue<Job*, max_jobs> queue;
+    detail::WorkStealingDequeue<Task, max_tasks> queue;
     ::std::uint32_t seed = 1;
     ::std::thread thread;
   };
 
   template<typename F>
   struct ForData {
-    F const& f;
+    F const &f;
     ::std::size_t const count;
     ::std::size_t const chunk;
     ::std::atomic<::std::size_t> next {0};
     ::std::atomic<::std::size_t> remaining;
-    JobSystem& system;
 
-    ForData(F const& f, ::std::size_t count, ::std::size_t chunk, ::std::size_t helpers, JobSystem& system)
-      : f(f), count(count), chunk(chunk), remaining(helpers), system(system) {
+    ForData(F const &f, ::std::size_t count, ::std::size_t chunk,
+            ::std::size_t helpers)
+      : f(f), count(count), chunk(chunk), remaining(helpers) {
     }
 
     void
@@ -150,83 +224,118 @@ private:
     }
 
     void
-    wait() {
-      // Stay on the CPU for a short while: waking through the condition
-      // variable costs hundreds of microseconds on some systems.
-      for (int spin=0; spin<2000; ++spin) {
-        if (remaining.load(::std::memory_order_acquire) == 0)
-          return;
-        SOFTGL_JOB_PAUSE();
-      }
-
-      ::std::unique_lock lock(system.mutex_);
-      system.done_.wait(lock, [this] {
-        return remaining.load(::std::memory_order_acquire) == 0;
-      });
-    }
-
-    void
     finish() {
-      JobSystem* const js = &system;
-      if (remaining.fetch_sub(1, ::std::memory_order_acq_rel) == 1) {
-        ::std::lock_guard lock(js->mutex_);
-        js->done_.notify_all();
-      }
+      remaining.fetch_sub(1, ::std::memory_order_acq_rel);
     }
 
     static void
-    entry(void* p) {
-      auto& self = *static_cast<ForData*>(p);
+    entry(void *p) {
+      auto &self = *static_cast<ForData *>(p);
       self.run();
       self.finish();
     }
   };
 
-  Job*
+  static inline thread_local int worker_index = -1;
+
+  Task
   take(::std::size_t index) {
-    Job* job = workers_[index]->queue.pop();
-    if (job)
+    Task task = workers_[index]->queue.pop();
+    if (task.run)
       queued_.fetch_sub(1, ::std::memory_order_relaxed);
-    return job;
+    return task;
   }
 
-  Job*
+  Task
   steal(::std::size_t index) {
-    Job* job = submit_->queue.steal();
-    if (job) {
+    Task task = spill_.pop();
+    if (task.run) {
       queued_.fetch_sub(1, ::std::memory_order_relaxed);
-      return job;
+      return task;
+    }
+
+    task = submit_->queue.steal();
+    if (task.run) {
+      queued_.fetch_sub(1, ::std::memory_order_relaxed);
+      return task;
     }
 
     ::std::size_t const n = workers_.size();
     if (n < 2)
-      return nullptr;
+      return {};
 
-    Worker& self = *workers_[index];
+    Worker &self = *workers_[index];
     self.seed = self.seed * 1664525u + 1013904223u;
     ::std::size_t victim = self.seed % n;
     if (victim == index)
       victim = (victim + 1) % n;
 
-    job = workers_[victim]->queue.steal();
-    if (job)
+    task = workers_[victim]->queue.steal();
+    if (task.run)
       queued_.fetch_sub(1, ::std::memory_order_relaxed);
-    return job;
+    return task;
+  }
+
+  Task
+  take_for_wait() {
+    int index = worker_index;
+
+    if (index >= 0) {
+      Task task = workers_[::std::size_t(index)]->queue.pop();
+      if (task.run) {
+        queued_.fetch_sub(1, ::std::memory_order_relaxed);
+        return task;
+      }
+    } else {
+      Task task = submit_->queue.pop();
+      if (task.run) {
+        queued_.fetch_sub(1, ::std::memory_order_relaxed);
+        return task;
+      }
+    }
+
+    Task task = spill_.pop();
+    if (task.run) {
+      queued_.fetch_sub(1, ::std::memory_order_relaxed);
+      return task;
+    }
+
+    task = submit_->queue.steal();
+    if (task.run) {
+      queued_.fetch_sub(1, ::std::memory_order_relaxed);
+      return task;
+    }
+
+    for (::std::size_t i=0; i<workers_.size(); ++i) {
+      if (int(i) == index)
+        continue;
+
+      task = workers_[i]->queue.steal();
+      if (task.run) {
+        queued_.fetch_sub(1, ::std::memory_order_relaxed);
+        return task;
+      }
+    }
+
+    return {};
   }
 
   void
   loop(::std::size_t index) {
+    worker_index = int(index);
+
     for (;;) {
-      Job* job = take(index);
-      if (!job)
-        job = steal(index);
-      if (job) {
-        job->function(job->data);
+      Task task = take(index);
+      if (!task.run)
+        task = steal(index);
+
+      if (task.run) {
+        task.run(task.data);
         continue;
       }
 
-      // Spin briefly before blocking so consecutive parallel_for calls do not
-      // pay a scheduler wake-up for every phase.
+      // Spin briefly. Consecutive stages usually submit work again before the
+      // worker pays a condition-variable wake.
       bool ready = false;
       for (int spin=0; spin<2000; ++spin) {
         if (queued_.load(::std::memory_order_acquire) > 0) {
@@ -249,14 +358,14 @@ private:
 
   ::std::vector<::std::unique_ptr<Worker>> workers_;
   ::std::unique_ptr<Worker> submit_;
+  Spill spill_;
   ::std::atomic<bool> stop_;
   ::std::atomic<::std::size_t> queued_;
   ::std::mutex mutex_;
   ::std::condition_variable wake_;
-  ::std::condition_variable done_;
 };
 
-inline JobSystem&
+inline JobSystem &
 job_system() {
   static JobSystem system;
   return system;

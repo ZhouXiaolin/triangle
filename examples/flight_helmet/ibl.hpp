@@ -477,7 +477,8 @@ shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
   f v = clip.y * invw * f(0.5f) + f(0.5f);
   f depth = clip.w;
 
-  Sampler2DFloat sm{smap.data, ::std::size_t(smap.size), ::std::size_t(smap.size)};
+  Texture2D sm{smap.data, ::std::size_t(smap.size), ::std::size_t(smap.size),
+               TextureFormat::RGBA32F};
   f texel = f(1.0f / float(smap.size));
   f sum = f(0.0f);
   for (int j=-1; j<=1; ++j) {

@@ -68,7 +68,7 @@ class WorkStealingDequeue {
 public:
     using value_type = TYPE;
 
-    inline void push(TYPE item) noexcept;
+    inline bool try_push(TYPE item) noexcept;
     inline TYPE pop() noexcept;
     inline TYPE steal() noexcept;
 
@@ -88,10 +88,16 @@ public:
  * Must be called from the main thread.
  */
 template <typename TYPE, size_t COUNT>
-void WorkStealingDequeue<TYPE, COUNT>::push(TYPE item) noexcept {
+bool WorkStealingDequeue<TYPE, COUNT>::try_push(TYPE item) noexcept {
     // std::memory_order_relaxed is sufficient because this load doesn't acquire anything from
     // another thread. mBottom is only written in pop() which cannot be concurrent with push()
     index_t bottom = mBottom.load(std::memory_order_relaxed);
+
+    // mTop only increases, so a stale read can only reject a push that had
+    // room. The caller then uses the spill queue.
+    if (bottom - mTop.load(std::memory_order_acquire) >= index_t(COUNT))
+        return false;
+
     setItemAt(bottom, item);
 
     // Here we need std::memory_order_release because we release, the item we just pushed, to other
@@ -99,6 +105,7 @@ void WorkStealingDequeue<TYPE, COUNT>::push(TYPE item) noexcept {
     // However, generally seq_cst cannot be mixed with other memory orders. So we must use seq_cst.
     // see: https://plv.mpi-sws.org/scfix/paper.pdf
     mBottom.store(bottom + 1, std::memory_order_seq_cst);
+    return true;
 }
 
 /*

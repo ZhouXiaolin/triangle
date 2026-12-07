@@ -2,23 +2,30 @@
 
 // Shader language and program linking.
 //
-// A program is a task, mesh and fragment shader linked together:
+// A graphics program is a task, mesh and fragment shader linked together:
 //
-//   using Program = gl::Link<float, Task, Mesh, Fragment>;
+//   using Program = gl::GraphicsLink<float, Task, Mesh, Fragment>;
 //
-// Shader members use the UNIFORM, ATTRIBUTE, VARYING and VARYING_OUT macros,
-// which record their names and types at compile time. Link then validates the
-// interfaces and exposes typed bindings through uniform, task_attribute,
-// mesh_attribute and varying. Shaders run with a struct of the same name; the
-// task stage runs once per task workgroup, the mesh stage once per mesh
-// workgroup and the fragment stage once per 2x2 quad.
+// A compute program is one compute shader:
+//
+//   using Program = gl::ComputeLink<float, Compute>;
+//
+// Shader members use the UNIFORM, BUFFER, ATTRIBUTE, VARYING and VARYING_OUT
+// macros, which record their names and types at compile time. GraphicsLink and
+// ComputeLink then validate the interfaces and expose typed bindings.
+// Shaders run with a struct of the same name; the task stage runs once per
+// task workgroup, the mesh stage once per mesh workgroup, the fragment stage
+// once per 2x2 quad and the compute stage once per invocation. Compute local
+// invocations share a thread team.
 
 #include <new>
+#include <atomic>
 #include <concepts>
 #include <coroutine>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -26,6 +33,7 @@
 
 #include "math.hpp"
 
+#include "job_system.hpp"
 #include "lane.hpp"
 
 namespace gl {
@@ -40,12 +48,11 @@ namespace gl {
       unsigned task;
     };
 
-    // Workgroup execution. One shader invocation is one coroutine. The
-    // scheduler resumes invocations one at a time on the calling thread. An
-    // invocation that reaches a barrier suspends. When all invocations arrive,
-    // the scheduler releases them together. The model gives the memory
-    // ordering of a workgroup barrier without running the invocations on
-    // separate threads.
+    // Workgroup execution. One shader invocation is one coroutine. A large
+    // workgroup submits every invocation to the job system, and a small
+    // graphics workgroup runs its invocations on the calling worker. A barrier
+    // suspends the invocation. The last arrival releases the whole phase, and
+    // no worker blocks.
     struct CoroutineArena {
       // A block never moves once allocated. A coroutine frame stays valid
       // while the arena adds blocks for later frames.
@@ -55,11 +62,6 @@ namespace gl {
       };
 
       ::std::vector<Block> blocks;
-
-      void reset() {
-        for (Block& b : blocks)
-          b.used = 0;
-      }
 
       void *allocate(::std::size_t size) {
         constexpr ::std::size_t align = alignof(::std::max_align_t);
@@ -81,33 +83,54 @@ namespace gl {
     };
 
     inline thread_local CoroutineArena *active_arena = nullptr;
-    inline thread_local CoroutineArena workgroup_arena;
 
+    struct FrameHeader {
+      bool arena = false;
+    };
+
+    inline constexpr ::std::size_t frame_header_size =
+      (sizeof(FrameHeader) + alignof(::std::max_align_t) - 1) &
+      ~(alignof(::std::max_align_t) - 1);
+
+    struct WorkgroupState;
+    struct Invocation;
     struct WorkgroupTask;
 
+    inline void resume_invocation(void *p);
+    inline void resume_later(Invocation *invocation);
+
     struct WorkgroupPromise {
-      ::std::size_t index = 0;
+      WorkgroupState *workgroup = nullptr;
+      Invocation *invocation = nullptr;
 
       WorkgroupTask get_return_object();
       ::std::suspend_always initial_suspend() noexcept { return {}; }
-      ::std::suspend_always final_suspend() noexcept { return {}; }
+      ::std::suspend_always final_suspend() noexcept;
       void return_void() noexcept {}
       void unhandled_exception() noexcept { ::std::abort(); }
 
       static void *operator new(::std::size_t size) {
-        if (active_arena)
-          return active_arena->allocate(size);
-        return ::operator new(size);
+        void *raw = active_arena
+          ? active_arena->allocate(size + frame_header_size)
+          : ::operator new(size + frame_header_size);
+
+        auto *header = static_cast<FrameHeader *>(raw);
+        header->arena = active_arena != nullptr;
+        return static_cast<char *>(raw) + frame_header_size;
       }
 
       static void operator delete(void *p) noexcept {
-        if (!active_arena)
-          ::operator delete(p);
+        if (!p)
+          return;
+
+        void *raw = static_cast<char *>(p) - frame_header_size;
+        auto *header = static_cast<FrameHeader *>(raw);
+        if (!header->arena)
+          ::operator delete(raw);
       }
 
       static void operator delete(void *p, ::std::size_t) noexcept {
-        if (!active_arena)
-          ::operator delete(p);
+        operator delete(p);
       }
     };
 
@@ -121,74 +144,191 @@ namespace gl {
       return { ::std::coroutine_handle<WorkgroupPromise>::from_promise(*this) };
     }
 
-    struct WorkgroupScheduler {
-      static constexpr ::std::size_t max_local_size = 1024;
+    struct Invocation {
+      enum : int { created, running, suspended, finished };
+      enum : int { idle, resuming, pending };
 
-      enum class State { ready, running, barrier, done };
+      WorkgroupState *workgroup = nullptr;
+      ::std::coroutine_handle<WorkgroupPromise> handle;
+      ::std::atomic<int> state {created};
+      ::std::atomic<int> gate {idle};
+    };
 
-      struct Slot {
-        ::std::coroutine_handle<WorkgroupPromise> handle;
-        State state = State::ready;
-      };
-
-      Slot slots[max_local_size];
-      ::std::size_t ready[max_local_size];
-      ::std::size_t count = 0;
-      ::std::size_t head = 0;
-      ::std::size_t tail = 0;
+    struct WorkgroupState {
+      JobSystem *scheduler;
+      ::std::size_t local_size;
+      ::std::atomic<::std::size_t> remaining;
+      ::std::atomic<::std::size_t> outstanding {0};
       ::std::size_t arrived = 0;
+      bool serial = false;
+      ::std::mutex barrier_mutex;
+      ::std::vector<Invocation *> waiters;
+      ::std::vector<Invocation> invocations;
+      CoroutineArena arena;
 
-      void push(::std::size_t index) {
-        ready[tail % max_local_size] = index;
-        ++tail;
+      WorkgroupState(JobSystem& system, ::std::size_t count)
+        : scheduler(&system), local_size(count), remaining(count),
+          invocations(count) {
       }
 
-      bool pop(::std::size_t &index) {
-        if (head == tail)
-          return false;
-        index = ready[head % max_local_size];
-        ++head;
-        return true;
+      void
+      finish() {
+        remaining.fetch_sub(1, ::std::memory_order_acq_rel);
       }
 
-      void arrive(::std::size_t index) {
-        slots[index].state = State::barrier;
-        if (++arrived != count)
+      // The invocation is already suspended when this call runs. The last
+      // waiter releases the whole phase, so no worker blocks.
+      void
+      suspend_waiter(Invocation *invocation) {
+        if (serial) {
+          waiters.push_back(invocation);
+
+          if (++arrived == local_size)
+            arrived = 0;
+
+          return;
+        }
+
+        ::std::unique_lock lock(barrier_mutex);
+        waiters.push_back(invocation);
+
+        if (++arrived < local_size)
           return;
 
         arrived = 0;
-        for (::std::size_t i=0; i<count; ++i)
-          if (slots[i].state == State::barrier) {
-            slots[i].state = State::ready;
-            push(i);
-          }
-      }
 
-      void run() {
-        for (::std::size_t i=0; i<count; ++i)
-          push(i);
+        for (Invocation *ready_invocation : waiters)
+          resume_later(ready_invocation);
 
-        ::std::size_t index = 0;
-        while (pop(index)) {
-          slots[index].state = State::running;
-          slots[index].handle.resume();
-          if (slots[index].handle.done())
-            slots[index].state = State::done;
-        }
-
-        for (::std::size_t i=0; i<count; ++i)
-          if (slots[i].handle)
-            slots[i].handle.destroy();
+        waiters.clear();
       }
     };
 
-    inline thread_local WorkgroupScheduler *active_scheduler = nullptr;
+    inline ::std::suspend_always
+    WorkgroupPromise::final_suspend() noexcept {
+      invocation->state.store(Invocation::finished, ::std::memory_order_release);
+      workgroup->finish();
+      return {};
+    }
+
+    inline void
+    submit_invocation(Invocation *invocation) {
+      invocation->workgroup->outstanding.fetch_add(
+        1, ::std::memory_order_relaxed);
+      invocation->workgroup->scheduler->submit(
+        { &resume_invocation, invocation });
+    }
+
+    // A barrier releases an invocation only when the previous resume call for
+    // it has returned. If a resume is in progress, record a pending resume and
+    // let that call submit it before it exits.
+    inline void
+    resume_later(Invocation *invocation) {
+      if (invocation->gate.exchange(Invocation::pending,
+                                    ::std::memory_order_acq_rel) ==
+          Invocation::idle)
+        submit_invocation(invocation);
+    }
+
+    inline void
+    resume_invocation(void *p) {
+      Invocation& invocation = *static_cast<Invocation *>(p);
+
+      int gate = invocation.gate.exchange(Invocation::resuming,
+                                          ::std::memory_order_acq_rel);
+
+      if (gate == Invocation::resuming) {
+        invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
+        return;
+      }
+
+      int state = invocation.state.load(::std::memory_order_acquire);
+
+      if (state == Invocation::finished ||
+          !invocation.state.compare_exchange_strong(
+            state, Invocation::running, ::std::memory_order_acq_rel,
+            ::std::memory_order_acquire)) {
+        invocation.gate.store(Invocation::idle, ::std::memory_order_release);
+        invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
+        return;
+      }
+
+      invocation.handle.resume();
+
+      if (invocation.gate.exchange(Invocation::idle,
+                                   ::std::memory_order_acq_rel) ==
+          Invocation::pending)
+        submit_invocation(&invocation);
+
+      invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
+    }
+
+    // A barrier suspends the invocation before it registers as a waiter. The
+    // handoff coroutine runs after that suspension, so the last registration
+    // never resumes a coroutine that is still inside await_suspend.
+    struct Handoff {
+      struct promise_type;
+      using handle_type = ::std::coroutine_handle<promise_type>;
+
+      struct promise_type {
+        Handoff get_return_object();
+        ::std::suspend_always initial_suspend() noexcept { return {}; }
+        ::std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { ::std::abort(); }
+      };
+
+      handle_type handle;
+
+      Handoff(handle_type h) : handle(h) {}
+
+      ~Handoff() {
+        if (handle)
+          handle.destroy();
+      }
+
+      Handoff(Handoff const&) = delete;
+      Handoff& operator=(Handoff const&) = delete;
+      Handoff(Handoff&&) = delete;
+      Handoff& operator=(Handoff&&) = delete;
+    };
+
+    inline Handoff
+    Handoff::promise_type::get_return_object() {
+      return { handle_type::from_promise(*this) };
+    }
+
+    inline thread_local Invocation *pending_waiter = nullptr;
+
+    inline Handoff
+    handoff_coroutine() {
+      for (;;) {
+        if (Invocation *invocation = pending_waiter) {
+          pending_waiter = nullptr;
+          invocation->workgroup->suspend_waiter(invocation);
+        }
+
+        co_await ::std::suspend_always {};
+      }
+    }
+
+    inline ::std::coroutine_handle<>
+    handoff() {
+      thread_local Handoff coroutine = handoff_coroutine();
+      return coroutine.handle;
+    }
 
     struct BarrierAwaiter {
       bool await_ready() const noexcept { return false; }
 
-      void await_suspend(::std::coroutine_handle<WorkgroupPromise> h) const noexcept {
-        active_scheduler->arrive(h.promise().index);
+      ::std::coroutine_handle<>
+      await_suspend(::std::coroutine_handle<WorkgroupPromise> h) const noexcept {
+        Invocation *invocation = h.promise().invocation;
+        invocation->state.store(Invocation::suspended,
+                                ::std::memory_order_release);
+
+        pending_waiter = invocation;
+        return handoff();
       }
 
       void await_resume() const noexcept {}
@@ -498,7 +638,7 @@ namespace gl {
     };
 
 
-    enum class kind { uniform, attribute, varying, shared };
+    enum class kind { uniform, attribute, varying, shared, storage };
 
     template<kind, typename, size_t>
     struct Counter {
@@ -686,9 +826,113 @@ namespace gl {
       t.gl_FragColor;
     };
 
+    template<typename T>
+    concept compute_stage = requires (T &t) {
+      typename T::vec4;
+      t.gl_GlobalInvocationID;
+      t.gl_LocalInvocationID;
+      t.gl_NumWorkGroups;
+    };
+
+    template<typename S, typename... M>
+    inline
+    void
+    bind_shared(S *s, void *base, LIST<M...>) {
+      size_t offset = 0;
+
+      auto f = [&](auto m) {
+        using V = typename decltype(m)::TYPE;
+        offset = (offset + alignof(V) - 1) & ~(alignof(V) - 1);
+        s->*(decltype(m)::POINTER) =
+          reinterpret_cast<V *>(static_cast<char *>(base) + offset);
+        offset += sizeof(V);
+      };
+
+      (f(M()),...);
+    }
+
+    // Run one workgroup. A plain stage runs its body once. A workgroup stage
+    // runs one coroutine per local invocation. A barrier suspends the
+    // invocation. Small graphics workgroups finish on the calling worker, so
+    // thousands of workgroups keep every core busy without a task per
+    // invocation. Large workgroups submit each invocation to the pool.
+    template<bool Group, bool SmallSerial, typename Stage>
+    inline
+    void
+    run_workgroup(Stage *stages, size_t count) {
+      if constexpr (!Group) {
+        stages[0].main();
+      } else {
+        JobSystem& system = job_system();
+        detail::WorkgroupState state(system, count);
+
+        detail::CoroutineArena *previous_arena = detail::active_arena;
+        detail::active_arena = &state.arena;
+
+        for (size_t j=0; j<count; ++j) {
+          auto task = stages[j].main();
+          auto handle = task.handle;
+
+          handle.promise().workgroup = &state;
+          handle.promise().invocation = &state.invocations[j];
+
+          state.invocations[j].workgroup = &state;
+          state.invocations[j].handle = handle;
+        }
+
+        detail::active_arena = previous_arena;
+
+        bool serial = false;
+        if constexpr (SmallSerial)
+          serial = count <= 8;
+
+        if (serial) {
+          state.serial = true;
+
+          ::std::vector<detail::Invocation *> ready;
+          ready.reserve(count);
+
+          for (auto &invocation : state.invocations)
+            ready.push_back(&invocation);
+
+          while (state.remaining.load(::std::memory_order_acquire) != 0) {
+            for (detail::Invocation *invocation : ready) {
+              invocation->state.store(detail::Invocation::running,
+                                      ::std::memory_order_relaxed);
+              invocation->handle.resume();
+            }
+
+            if (state.remaining.load(::std::memory_order_acquire) == 0)
+              break;
+
+            ready.clear();
+            ready.swap(state.waiters);
+
+            if (ready.empty())
+              break;
+          }
+        } else {
+          for (size_t j=0; j<count; ++j)
+            detail::submit_invocation(&state.invocations[j]);
+
+          system.wait_until([&state] {
+            return state.remaining.load(::std::memory_order_acquire) == 0 &&
+                   state.outstanding.load(::std::memory_order_acquire) == 0;
+          });
+        }
+
+        for (auto &invocation : state.invocations) {
+          if (invocation.handle) {
+            invocation.handle.destroy();
+            invocation.handle = {};
+          }
+        }
+      }
+    }
+
     template<typename T, template<typename> typename TaskStage, template<typename> typename MeshStage, template<typename> typename F>
       requires task_stage<TaskStage<T>> && mesh_stage<MeshStage<T>> && fragment_stage<F<T>>
-    struct Link {
+    struct GraphicsLink {
       using Float = T;
       using Task = TaskStage<T>;
       using Mesh = MeshStage<T>;
@@ -793,14 +1037,19 @@ namespace gl {
 
       struct EmitInfo {
         unsigned id[3];
+        unsigned draw_id = 0;
+        unsigned base_instance = 0;
       };
 
       ::std::vector<EmitInfo> emit_info;
+      ::std::vector<unsigned> task_group_id;
+      ::std::vector<unsigned> task_draw_id;
+      ::std::vector<unsigned> task_base_instance;
       ::std::vector<unsigned char> emit_payload;
       ::std::vector<unsigned> emit_count;
       ::std::vector<detail::TaskEmitContext> emit_context;
 
-      Link(size_t groups, size_t task_count)
+      GraphicsLink(size_t groups, size_t task_count)
         : mesh_groups(groups), tasks(task_count) {
         if constexpr (dynamic) {
           emit_per_task = tasks ? (mesh_groups + tasks - 1) / tasks : 0;
@@ -828,6 +1077,13 @@ namespace gl {
         for (size_t i=0; i<tasks; ++i)
           gl_TaskCount[i] = 0;
 
+        task_group_id.resize(tasks);
+        task_draw_id.assign(tasks, 0);
+        task_base_instance.assign(tasks, 0);
+
+        for (size_t i=0; i<tasks; ++i)
+          task_group_id[i] = unsigned(i);
+
         if constexpr (dynamic) {
           emit_info.resize(invocations);
           emit_payload.resize(invocations * payload_bytes);
@@ -835,14 +1091,14 @@ namespace gl {
           emit_context.resize(tasks);
 
           for (size_t i=0; i<tasks; ++i)
-            emit_context[i] = { &Link::emit_thunk, this, unsigned(i) };
+            emit_context[i] = { &GraphicsLink::emit_thunk, this, unsigned(i) };
         }
       }
 
-      Link(Link const&) = delete;
-      Link& operator=(Link const&) = delete;
+      GraphicsLink(GraphicsLink const&) = delete;
+      GraphicsLink& operator=(GraphicsLink const&) = delete;
 
-      Link(Link&& other) noexcept
+      GraphicsLink(GraphicsLink&& other) noexcept
         : uniform(other.uniform), task_attribute(other.task_attribute),
           mesh_attribute(other.mesh_attribute), varying(other.varying),
           mesh_groups(other.mesh_groups), tasks(other.tasks),
@@ -852,6 +1108,9 @@ namespace gl {
           gl_TriangleCount(other.gl_TriangleCount), gl_Triangles(other.gl_Triangles),
           gl_TaskCount(other.gl_TaskCount),
           emit_info(::std::move(other.emit_info)),
+          task_group_id(::std::move(other.task_group_id)),
+          task_draw_id(::std::move(other.task_draw_id)),
+          task_base_instance(::std::move(other.task_base_instance)),
           emit_payload(::std::move(other.emit_payload)),
           emit_count(::std::move(other.emit_count)),
           emit_context(::std::move(other.emit_context)) {
@@ -871,7 +1130,7 @@ namespace gl {
           c.owner = this;
       }
 
-      ~Link() {
+      ~GraphicsLink() {
         varying.data.free();
         free(gl_Position);
         free(gl_VertexCount);
@@ -886,7 +1145,7 @@ namespace gl {
       void
       emit_thunk(void *owner, unsigned task, void const *payload, size_t size,
                  unsigned x, unsigned y, unsigned z) {
-        Link *self = static_cast<Link *>(owner);
+        GraphicsLink *self = static_cast<GraphicsLink *>(owner);
         if (size != payload_bytes || task >= self->tasks || self->emit_per_task == 0)
           return;
 
@@ -900,6 +1159,9 @@ namespace gl {
           self->emit_info[slot].id[0] = unsigned(e % x);
           self->emit_info[slot].id[1] = unsigned((e / x) % y);
           self->emit_info[slot].id[2] = unsigned(e / (size_t(x) * y));
+
+          self->emit_info[slot].draw_id = self->task_draw_id[task];
+          self->emit_info[slot].base_instance = self->task_base_instance[task];
 
           if (payload_bytes)
             ::std::memcpy(self->emit_payload.data() + slot * payload_bytes,
@@ -916,6 +1178,16 @@ namespace gl {
         if constexpr (dynamic)
           for (unsigned& c : emit_count)
             c = 0;
+      }
+
+      void
+      reset_task_draws() {
+        for (size_t i=0; i<task_group_id.size(); ++i)
+          task_group_id[i] = unsigned(i);
+        for (unsigned& id : task_draw_id)
+          id = 0;
+        for (unsigned& base : task_base_instance)
+          base = 0;
       }
 
       bool
@@ -999,7 +1271,7 @@ namespace gl {
       inline
       auto
       interpolate(vec3 const& P, size_t i0, size_t i1, size_t i2, LIST<U...>) {
-        return INTERPOLATION<Link, U...>(P, varying.data, i0, i1, i2);
+        return INTERPOLATION<GraphicsLink, U...>(P, varying.data, i0, i1, i2);
       }
 
       template<typename L=fragment_varyings>
@@ -1013,80 +1285,172 @@ namespace gl {
       inline
       auto
       interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, LIST<U...>) {
-        return INTERPOLATION<Link, U...>(P, varying.data, i0, i1, i2);
-      }
-
-      template<typename S, typename... M>
-      static
-      void
-      bind_shared(S *s, void *base, LIST<M...>) {
-        size_t offset = 0;
-
-        auto f = [&](auto m) {
-          using V = typename decltype(m)::TYPE;
-          offset = (offset + alignof(V) - 1) & ~(alignof(V) - 1);
-          s->*(decltype(m)::POINTER) =
-            reinterpret_cast<V *>(static_cast<char *>(base) + offset);
-          offset += sizeof(V);
-        };
-
-        (f(M()),...);
+        return INTERPOLATION<GraphicsLink, U...>(P, varying.data, i0, i1, i2);
       }
 
       void
       bind_task_shared(Task *t, void *base) const {
-        bind_shared(t, base, task_shared{});
+        ::gl::shader::bind_shared(t, base, task_shared{});
       }
 
       void
       bind_mesh_shared(Mesh *m, void *base) const {
-        bind_shared(m, base, mesh_shared{});
-      }
-
-      // Run one workgroup. A plain stage runs its body once. A workgroup stage
-      // runs local_size coroutine invocations, one per local index, and
-      // releases them together at each barrier.
-      template<bool Group, typename Stage>
-      static
-      void
-      run_stage(Stage *stages, size_t count) {
-        if constexpr (Group) {
-          detail::workgroup_arena.reset();
-          detail::CoroutineArena *previous_arena = detail::active_arena;
-          detail::active_arena = &detail::workgroup_arena;
-
-          detail::WorkgroupScheduler scheduler;
-          scheduler.count = count;
-
-          for (size_t j=0; j<count; ++j) {
-            auto task = stages[j].main();
-            task.handle.promise().index = j;
-            scheduler.slots[j] = { task.handle, detail::WorkgroupScheduler::State::ready };
-          }
-
-          detail::WorkgroupScheduler *previous_scheduler = detail::active_scheduler;
-          detail::active_scheduler = &scheduler;
-          scheduler.run();
-          detail::active_scheduler = previous_scheduler;
-          detail::active_arena = previous_arena;
-        } else {
-          stages[0].main();
-        }
+        ::gl::shader::bind_shared(m, base, mesh_shared{});
       }
 
       void
       run_task_stage(Task *tasks) const {
-        run_stage<task_group>(tasks, task_local_size);
+        ::gl::shader::run_workgroup<task_group, true>(tasks, task_local_size);
       }
 
       void
       run_mesh_stage(Mesh *meshes) const {
-        run_stage<mesh_group>(meshes, mesh_local_size);
+        ::gl::shader::run_workgroup<mesh_group, true>(meshes, mesh_local_size);
+      }
+    };
+
+    template<typename T, template<typename> typename C>
+      requires compute_stage<C<T>>
+    struct ComputeLink {
+      using Float = T;
+      using Shader = C<T>;
+
+      using vec2 = ::gl::vec<2,T>;
+      using vec3 = ::gl::vec<3,T>;
+      using vec4 = ::gl::vec<4,T>;
+      using mat4 = ::gl::mat<4,4,T>;
+
+      using uniforms = MEMBERS<kind::uniform, Shader>;
+      using buffers = MEMBERS<kind::storage, Shader>;
+      using shared = MEMBERS<kind::shared, Shader>;
+
+      BINDING<MAKE_PAIR_LIST<uniforms>, PAIR<Shader, uniforms>> uniform;
+      BINDING<MAKE_PAIR_LIST<buffers>, PAIR<Shader, buffers>> buffer;
+
+      static constexpr size_t local_size = local_size_of<Shader>::value;
+      static constexpr size_t shared_bytes = shared_bytes_of<shared>::VALUE;
+      static constexpr bool group = workgroup_stage<Shader>::value;
+
+      static_assert(local_size >= 1 && local_size <= 1024,
+                    "compute local size is outside 1..1024");
+      static_assert(group || shared_bytes == 0,
+                    "SHARED requires COMPUTE_SHADER_GROUP");
+
+      void
+      bind_shared(Shader *s, void *base) const {
+        ::gl::shader::bind_shared(s, base, shared{});
+      }
+
+      void
+      run(Shader *shaders, size_t count) const {
+        ::gl::shader::run_workgroup<group, false>(shaders, count);
       }
     };
   }
 
-  using shader::Link;
+  using shader::GraphicsLink;
+  using shader::ComputeLink;
+
+  // Storage-buffer atomics. Global buffers are shared by every workgroup, so
+  // these use relaxed atomic operations. Shared memory is already serialized
+  // inside one workgroup, but the same functions are safe there too.
+  template<::std::integral T>
+  inline T
+  atomicAdd(T *p, T v) {
+    return ::std::atomic_ref<T>(*p).fetch_add(v, ::std::memory_order_relaxed);
+  }
+
+  inline float
+  atomicAdd(float *p, float v) {
+    ::std::atomic_ref<float> a(*p);
+    float old = a.load(::std::memory_order_relaxed);
+
+    while (!a.compare_exchange_weak(old, old + v, ::std::memory_order_relaxed)) {
+    }
+
+    return old;
+  }
+
+  template<::std::integral T>
+  inline T
+  atomicMin(T *p, T v) {
+    ::std::atomic_ref<T> a(*p);
+    T old = a.load(::std::memory_order_relaxed);
+
+    while (v < old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
+    }
+
+    return old;
+  }
+
+  inline float
+  atomicMin(float *p, float v) {
+    ::std::atomic_ref<float> a(*p);
+    float old = a.load(::std::memory_order_relaxed);
+
+    while (v < old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
+    }
+
+    return old;
+  }
+
+  template<::std::integral T>
+  inline T
+  atomicMax(T *p, T v) {
+    ::std::atomic_ref<T> a(*p);
+    T old = a.load(::std::memory_order_relaxed);
+
+    while (v > old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
+    }
+
+    return old;
+  }
+
+  inline float
+  atomicMax(float *p, float v) {
+    ::std::atomic_ref<float> a(*p);
+    float old = a.load(::std::memory_order_relaxed);
+
+    while (v > old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
+    }
+
+    return old;
+  }
+
+  template<::std::integral T>
+  inline T
+  atomicAnd(T *p, T v) {
+    return ::std::atomic_ref<T>(*p).fetch_and(v, ::std::memory_order_relaxed);
+  }
+
+  template<::std::integral T>
+  inline T
+  atomicOr(T *p, T v) {
+    return ::std::atomic_ref<T>(*p).fetch_or(v, ::std::memory_order_relaxed);
+  }
+
+  template<::std::integral T>
+  inline T
+  atomicXor(T *p, T v) {
+    return ::std::atomic_ref<T>(*p).fetch_xor(v, ::std::memory_order_relaxed);
+  }
+
+  template<typename T>
+    requires ::std::is_trivially_copyable_v<T>
+  inline T
+  atomicExchange(T *p, T v) {
+    return ::std::atomic_ref<T>(*p).exchange(v, ::std::memory_order_relaxed);
+  }
+
+  template<typename T>
+    requires ::std::is_trivially_copyable_v<T>
+  inline T
+  atomicCompSwap(T *p, T compare, T data) {
+    ::std::atomic_ref<T> a(*p);
+    T old = compare;
+    a.compare_exchange_strong(old, data, ::std::memory_order_relaxed);
+    return old;
+  }
 }
 
 #define _VAR(k, v, ...)                                                 \
@@ -1117,6 +1481,7 @@ namespace gl {
 
 
 #define UNIFORM(v, ...) _VAR(::gl::shader::kind::uniform, v, __VA_ARGS__)
+#define BUFFER(v, ...) _VAR(::gl::shader::kind::storage, v, __VA_ARGS__)
 #define ATTRIBUTE(v, ...) _VAR(::gl::shader::kind::attribute, v, __VA_ARGS__)
 #define ATTRIBUTE_IN(v, ...) _VAR_OUT(::gl::shader::kind::attribute, v, __VA_ARGS__)
 #define VARYING(v, ...) _VAR(::gl::shader::kind::varying, v, __VA_ARGS__)
@@ -1155,7 +1520,9 @@ namespace gl {
     };                                                                  \
     unsigned* _ptr_gl_TaskCount;                                        \
   };                                                                    \
-  uvec3 gl_WorkGroupID
+  uvec3 gl_WorkGroupID;                                                 \
+  unsigned gl_DrawID;                                                   \
+  unsigned gl_BaseInstance
 
 // A task shader that emits mesh workgroups. EmitMeshTasks snapshots the
 // payload into the work queue, and gl_WorkGroupID.x selects the instance.
@@ -1189,7 +1556,9 @@ namespace gl {
     };                                                                  \
     unsigned* _ptr_gl_VertexCount;                                      \
   };                                                                    \
-  uvec3 gl_WorkGroupID
+  uvec3 gl_WorkGroupID;                                                 \
+  unsigned gl_DrawID;                                                   \
+  unsigned gl_BaseInstance
 
 // A mesh shader with an independent primitive limit. It writes unique
 // vertices to gl_Position and triangle indices to
@@ -1237,6 +1606,32 @@ namespace gl {
   static constexpr ::std::size_t gl_LocalSize = N;                      \
   unsigned gl_LocalInvocationIndex;                                     \
   uvec3 gl_LocalInvocationID;                                           \
+  ::gl::detail::BarrierAwaiter barrier() { return {}; }
+
+// A compute shader. Each invocation is a plain function. dispatch() maps
+// global invocations onto job-system work. It cannot use SHARED or barrier().
+#define COMPUTE_SHADER(T,F,N)                                           \
+  using __CLASS__ = T;                                                  \
+  static constexpr ::std::size_t __counter_base = __COUNTER__;          \
+  using vec2 = ::gl::vec<2,F>;                                          \
+  using vec3 = ::gl::vec<3,F>;                                          \
+  using uvec3 = ::gl::vec<3,unsigned>;                                  \
+  using vec4 = ::gl::vec<4,F>;                                          \
+  using mat4 = ::gl::mat<4,4,F>;                                        \
+  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  uvec3 gl_WorkGroupID;                                                 \
+  uvec3 gl_LocalInvocationID;                                           \
+  unsigned gl_LocalInvocationIndex;                                     \
+  uvec3 gl_GlobalInvocationID;                                          \
+  uvec3 gl_NumWorkGroups;                                               \
+  uvec3 gl_WorkGroupSize
+
+// A workgroup compute shader. Its body is a coroutine like the task and mesh
+// workgroup stages. Use GROUP_MAIN and co_await barrier(). SHARED is
+// workgroup storage.
+#define COMPUTE_SHADER_GROUP(T,F,N)                                     \
+  COMPUTE_SHADER(T,F,N);                                                \
+  using __workgroup = void;                                             \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
 #define FRAGMENT_SHADER(T,F)                                            \

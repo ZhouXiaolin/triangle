@@ -88,7 +88,9 @@ struct TaskStage {
   SHARED(visible_count, 1, unsigned);
 
   GROUP_MAIN() {
-    unsigned instance = gl_WorkGroupID.x;
+    // The indirect record supplies the base instance. gl_WorkGroupID.x is
+    // local to that record, and gl_DrawID selects the record.
+    unsigned instance = gl_BaseInstance + gl_WorkGroupID.x;
     unsigned local = gl_LocalInvocationIndex;
 
     mat4 model = models[instance];
@@ -346,8 +348,8 @@ struct FragmentStage {
   }
 };
 
-using ClusterProgram = ::gl::Link<float, TaskStage, MeshStage, FragmentStage>;
-using PrimitiveProgram = ::gl::Link<float, TaskStage, PrimitiveMeshStage, FragmentStage>;
+using ClusterProgram = ::gl::GraphicsLink<float, TaskStage, MeshStage, FragmentStage>;
+using PrimitiveProgram = ::gl::GraphicsLink<float, TaskStage, PrimitiveMeshStage, FragmentStage>;
 
 } // namespace
 
@@ -374,9 +376,8 @@ struct Renderer::Impl {
   std::vector<unsigned> visible_counts;
   unsigned* visible_counts_ptr = nullptr;
 
-  // The task dispatch count comes from this buffer, not from the draw call.
-  std::vector<unsigned> dispatch;
-  unsigned* dispatch_ptr = nullptr;
+  // The task dispatch comes from this buffer, not from the draw call.
+  std::vector<::gl::MeshTasksIndirect> dispatch;
 
   meshlet::Cluster const* clusters_ptr = nullptr;
   meshlet::ClusterVertex const* vertices_ptr = nullptr;
@@ -419,8 +420,13 @@ struct Renderer::Impl {
     visible_counts.assign(instances, 0);
     visible_counts_ptr = visible_counts.data();
 
-    dispatch.assign(1, unsigned(instances));
-    dispatch_ptr = dispatch.data();
+    // Two indirect records exercise gl_DrawID, gl_BaseInstance and the local
+    // task index inside each record.
+    unsigned first = unsigned(instances / 2);
+    dispatch.assign({
+      ::gl::MeshTasksIndirect{first, 0u},
+      ::gl::MeshTasksIndirect{unsigned(instances) - first, first}
+    });
     cluster_count = unsigned(clusters_per_instance);
 
     models.resize(instances);
@@ -510,9 +516,9 @@ struct Renderer::Impl {
     std::fill(visible_counts.begin(), visible_counts.end(), 0u);
 
     if (mode == 0) {
-      context.draw_indirect(*cluster_program, dispatch_ptr, state);
+      context.draw_indirect(*cluster_program, dispatch.data(), dispatch.size(), state);
     } else {
-      context.draw_indirect(*primitive_program, dispatch_ptr, state);
+      context.draw_indirect(*primitive_program, dispatch.data(), dispatch.size(), state);
     }
 
     stats.visible_clusters = 0;

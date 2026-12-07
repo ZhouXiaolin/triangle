@@ -370,9 +370,9 @@ class Fragment {
 public:
   FRAGMENT_SHADER(Fragment, T);
 
-  UNIFORM(baseColor, ::gl::Sampler2D);
-  UNIFORM(normalMap, ::gl::Sampler2D);
-  UNIFORM(ormMap, ::gl::Sampler2D);
+  UNIFORM(baseColor, ::gl::Texture2D);
+  UNIFORM(normalMap, ::gl::Texture2D);
+  UNIFORM(ormMap, ::gl::Texture2D);
   UNIFORM(cameraPos, vec3);
   UNIFORM(sunDir, vec3);
   UNIFORM(sunColor, vec3);
@@ -390,7 +390,7 @@ public:
 
   void
   main() {
-    vec4 bc = ::gl::lane::texture_srgb(baseColor, vTexcoord);
+    vec4 bc = ::gl::texture(baseColor, vTexcoord);
     vec4 nm = ::gl::texture(normalMap, vTexcoord);
     vec4 orm = ::gl::texture(ormMap, vTexcoord);
 
@@ -573,7 +573,7 @@ class Downsample2xFragment {
 public:
   FRAGMENT_SHADER(Downsample2xFragment, T);
 
-  UNIFORM(source, ::gl::Sampler2DFloat);
+  UNIFORM(source, ::gl::Texture2D);
   UNIFORM(texelSize, vec2);
   UNIFORM(threshold, f);
   UNIFORM(fireflies, f);
@@ -635,7 +635,7 @@ class Downsample9Fragment {
 public:
   FRAGMENT_SHADER(Downsample9Fragment, T);
 
-  UNIFORM(source, ::gl::Sampler2DFloat);
+  UNIFORM(source, ::gl::Texture2D);
   UNIFORM(texelSize, vec2);
   VARYING(vUv, vec2);
 
@@ -673,8 +673,8 @@ class UpsampleFragment {
 public:
   FRAGMENT_SHADER(UpsampleFragment, T);
 
-  UNIFORM(source, ::gl::Sampler2DFloat);
-  UNIFORM(base, ::gl::Sampler2DFloat);
+  UNIFORM(source, ::gl::Texture2D);
+  UNIFORM(base, ::gl::Texture2D);
   UNIFORM(resolution, vec4);
   VARYING(vUv, vec2);
 
@@ -697,8 +697,8 @@ class CompositeFragment {
 public:
   FRAGMENT_SHADER(CompositeFragment, T);
 
-  UNIFORM(source, ::gl::Sampler2DFloat);
-  UNIFORM(bloom, ::gl::Sampler2DFloat);
+  UNIFORM(source, ::gl::Texture2D);
+  UNIFORM(bloom, ::gl::Texture2D);
   UNIFORM(bloomStrength, f);
   UNIFORM(vignetteParams, vec4);
   VARYING(vUv, vec2);
@@ -731,16 +731,16 @@ using vec3 = ::gl::vec<3,T>;
   using vec2 = ::gl::vec<2,T>;
   using vec4 = ::gl::vec<4,T>;
   using mat4 = ::gl::mat<4,4,T>;
-  using ShadowProgram = ::gl::Link<T, Task, ShadowMesh, ShadowFragment>;
-  using Program = ::gl::Link<T, Task, Mesh, Fragment>;
-  using SkyProgram = ::gl::Link<T, SkyTask, SkyMesh, SkyFragment>;
-  using Down2Program = ::gl::Link<T, PostTask, PostMesh, Downsample2xFragment>;
-  using Down9Program = ::gl::Link<T, PostTask, PostMesh, Downsample9Fragment>;
-  using UpProgram = ::gl::Link<T, PostTask, PostMesh, UpsampleFragment>;
-  using CompositeProgram = ::gl::Link<T, PostTask, PostMesh, CompositeFragment>;
+  using ShadowProgram = ::gl::GraphicsLink<T, Task, ShadowMesh, ShadowFragment>;
+  using Program = ::gl::GraphicsLink<T, Task, Mesh, Fragment>;
+  using SkyProgram = ::gl::GraphicsLink<T, SkyTask, SkyMesh, SkyFragment>;
+  using Down2Program = ::gl::GraphicsLink<T, PostTask, PostMesh, Downsample2xFragment>;
+  using Down9Program = ::gl::GraphicsLink<T, PostTask, PostMesh, Downsample9Fragment>;
+  using UpProgram = ::gl::GraphicsLink<T, PostTask, PostMesh, UpsampleFragment>;
+  using CompositeProgram = ::gl::GraphicsLink<T, PostTask, PostMesh, CompositeFragment>;
 
   struct TextureSet {
-    ::gl::Sampler2D base, normal, orm;
+    ::gl::Texture2D base, normal, orm;
     std::vector<unsigned char> data[3];
     std::vector<unsigned char> mip[3];
   };
@@ -809,8 +809,8 @@ struct Renderer::Impl {
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
     ::gl::Context context;
-    ::gl::Sampler2DFloat sceneSampler;
-    ::gl::Sampler2DFloat bloomSamplers[BLOOM_LEVELS];
+    ::gl::Texture2D sceneSampler;
+    ::gl::Texture2D bloomSamplers[BLOOM_LEVELS];
     ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
     int bloom_w[BLOOM_LEVELS], bloom_h[BLOOM_LEVELS];
     ::gl::lane::vec2 sceneTexel;
@@ -835,7 +835,7 @@ struct Renderer::Impl {
         bloomInvHighlight(::gl::lane::f(1.0f / BLOOM_HIGHLIGHT)) {
 
       hdr_color.assign(width * height * 4, 0.0f);
-      sceneSampler = {hdr_color.data(), width, height};
+      sceneSampler = {hdr_color.data(), width, height, ::gl::TextureFormat::RGBA32F};
       sceneTexel = ::gl::lane::vec2(::gl::lane::f(1.0f / float(width)),
                                     ::gl::lane::f(1.0f / float(height)));
 
@@ -844,7 +844,8 @@ struct Renderer::Impl {
         bloom_h[l] = ::std::max(1, BLOOM_BASE >> l);
         bloom_data[l].assign(::std::size_t(bloom_w[l]) * bloom_h[l] * 4, 0.0f);
         bloomSamplers[l] = {bloom_data[l].data(), ::std::size_t(bloom_w[l]),
-                            ::std::size_t(bloom_h[l])};
+                            ::std::size_t(bloom_h[l]),
+                            ::gl::TextureFormat::RGBA32F};
         bloomTexel[l] = ::gl::lane::vec2(::gl::lane::f(1.0f / float(bloom_w[l])),
                                          ::gl::lane::f(1.0f / float(bloom_h[l])));
       }
@@ -972,7 +973,9 @@ struct Renderer::Impl {
           if (!img) throw std::runtime_error("cannot load texture");
           textures[m].data[k].assign(img, img + size_t(w)*h*4);
           stbi_image_free(img);
-          ::gl::Sampler2D s = {textures[m].data[k].data(), size_t(w), size_t(h)};
+          ::gl::Texture2D s = {textures[m].data[k].data(), size_t(w), size_t(h),
+                               k == 0 ? ::gl::TextureFormat::RGBA8_sRGB
+                                      : ::gl::TextureFormat::RGBA8};
           ::gl::build_mipmaps(s, textures[m].mip[k]);
           if (k == 0) textures[m].base = s;
           else if (k == 1) textures[m].normal = s;
