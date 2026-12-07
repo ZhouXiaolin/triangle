@@ -2,19 +2,21 @@
 
 // Software rasterizer.
 //
-// Context owns the depth buffer and the tile bins. Create one per target size
-// and call draw() for each linked program:
+// Context owns the depth buffer and the tile bins. Point it at a target, then
+// draw the linked programs:
 //
-//   gl::Context context(width, height, bgra_pixels);
-//   context.draw(program, triangles_per_task);
+//   gl::Context context;
+//   context.set_target(width, height, bgra_pixels, hdr_pixels);
+//   context.draw(program, triangles_per_task, state);
 //
-// The color target is BGRA8, or RGBA32F when an hdr_buffer is supplied.
+// set_target reuses the depth and bin storage, so a frame loop reconfigures
+// per-pass targets without allocating. The color target is BGRA8, or RGBA32F
+// when an hdr_buffer is supplied.
 
 #include <algorithm>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
-#include <cstring>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -37,6 +39,12 @@ namespace gl {
     job_system().parallel_for(n, f, chunk);
   }
 
+  inline unsigned char
+  unorm8(float v) {
+    v = ::std::min(::std::max(v, 0.0f), 1.0f);
+    return static_cast<unsigned char>(v * 255.0f + 0.5f);
+  }
+
   template<typename P>
   concept program = requires (P &p, P const &pc, ::std::size_t n,
                               typename P::Mesh &v, typename P::Float const *w,
@@ -52,6 +60,7 @@ namespace gl {
     { pc.max_vertices } -> ::std::convertible_to<::std::size_t>;
     p.gl_Position;
     p.gl_VertexCount;
+    p.gl_VertexBase;
     p.gl_TaskCount;
     p.uniform;
     p.task_attribute;
@@ -61,127 +70,238 @@ namespace gl {
     p.interpolate(q, n, n, n);
   };
 
+  enum class Cull {
+    None,
+    Back,
+    Front
+  };
+
+  struct PipelineState {
+    Cull cull = Cull::Back;
+    bool depth_test = true;
+    bool depth_write = true;
+  };
+
   struct Context;
+
+  template<typename T>
+  bool
+  accept_triangle(::glm::vec<4,T> const& v0, ::glm::vec<4,T> const& v1, ::glm::vec<4,T> const& v2,
+                  PipelineState const& state) {
+    if (v0.w <= 0 || v1.w <= 0 || v2.w <= 0)
+      return false;
+
+    T area = area2<T>(v0, v1, v2);
+    if (area == 0)
+      return false;
+
+    if (state.cull == Cull::Back && !(area > 0))
+      return false;
+    if (state.cull == Cull::Front && (area > 0))
+      return false;
+
+    return true;
+  }
 
   template<program Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,
-                ::std::size_t row_begin, ::std::size_t row_end);
+                ::std::size_t row_begin, ::std::size_t row_end,
+                PipelineState const& state);
 
   struct Context {
-    static constexpr ::std::size_t tile_size = 16;
+    static constexpr ::std::size_t bin_tile_size = 16;
+    static constexpr ::std::size_t fullscreen_tile_size = 32;
 
-    const ::std::size_t width, height;
-    unsigned char (*buffer)[4];
+    struct BinItem {
+      unsigned invocation;
+      unsigned triangle;
+    };
+
+    struct Bin {
+      unsigned generation = 0;
+      ::std::vector<BinItem> items;
+    };
+
+    ::std::size_t width = 0, height = 0;
+    unsigned char (*buffer)[4] = nullptr;
     float (*hdr_buffer)[4] = nullptr;
     ::std::vector<float> depth;
-    ::std::vector<::std::vector<::std::size_t>> local_bins;
-    ::std::size_t const tiles_x, tiles_y, slices;
+    ::std::vector<Bin> local_bins;
+    ::std::size_t tiles_x = 0, tiles_y = 0, slices = 1;
+    unsigned bin_generation = 0;
 
-    Context(::std::size_t width, ::std::size_t height, unsigned char (*buffer)[4], float (*hdr_buffer)[4] = nullptr)
-      : width(width), height(height), buffer(buffer), hdr_buffer(hdr_buffer), depth(width*height, 0.0f),
-        tiles_x((width + tile_size - 1) / tile_size), tiles_y((height + tile_size - 1) / tile_size),
-        slices(job_system().threads() + 1) {
-      local_bins.resize(slices * tiles_x * tiles_y);
+    Context() = default;
+
+    Context(::std::size_t width, ::std::size_t height, unsigned char (*buffer)[4],
+            float (*hdr_buffer)[4] = nullptr) {
+      set_target(width, height, buffer, hdr_buffer);
+    }
+
+    // Reuses the depth and bin storage when the new target is not larger.
+    void
+    set_target(::std::size_t w, ::std::size_t h, unsigned char (*color)[4],
+               float (*hdr)[4] = nullptr) {
+      width = w;
+      height = h;
+      buffer = color;
+      hdr_buffer = hdr;
+      tiles_x = (w + bin_tile_size - 1) / bin_tile_size;
+      tiles_y = (h + bin_tile_size - 1) / bin_tile_size;
+      slices = job_system().threads() + 1;
+
+      ::std::size_t pixels = w * h;
+      if (depth.size() < pixels)
+        depth.resize(pixels, 0.0f);
+
+      ::std::size_t bins = slices * tiles_x * tiles_y;
+      if (local_bins.size() < bins)
+        local_bins.resize(bins);
     }
 
     // Resets the depth buffer before a new frame. The tile bins are cleared
     // by draw() itself.
     void
     clear_depth(float value = 0.0f) {
-      ::std::fill(depth.begin(), depth.end(), value);
+      ::std::size_t const n = width * height;
+      parallel_for(n, [this,value](::std::size_t i) {
+        depth[i] = value;
+      }, 4096);
     }
 
     template<program P>
     void
-    draw(P& p, ::std::size_t triangles_per_task) {
+    draw(P& p, ::std::size_t triangles_per_task, PipelineState const& state = {}) {
       parallel_for(p.tasks, [&p,this](::std::size_t i) {
         run_task(p, i);
-      }, 8);
+      }, 64);
 
       parallel_for(p.invocations, [&p,this,triangles_per_task](::std::size_t i) {
         if (p.visible(i / triangles_per_task))
           run_mesh(p, i);
       }, 64);
 
-      using T = typename P::Float;
+      if (++bin_generation == 0) {
+        for (auto& bin : local_bins)
+          bin.generation = 0;
+        bin_generation = 1;
+      }
 
-      for (auto& bin : local_bins)
-        bin.clear();
+      using T = typename P::Float;
 
       ::std::size_t const invocations = p.invocations;
       ::std::size_t const tiles = tiles_x * tiles_y;
 
-      parallel_for(slices, [&p,this,invocations,tiles,triangles_per_task](::std::size_t k) {
+      parallel_for(slices, [&p,this,invocations,tiles,triangles_per_task,&state](::std::size_t k) {
         ::std::size_t const begin = invocations * k / slices;
         ::std::size_t const end = invocations * (k + 1) / slices;
-        ::std::vector<::std::size_t>* out = local_bins.data() + k * tiles;
+        Bin* out = local_bins.data() + k * tiles;
 
         for (::std::size_t i=begin; i<end; ++i) {
           if (!p.visible(i / triangles_per_task))
             continue;
 
-          ::std::size_t base = i * P::max_vertices;
-          ::std::size_t count = p.gl_VertexCount[i];
+          ::std::size_t base = p.gl_VertexBase[i];
+          ::std::size_t count = p.gl_VertexCount[i] / 3;
 
-          T lo_x = T(0), hi_x = T(0), lo_y = T(0), hi_y = T(0);
-          bool any = false;
+          for (::std::size_t t=0; t<count; ++t) {
+            auto v0 = p.gl_Position[base + 3*t];
+            auto v1 = p.gl_Position[base + 3*t + 1];
+            auto v2 = p.gl_Position[base + 3*t + 2];
 
-          for (::std::size_t v=0; v<count; ++v) {
-            auto q = p.gl_Position[base + v];
-            if (q.w <= 0)
+            if (!accept_triangle<T>(v0, v1, v2, state))
               continue;
-            if (!any) {
-              lo_x = hi_x = q.x;
-              lo_y = hi_y = q.y;
-              any = true;
-            }
-            lo_x = ::std::min(lo_x, q.x);
-            hi_x = ::std::max(hi_x, q.x);
-            lo_y = ::std::min(lo_y, q.y);
-            hi_y = ::std::max(hi_y, q.y);
+
+            int minx = ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x}))));
+            int miny = ::std::max(0, int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
+            int maxx = ::std::min(int(width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x}))));
+            int maxy = ::std::min(int(height) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y}))));
+
+            if (minx > maxx || miny > maxy)
+              continue;
+
+            int tx0 = minx / int(bin_tile_size);
+            int tx1 = ::std::min(int(tiles_x) - 1, maxx / int(bin_tile_size));
+            int ty0 = miny / int(bin_tile_size);
+            int ty1 = ::std::min(int(tiles_y) - 1, maxy / int(bin_tile_size));
+
+            BinItem const item { unsigned(i), unsigned(t) };
+
+            for (int ty=ty0; ty<=ty1; ++ty)
+              for (int tx=tx0; tx<=tx1; ++tx) {
+                Bin& bin = out[ty * tiles_x + tx];
+                if (bin.generation != this->bin_generation) {
+                  bin.items.clear();
+                  bin.generation = this->bin_generation;
+                }
+                bin.items.push_back(item);
+              }
           }
-
-          if (!any || hi_x < T(0) || lo_x > T(width - 1) || hi_y < T(0) || lo_y > T(height - 1))
-            continue;
-
-          int tx0 = ::std::max(0, int(lo_x) / int(tile_size));
-          int tx1 = ::std::min(int(tiles_x) - 1, int(hi_x) / int(tile_size));
-          int ty0 = ::std::max(0, int(lo_y) / int(tile_size));
-          int ty1 = ::std::min(int(tiles_y) - 1, int(hi_y) / int(tile_size));
-
-          for (int ty=ty0; ty<=ty1; ++ty)
-            for (int tx=tx0; tx<=tx1; ++tx)
-              out[ty * tiles_x + tx].push_back(i);
         }
       });
+      // One bin tile is one raster job. Small bins balance the varying
+      // triangle counts, and each job touches only its own tile.
+      parallel_for(tiles, [&p,this,tiles,&state](::std::size_t tile_index) {
+        int tx = int(tile_index % tiles_x), ty = int(tile_index / tiles_x);
+        int x0 = tx * int(bin_tile_size);
+        int x1 = int(::std::min(width, ::std::size_t(x0) + bin_tile_size));
+        int y0 = ty * int(bin_tile_size);
+        int y1 = int(::std::min(height, ::std::size_t(y0) + bin_tile_size));
 
-      parallel_for(tiles, [&p,this,tiles](::std::size_t i) {
-        bool empty = true;
-        for (::std::size_t k=0; k<slices; ++k)
-          if (!local_bins[k * tiles + i].empty()) {
-            empty = false;
-            break;
+        for (::std::size_t k=0; k<slices; ++k) {
+          Bin const& bin = local_bins[k * tiles + tile_index];
+
+          if (bin.generation != this->bin_generation)
+            continue;
+
+          for (BinItem const& item : bin.items) {
+            ::std::size_t base = p.gl_VertexBase[item.invocation] + 3 * item.triangle;
+
+            draw_triangle(*this, p, base, base + 1, base + 2, x0, x1, y0, y1, state);
           }
-        if (empty)
-          return;
-
-        int tx = int(i % tiles_x), ty = int(i / tiles_x);
-        int x0 = tx * int(tile_size);
-        int x1 = int(::std::min(width, (tx + 1) * tile_size));
-        int y0 = ty * int(tile_size);
-        int y1 = int(::std::min(height, (ty + 1) * tile_size));
-
-        for (::std::size_t k=0; k<slices; ++k)
-          for (::std::size_t index : local_bins[k * tiles + i]) {
-            ::std::size_t base = index * P::max_vertices;
-            ::std::size_t count = p.gl_VertexCount[index] / 3;
-
-            for (::std::size_t t=0; t<count; ++t)
-              draw_triangle(*this, p, base + 3 * t, base + 3 * t + 1, base + 3 * t + 2, x0, x1, y0, y1);
-          }
+        }
       });
+    }
+
+    // Rasterizes the emitted triangles over the whole target. Use this for
+    // fullscreen passes: it skips binning and the depth buffer. The program
+    // should emit one fullscreen triangle.
+    template<program P>
+    void
+    draw_fullscreen(P& p, PipelineState const& state = {}) {
+      parallel_for(p.tasks, [&p,this](::std::size_t i) {
+        run_task(p, i);
+      }, 64);
+
+      parallel_for(p.invocations, [&p,this](::std::size_t i) {
+        if (p.visible(0))
+          run_mesh(p, i);
+      }, 64);
+
+      if (!p.visible(0))
+        return;
+
+      ::std::size_t const raster_x = (width + fullscreen_tile_size - 1) / fullscreen_tile_size;
+      ::std::size_t const raster_y = (height + fullscreen_tile_size - 1) / fullscreen_tile_size;
+      ::std::size_t const raster_tiles = raster_x * raster_y;
+
+      parallel_for(raster_tiles, [&p,this,raster_x,&state](::std::size_t index) {
+        int tx = int(index % raster_x), ty = int(index / raster_x);
+        int x0 = tx * int(fullscreen_tile_size);
+        int x1 = int(::std::min(width, ::std::size_t(x0) + fullscreen_tile_size));
+        int y0 = ty * int(fullscreen_tile_size);
+        int y1 = int(::std::min(height, ::std::size_t(y0) + fullscreen_tile_size));
+
+        for (::std::size_t i=0; i<p.invocations; ++i) {
+          ::std::size_t base = p.gl_VertexBase[i];
+          ::std::size_t count = p.gl_VertexCount[i] / 3;
+
+          for (::std::size_t t=0; t<count; ++t)
+            draw_triangle(*this, p, base + 3*t, base + 3*t + 1, base + 3*t + 2,
+                          x0, x1, y0, y1, state);
+        }
+      }, 4);
     }
 
     template<program P>
@@ -208,16 +328,17 @@ namespace gl {
       using T = typename P::Float;
       using Mesh = typename P::Mesh;
       constexpr ::std::size_t max_vertices = P::max_vertices;
+      constexpr ::std::size_t slab = P::slab_vertices;
 
       alignas(Mesh) char buf[sizeof(Mesh)] = {0};
       auto m = (Mesh *)buf;
-      auto base = p.gl_Position + i * max_vertices;
+      ::std::size_t const in = i * slab;
 
-      m->gl_Position = base;
+      m->gl_Position = p.gl_Position + in;
       m->gl_VertexCount = 0;
       p.uniform.bind(m);
       p.mesh_attribute.bind(m, i * 3);
-      p.varying.bind(m, i * max_vertices);
+      p.varying.bind(m, in);
       m->main();
 
       ::std::size_t count = m->gl_VertexCount;
@@ -225,198 +346,353 @@ namespace gl {
         count = max_vertices;
       count -= count % 3;
 
-      T w[max_vertices];
+      // Clip at w = 1e-3 instead of w = 0. A vertex almost on the plane
+      // divides into huge pixel coordinates, and the edge values lose
+      // precision there. The 1e-3 guard keeps them small enough.
+      T const eps = T(1e-3);
 
-      for (::std::size_t k=0; k<count; ++k) {
-        auto q = base[k];
+      bool crossing = false;
+      for (::std::size_t k=0; k<count; ++k)
+        if (!(p.gl_Position[in + k].w > eps)) {
+          crossing = true;
+          break;
+        }
+
+      ::std::size_t out = in;
+      ::std::size_t out_count = count;
+
+      if (crossing) {
+        out = in + max_vertices;
+        out_count = 0;
+
+        struct Point {
+          ::std::size_t a, b;
+          T t;
+        };
+
+        for (::std::size_t t=0; t<count; t+=3) {
+          Point poly[4];
+          int n = 0;
+
+          for (int e=0; e<3; ++e) {
+            ::std::size_t a = in + t + e;
+            ::std::size_t b = in + t + (e + 1) % 3;
+            T wa = p.gl_Position[a].w;
+            T wb = p.gl_Position[b].w;
+            bool ina = wa > eps;
+            bool inb = wb > eps;
+
+            if (ina)
+              poly[n++] = { a, a, T(0) };
+
+            if (ina != inb) {
+              T k = (eps - wa) / (wb - wa);
+
+              if (k < 0) k = 0;
+              if (k > 1) k = 1;
+              poly[n++] = { a, b, k };
+            }
+          }
+
+          // Fan the polygon: three points give one triangle, four give two.
+          for (int f=1; f+1<n; ++f) {
+            int const corner[3] = { 0, f, f + 1 };
+
+            for (int q=0; q<3; ++q) {
+              Point const& pt = poly[corner[q]];
+              ::std::size_t dst = out + out_count;
+
+              if (pt.a == pt.b) {
+                p.gl_Position[dst] = p.gl_Position[pt.a];
+                p.varying.data.copy(dst, pt.a);
+              } else {
+                auto pa = p.gl_Position[pt.a];
+                auto pb = p.gl_Position[pt.b];
+                p.gl_Position[dst] = ::glm::vec<4,T>(pa) + (::glm::vec<4,T>(pb) - ::glm::vec<4,T>(pa)) * pt.t;
+                p.varying.data.lerp(dst, pt.a, pt.b, float(pt.t));
+              }
+
+              ++out_count;
+            }
+          }
+        }
+      }
+
+      // Divide by w and map to pixels. The varyings are premultiplied by 1/w
+      // so the fragment stage interpolates them in screen space.
+      T w[2 * max_vertices];
+
+      for (::std::size_t k=0; k<out_count; ++k) {
+        auto q = p.gl_Position[out + k];
         auto ndc = ::glm::vec<3,T>(q) / q.w;
         auto invw = T(1.0) / q.w;
-        base[k] = ::glm::vec<4,T>(
+        p.gl_Position[out + k] = ::glm::vec<4,T>(
           (ndc + T(1.0)) * T(0.5) * ::glm::vec<3,T>(T(width), T(height), T(1.0)), invw);
         w[k] = invw;
       }
 
-      P::fix_varying(m, w, count);
-      p.gl_VertexCount[i] = unsigned(count);
+      p.varying.bind(m, out);
+      P::fix_varying(m, w, out_count);
+
+      p.gl_VertexBase[i] = unsigned(out);
+      p.gl_VertexCount[i] = unsigned(out_count);
     }
   };
 
+  // Rasterizes one triangle over one rectangle of the target. The setup and
+  // the hierarchical traversal share the same edge values, so both run here,
+  // once per tile that the triangle touches.
   template<program Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,
-                ::std::size_t row_begin, ::std::size_t row_end) {
-      using T = typename Prog::Float;
-      using Fragment = typename Prog::Fragment;
+                ::std::size_t row_begin, ::std::size_t row_end,
+                PipelineState const& state) {
+    using T = typename Prog::Float;
+    using Fragment = typename Prog::Fragment;
 
-      auto v0 = prog.gl_Position[i0];
-      auto v1 = prog.gl_Position[i1];
-      auto v2 = prog.gl_Position[i2];
+    auto v0 = prog.gl_Position[i0];
+    auto v1 = prog.gl_Position[i1];
+    auto v2 = prog.gl_Position[i2];
 
-      if (v0.w <= 0 || v1.w <= 0 || v2.w <= 0)
+    if (v0.w <= 0 || v1.w <= 0 || v2.w <= 0)
+      return;
+
+    T area = area2<T>(v0, v1, v2);
+    if (area == 0)
+      return;
+
+    bool front = area > 0;
+    if (state.cull == Cull::Back && !front)
+      return;
+    if (state.cull == Cull::Front && front)
+      return;
+
+    // The winding is clockwise on screen when the cross product is negative.
+    // Swap the last two vertices to keep the edge values positive inside.
+    if (!front) {
+      ::std::swap(v1, v2);
+      ::std::swap(i1, i2);
+      area = -area;
+    }
+
+    T inv_area = T(1) / area;
+
+    T e0x = v1.y - v2.y, e0y = v2.x - v1.x;
+    T e1x = v2.y - v0.y, e1y = v0.x - v2.x;
+    T e2x = v0.y - v1.y, e2y = v1.x - v0.x;
+
+    // Edge value at a pixel center: e.x*x + e.y*y + c.
+    T c0 = T(0.5) * (e0x + e0y) - (e0x * v1.x + e0y * v1.y);
+    T c1 = T(0.5) * (e1x + e1y) - (e1x * v2.x + e1y * v2.y);
+    T c2 = T(0.5) * (e2x + e2y) - (e2x * v0.x + e2y * v0.y);
+
+    T mn0x = ::std::min(e0x, T(0)), mn0y = ::std::min(e0y, T(0));
+    T mn1x = ::std::min(e1x, T(0)), mn1y = ::std::min(e1y, T(0));
+    T mn2x = ::std::min(e2x, T(0)), mn2y = ::std::min(e2y, T(0));
+    T mx0x = ::std::max(e0x, T(0)), mx0y = ::std::max(e0y, T(0));
+    T mx1x = ::std::max(e1x, T(0)), mx1y = ::std::max(e1y, T(0));
+    T mx2x = ::std::max(e2x, T(0)), mx2y = ::std::max(e2y, T(0));
+
+    // Top-left fill rule. Two triangles share an edge with opposite
+    // directions, so exactly one of them includes the pixels on it.
+    bool tl0 = e0x > 0 || (e0x == 0 && e0y > 0);
+    bool tl1 = e1x > 0 || (e1x == 0 && e1y > 0);
+    bool tl2 = e2x > 0 || (e2x == 0 && e2y > 0);
+
+    // Depth is interpolated 1/w. Its plane steps with the pixels.
+    T dax = e0x * v0.w + e1x * v1.w + e2x * v2.w;
+    T day = e0y * v0.w + e1y * v1.w + e2y * v2.w;
+
+    int minx = ::std::max(int(col_begin), ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x})))));
+    int miny = ::std::max(int(row_begin), int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
+    int maxx = ::std::min(int(col_end) - 1, ::std::min(int(context.width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x})))));
+    int maxy = ::std::min(int(row_end) - 1, ::std::min(int(context.height) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y})))));
+
+    // Quads start on even coordinates, so align the minimum corner.
+    minx = ::std::max(int(col_begin), minx & ~1);
+    miny = ::std::max(int(row_begin), miny & ~1);
+
+    if (minx > maxx || miny > maxy)
+      return;
+
+    ::gl::lane::vec<4> color;
+
+    alignas(Fragment) char buf[sizeof(Fragment)];
+    auto f = (Fragment *)buf;
+    bool bound = false;
+
+    struct Rect { int x0, y0, x1, y1; };
+
+    // Evaluates one 2x2 quad. `whole` means the traversal already proved
+    // that all four pixels are inside, so no edge test is needed.
+    auto quad = [&](Rect const& r, int x, int y, T r0, T r1, T r2, bool whole) {
+      if (!whole && (r0 + mx0x + mx0y < 0
+                  || r1 + mx1x + mx1y < 0
+                  || r2 + mx2x + mx2y < 0))
         return;
 
-      T area = area2<T>(v0, v1, v2);
-      if (area <= 0)
-        return;
+      T rd = r0 * v0.w + r1 * v1.w + r2 * v2.w;
 
-      T inv_area = T(1) / area;
+      unsigned mask = 0;
 
-      T e0x = v1.y - v2.y, e0y = v2.x - v1.x;
-      T e1x = v2.y - v0.y, e1y = v0.x - v2.x;
-      T e2x = v0.y - v1.y, e2y = v1.x - v0.x;
+      for (int l=0; l<4; ++l) {
+        int dx = l & 1, dy = l >> 1;
 
-      T mx0 = ::std::max(e0x, T(0)), my0 = ::std::max(e0y, T(0));
-      T mx1 = ::std::max(e1x, T(0)), my1 = ::std::max(e1y, T(0));
-      T mx2 = ::std::max(e2x, T(0)), my2 = ::std::max(e2y, T(0));
+        T w0 = r0 + T(dx) * e0x + T(dy) * e0y;
+        T w1 = r1 + T(dx) * e1x + T(dy) * e1y;
+        T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
+        T wd = rd + T(dx) * dax + T(dy) * day;
 
-      T dax = e0x * v0.w + e1x * v1.w + e2x * v2.w;
-      T day = e0y * v0.w + e1y * v1.w + e2y * v2.w;
+        bool inside = whole
+          || ((w0 > 0 || (w0 == 0 && tl0))
+           && (w1 > 0 || (w1 == 0 && tl1))
+           && (w2 > 0 || (w2 == 0 && tl2)));
 
-      int minx = ::std::max(int(col_begin), ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x})))));
-      int miny = ::std::max(int(row_begin), int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
-      int maxx = ::std::min(int(col_end) - 1, ::std::min(int(context.width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x})))));
-      int maxy = ::std::min(int(row_end) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y}))));
-      maxy = ::std::min(int(context.height) - 1, maxy);
+        int x1p = x + dx, y1p = y + dy;
 
-      if (minx > maxx || miny > maxy)
-        return;
+        if (inside && x1p <= r.x1 && y1p <= r.y1) {
+          T d = wd * inv_area;
 
-      ::gl::lane::vec<4> color;
+          if (state.depth_test) {
+            float& depth = context.depth[y1p*context.width + x1p];
 
-      alignas(Fragment) char buf[sizeof(Fragment)];
-      auto f = (Fragment *)buf;
-      bool bound = false;
-
-      constexpr int tile = 16;
-
-      for (int ty=miny/tile; ty<=maxy/tile; ++ty) {
-        int y0 = ::std::max(miny, ty * tile);
-        int y1 = ::std::min(maxy, ty * tile + tile - 1);
-
-        for (int tx=minx/tile; tx<=maxx/tile; ++tx) {
-          int x0 = ::std::max(minx, tx * tile);
-          int x1 = ::std::min(maxx, tx * tile + tile - 1);
-
-          T px = T(x0) + T(0.5);
-          T py = T(y0) + T(0.5);
-          T w = T(x1 - x0);
-          T h = T(y1 - y0);
-
-          T a0 = e0x * (px - v1.x) + e0y * (py - v1.y);
-          T a1 = e1x * (px - v2.x) + e1y * (py - v2.y);
-          T a2 = e2x * (px - v0.x) + e2y * (py - v0.y);
-          T ad = a0 * v0.w + a1 * v1.w + a2 * v2.w;
-
-          if ((x1 - x0 + 1) * (y1 - y0 + 1) > 8) {
-            if (a0 + ::std::max(e0x, T(0)) * w + ::std::max(e0y, T(0)) * h < 0)
-              continue;
-            if (a1 + ::std::max(e1x, T(0)) * w + ::std::max(e1y, T(0)) * h < 0)
-              continue;
-            if (a2 + ::std::max(e2x, T(0)) * w + ::std::max(e2y, T(0)) * h < 0)
-              continue;
-          }
-
-          bool full = a0 + ::std::min(e0x, T(0)) * w + ::std::min(e0y, T(0)) * h >= 0
-                   && a1 + ::std::min(e1x, T(0)) * w + ::std::min(e1y, T(0)) * h >= 0
-                   && a2 + ::std::min(e2x, T(0)) * w + ::std::min(e2y, T(0)) * h >= 0;
-
-          int qx0 = x0 & ~1;
-          int qy0 = y0 & ~1;
-
-          T b0 = a0 + e0x * T(qx0 - x0) + e0y * T(qy0 - y0);
-          T b1 = a1 + e1x * T(qx0 - x0) + e1y * T(qy0 - y0);
-          T b2 = a2 + e2x * T(qx0 - x0) + e2y * T(qy0 - y0);
-          T bd = ad + dax * T(qx0 - x0) + day * T(qy0 - y0);
-
-          for (int y=qy0; y<=y1; y+=2) {
-            T r0 = b0, r1 = b1, r2 = b2, rd = bd;
-
-            for (int x=qx0; x<=x1; x+=2) {
-              bool maybe = full || (r0 + mx0 + my0 >= 0
-                                 && r1 + mx1 + my1 >= 0
-                                 && r2 + mx2 + my2 >= 0);
-
-              ::glm::vec<3,T> P[4];
-              unsigned mask = 0;
-
-              for (int l=0; l<4 && maybe; ++l) {
-                int dx = l & 1, dy = l >> 1;
-
-                T w0 = r0 + T(dx) * e0x + T(dy) * e0y;
-                T w1 = r1 + T(dx) * e1x + T(dy) * e1y;
-                T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
-                T wd = rd + T(dx) * dax + T(dy) * day;
-
-                bool inside = full || (w0 >= 0 && w1 >= 0 && w2 >= 0);
-                T inv = T(1) / wd;
-
-                P[l] = ::glm::vec<3,T> {w0 * inv, w1 * inv, w2 * inv};
-
-                int x1p = x + dx, y1p = y + dy;
-
-                if (inside && x1p >= x0 && x1p <= x1 && y1p >= y0 && y1p <= y1) {
-                  T d = wd * inv_area;
-                  float& depth = context.depth[y1p*context.width + x1p];
-
-                  if (d > depth) {
-                    depth = d;
-                    mask |= 1u << l;
-                  }
-                }
-              }
-
-              if (mask) {
-                if (!bound) {
-                  ::std::memset(buf, 0, sizeof(buf));
-                  f->_ptr_gl_FragColor = &color;
-                  prog.uniform.bind(f);
-                  bound = true;
-                }
-
-                auto input = prog.interpolate(P, i0, i1, i2);
-                input.bind(f);
-                f->main();
-
-                alignas(16) float cr[4], cg[4], cb[4], ca[4];
-                color.x.store(cr);
-                color.y.store(cg);
-                color.z.store(cb);
-                color.w.store(ca);
-
-                for (int l=0; l<4; ++l) {
-                  if (!(mask >> l & 1))
-                    continue;
-
-                  int x1p = x + (l & 1), y1p = y + (l >> 1);
-                  if (context.hdr_buffer) {
-                    float (&rgba)[4] = context.hdr_buffer[(context.height-1-y1p)*context.width+x1p];
-                    rgba[0] = cr[l];
-                    rgba[1] = cg[l];
-                    rgba[2] = cb[l];
-                    rgba[3] = ca[l];
-                  } else {
-                    unsigned char (&xrgb)[4] = context.buffer[(context.height-1-y1p)*context.width+x1p];
-                    xrgb[0] = cb[l] * 255;
-                    xrgb[1] = cg[l] * 255;
-                    xrgb[2] = cr[l] * 255;
-                    xrgb[3] = ca[l] * 255;
-                  }
-                }
-              }
-
-              r0 += T(2) * e0x;
-              r1 += T(2) * e1x;
-              r2 += T(2) * e2x;
-              rd += T(2) * dax;
+            if (d > depth) {
+              if (state.depth_write)
+                depth = d;
+              mask |= 1u << l;
             }
-
-            b0 += T(2) * e0y;
-            b1 += T(2) * e1y;
-            b2 += T(2) * e2y;
-            bd += T(2) * day;
+          } else {
+            if (state.depth_write)
+              context.depth[y1p*context.width + x1p] = d;
+            mask |= 1u << l;
           }
         }
       }
+
+      if (!mask)
+        return;
+
+      // Bounding-box quads that cover no pixel stop here, so the
+      // perspective divide runs only for quads that shade.
+      ::glm::vec<3,T> P[4];
+
+      for (int l=0; l<4; ++l) {
+        int dx = l & 1, dy = l >> 1;
+
+        T w0 = r0 + T(dx) * e0x + T(dy) * e0y;
+        T w1 = r1 + T(dx) * e1x + T(dy) * e1y;
+        T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
+        T inv = T(1) / (rd + T(dx) * dax + T(dy) * day);
+
+        P[l] = ::glm::vec<3,T> {w0 * inv, w1 * inv, w2 * inv};
+      }
+
+      if (!bound) {
+        f->_ptr_gl_FragColor = &color;
+        prog.uniform.bind(f);
+        bound = true;
+      }
+
+      auto input = prog.interpolate(P, i0, i1, i2);
+      input.bind(f);
+      f->main();
+
+      alignas(16) float cr[4], cg[4], cb[4], ca[4];
+      color.x.store(cr);
+      color.y.store(cg);
+      color.z.store(cb);
+      color.w.store(ca);
+
+      for (int l=0; l<4; ++l) {
+        if (!(mask >> l & 1))
+          continue;
+
+        int x1p = x + (l & 1), y1p = y + (l >> 1);
+        if (context.hdr_buffer) {
+          float (&rgba)[4] = context.hdr_buffer[(context.height-1-y1p)*context.width+x1p];
+          rgba[0] = cr[l];
+          rgba[1] = cg[l];
+          rgba[2] = cb[l];
+          rgba[3] = ca[l];
+        } else {
+          unsigned char (&xrgb)[4] = context.buffer[(context.height-1-y1p)*context.width+x1p];
+          xrgb[0] = unorm8(cb[l]);
+          xrgb[1] = unorm8(cg[l]);
+          xrgb[2] = unorm8(cr[l]);
+          xrgb[3] = unorm8(ca[l]);
+        }
+      }
+    };
+
+    // Hierarchical tile traversal. A tile is rejected when one edge is
+    // outside at all four corners, and accepted when every edge is inside
+    // at all four corners. Only partial tiles are subdivided.
+    Rect stack[64];
+    int sp = 0;
+    stack[sp++] = { minx, miny, maxx, maxy };
+
+    while (sp > 0) {
+      Rect r = stack[--sp];
+
+      int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
+
+      T a0 = e0x * T(r.x0) + e0y * T(r.y0) + c0;
+      T a1 = e1x * T(r.x0) + e1y * T(r.y0) + c1;
+      T a2 = e2x * T(r.x0) + e2y * T(r.y0) + c2;
+
+      T lo0 = a0 + mn0x * T(rw) + mn0y * T(rh);
+      T lo1 = a1 + mn1x * T(rw) + mn1y * T(rh);
+      T lo2 = a2 + mn2x * T(rw) + mn2y * T(rh);
+      T hi0 = a0 + mx0x * T(rw) + mx0y * T(rh);
+      T hi1 = a1 + mx1x * T(rw) + mx1y * T(rh);
+      T hi2 = a2 + mx2x * T(rw) + mx2y * T(rh);
+
+      if (hi0 < 0 || hi1 < 0 || hi2 < 0)
+        continue;
+
+      if (lo0 > 0 && lo1 > 0 && lo2 > 0) {
+        T b0 = a0, b1 = a1, b2 = a2;
+        T sx0 = T(2) * e0x, sx1 = T(2) * e1x, sx2 = T(2) * e2x;
+        T sy0 = T(2) * e0y, sy1 = T(2) * e1y, sy2 = T(2) * e2y;
+
+        for (int y=r.y0; y<=r.y1; y+=2) {
+          T q0 = b0, q1 = b1, q2 = b2;
+
+          for (int x=r.x0; x<=r.x1; x+=2) {
+            quad(r, x, y, q0, q1, q2, true);
+            q0 += sx0;
+            q1 += sx1;
+            q2 += sx2;
+          }
+
+          b0 += sy0;
+          b1 += sy1;
+          b2 += sy2;
+        }
+      } else if (rw <= 1 && rh <= 1) {
+        quad(r, r.x0, r.y0, a0, a1, a2, false);
+      } else {
+        int w = rw + 1, h = rh + 1;
+
+        if (w >= h) {
+          int mx = r.x0 + ((w / 2) & ~1);
+
+          if (mx <= r.x0)
+            mx = r.x0 + 2;
+
+          stack[sp++] = { mx, r.y0, r.x1, r.y1 };
+          stack[sp++] = { r.x0, r.y0, mx - 1, r.y1 };
+        } else {
+          int my = r.y0 + ((h / 2) & ~1);
+
+          if (my <= r.y0)
+            my = r.y0 + 2;
+
+          stack[sp++] = { r.x0, my, r.x1, r.y1 };
+          stack[sp++] = { r.x0, r.y0, r.x1, my - 1 };
+        }
+      }
+    }
   }
 }

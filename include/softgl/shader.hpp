@@ -243,6 +243,30 @@ namespace gl {
         new (&ptr) decltype(ptr) {::std::malloc(sizeof(typename F::TYPE)*n)...};
       }
 
+      // dst = a + (b - a) * t, for every stored field.
+      void
+      lerp(size_t dst, size_t a, size_t b, float t) {
+        size_t i = 0;
+        auto f = [&](auto field) {
+          using V = typename decltype(field)::TYPE;
+          auto *p = (V *)(ptr[i++]);
+          p[dst] = p[a] + (p[b] - p[a]) * t;
+        };
+        (f(F()),...);
+      }
+
+      // dst = src, for every stored field.
+      void
+      copy(size_t dst, size_t src) {
+        size_t i = 0;
+        auto f = [&](auto field) {
+          using V = typename decltype(field)::TYPE;
+          auto *p = (V *)(ptr[i++]);
+          p[dst] = p[src];
+        };
+        (f(F()),...);
+      }
+
       void
       free() {
         for(size_t i=0; i < sizeof...(F); i++)
@@ -460,25 +484,56 @@ namespace gl {
       static constexpr size_t max_vertices = Mesh::gl_MaxVertices;
       static_assert(max_vertices >= 3 && max_vertices % 3 == 0);
 
+      // A near-plane clip turns one triangle into two, so the output needs
+      // twice the vertices of the mesh stage. Each invocation owns one slab:
+      // [mesh output, clipped output].
+      static constexpr size_t max_clipped = 2 * max_vertices;
+      static constexpr size_t slab_vertices = max_vertices + max_clipped;
+
       size_t vertices;
       size_t tasks;
       size_t invocations;
       vec4 *gl_Position;
       unsigned *gl_VertexCount;
+      unsigned *gl_VertexBase;
       unsigned *gl_TaskCount;
 
       Link(size_t vertices, size_t tasks)
         : vertices(vertices), tasks(tasks), invocations(vertices / 3) {
-        gl_Position = (vec4 *)::std::malloc(sizeof(vec4) * invocations * max_vertices);
+        gl_Position = (vec4 *)::std::malloc(sizeof(vec4) * invocations * slab_vertices);
         gl_VertexCount = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
+        gl_VertexBase = (unsigned *)::std::malloc(sizeof(unsigned) * invocations);
         gl_TaskCount = (unsigned *)::std::malloc(sizeof(unsigned) * tasks);
-        varying.data.alloc(invocations * max_vertices);
+        varying.data.alloc(invocations * slab_vertices);
+
+        // An invocation without clipping reads its vertices in place.
+        for (size_t i=0; i<invocations; ++i)
+          gl_VertexBase[i] = unsigned(i * slab_vertices);
+      }
+
+      Link(Link const&) = delete;
+      Link& operator=(Link const&) = delete;
+
+      Link(Link&& other) noexcept
+        : uniform(other.uniform), task_attribute(other.task_attribute),
+          mesh_attribute(other.mesh_attribute), varying(other.varying),
+          vertices(other.vertices), tasks(other.tasks), invocations(other.invocations),
+          gl_Position(other.gl_Position), gl_VertexCount(other.gl_VertexCount),
+          gl_VertexBase(other.gl_VertexBase), gl_TaskCount(other.gl_TaskCount) {
+        other.vertices = other.tasks = other.invocations = 0;
+        other.gl_Position = nullptr;
+        other.gl_VertexCount = nullptr;
+        other.gl_VertexBase = nullptr;
+        other.gl_TaskCount = nullptr;
+        for (void*& p : other.varying.data.ptr)
+          p = nullptr;
       }
 
       ~Link() {
         varying.data.free();
         free(gl_Position);
         free(gl_VertexCount);
+        free(gl_VertexBase);
         free(gl_TaskCount);
       }
 

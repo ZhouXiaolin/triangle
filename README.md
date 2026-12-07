@@ -169,14 +169,20 @@ program.mesh_attribute.set("position", position);
 program.mesh_attribute.set("color", color);
 ```
 
-Create a context and draw. The last argument is the number of triangles in one
-task:
+Create a context, point it at a target, and draw. The last argument is the
+number of triangles in one task:
 
 ```cpp
-gl::Context context(width, height, pixels);   // pixels are BGRA8
+gl::Context context;
+context.set_target(width, height, pixels);   // pixels are BGRA8
 context.clear_depth();
-context.draw(program, 1);
+context.draw(program, 1, { gl::Cull::Back, true, true });
 ```
+
+`set_target` can be called again for another target. It keeps the depth and bin
+storage, so per-pass targets do not allocate. `PipelineState` selects culling
+and depth test/write per draw. `draw_fullscreen(program, state)` skips binning
+and is used for fullscreen post-processing passes.
 
 ## How it works
 
@@ -188,14 +194,29 @@ name has one type across stages, and builds name-indexed binding tables.
 own slab of `gl_MaxVertices` output vertices. `gl_Position` and the mesh
 varyings point into that slab, so a mesh invocation never allocates.
 
+**Clipping.** A mesh triangle that crosses the near plane splits into one or two
+triangles. The new vertices interpolate position and varyings. The clip plane is
+w = 1e-3, not w = 0. A vertex on the plane divides into huge pixel coordinates.
+The 1e-3 guard keeps the edge values in range.
+
 **Binning.** After the mesh stage, the renderer projects each primitive, clips
 it against the screen, and appends it to per-slice bins for every 16x16 tile it
 touches. Binning is parallel over invocation ranges.
 
-**Rasterization.** Tiles are independent jobs. A triangle is tested in 2x2
-quads: one coverage mask drives a single fragment-shader invocation per quad,
-and the four colors are spilled to the four covered pixels. Depth is
+**Rasterization.** One 16x16 bin is one job. Inside the job, a triangle is
+tested against a tile with its edge functions sampled at the four tile corners.
+If one edge is outside at all corners, the tile is rejected. If every edge is
+inside at all corners, the tile is rasterized without per-pixel edge tests.
+Otherwise the tile is split in half and the test repeats, down to 2x2 quads.
+This is the hierarchical traversal used by Larrabee. A triangle is tested in
+2x2 quads: one coverage mask drives a single fragment-shader invocation per
+quad, and the four colors are spilled to the four covered pixels. Depth is
 perspective-correct and strictly greater-wins.
+
+**Scheduling.** The work-stealing pool spins for a short while before a worker
+blocks. Consecutive passes therefore do not pay a scheduler wake-up per
+`parallel_for`. By default the pool creates one worker per hardware thread
+minus one, because the calling thread also runs range work.
 
 **Shading.** Fragment shaders operate on `gl::lane::vec2/3/4`, which are SSE
 vectors when available and plain arrays otherwise. Texture sampling,
