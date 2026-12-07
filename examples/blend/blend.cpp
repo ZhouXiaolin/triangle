@@ -56,7 +56,7 @@ struct FlatFragment {
   }
 };
 
-using Program = ::gl::GraphicsLink<float, FullscreenTask, FullscreenMesh, FlatFragment>;
+using Program = ::gl::RenderProgram<float, FullscreenTask, FullscreenMesh, FlatFragment>;
 
 } // namespace
 

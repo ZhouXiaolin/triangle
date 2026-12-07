@@ -731,13 +731,13 @@ using vec3 = ::gl::vec<3,T>;
   using vec2 = ::gl::vec<2,T>;
   using vec4 = ::gl::vec<4,T>;
   using mat4 = ::gl::mat<4,4,T>;
-  using ShadowProgram = ::gl::GraphicsLink<T, Task, ShadowMesh, ShadowFragment>;
-  using Program = ::gl::GraphicsLink<T, Task, Mesh, Fragment>;
-  using SkyProgram = ::gl::GraphicsLink<T, SkyTask, SkyMesh, SkyFragment>;
-  using Down2Program = ::gl::GraphicsLink<T, PostTask, PostMesh, Downsample2xFragment>;
-  using Down9Program = ::gl::GraphicsLink<T, PostTask, PostMesh, Downsample9Fragment>;
-  using UpProgram = ::gl::GraphicsLink<T, PostTask, PostMesh, UpsampleFragment>;
-  using CompositeProgram = ::gl::GraphicsLink<T, PostTask, PostMesh, CompositeFragment>;
+  using ShadowProgram = ::gl::RenderProgram<T, Task, ShadowMesh, ShadowFragment>;
+  using Program = ::gl::RenderProgram<T, Task, Mesh, Fragment>;
+  using SkyProgram = ::gl::RenderProgram<T, SkyTask, SkyMesh, SkyFragment>;
+  using Down2Program = ::gl::RenderProgram<T, PostTask, PostMesh, Downsample2xFragment>;
+  using Down9Program = ::gl::RenderProgram<T, PostTask, PostMesh, Downsample9Fragment>;
+  using UpProgram = ::gl::RenderProgram<T, PostTask, PostMesh, UpsampleFragment>;
+  using CompositeProgram = ::gl::RenderProgram<T, PostTask, PostMesh, CompositeFragment>;
 
   struct TextureSet {
     ::gl::Texture2D base, normal, orm;

@@ -22,11 +22,11 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   size. Each local invocation is a coroutine. `SHARED` memory belongs to one
   workgroup. `co_await barrier()` suspends the invocation until every local
   invocation arrives, then releases the whole phase together.
-- **Compute.** `COMPUTE_SHADER` runs each invocation as plain job-system work.
-  `COMPUTE_SHADER_GROUP` runs each local invocation as a coroutine on the same
-  work-stealing pool as the graphics stages, so barriers never block a worker.
-  `BUFFER` exposes read-only or read-write storage buffers, and `atomicAdd`,
-  `atomicMin`, `atomicMax` and the other atomics operate on them.
+- **Compute.** `COMPUTE_SHADER` runs one workgroup of coroutine invocations on
+  the same work-stealing pool as the graphics stages, so a barrier never blocks
+  a worker. `SHARED` and `co_await barrier()` are always available. `BUFFER`
+  exposes read-only or read-write storage buffers, and `atomicAdd`, `atomicMin`,
+  `atomicMax` and the other atomics operate on them.
   `context.dispatch(program, x, y, z)` maps global invocations to workgroups.
 - **Indirect mesh tasks.** `draw_indirect` reads `MeshTasksIndirect` records.
   Each record supplies a task count and a base instance. `gl_DrawID` and
@@ -47,7 +47,7 @@ include/softgl/          public API (header-only)
   math.hpp               vec2/vec3/vec4, mat4 and camera helpers
   lane.hpp               4-wide scalar and vector math
   texture.hpp            Texture2D with runtime formats and mip generation
-  shader.hpp             shader macros, Program concepts and GraphicsLink/ComputeLink
+  shader.hpp             shader macros, Program concepts and RenderProgram/ComputeProgram
   context.hpp            depth buffer, tile bins and rasterizer
   job_system.hpp         work-stealing thread pool
   softgl.hpp             umbrella header
@@ -192,13 +192,18 @@ struct Fragment {
 Link the stages, create a program, and bind its inputs:
 
 ```cpp
-using Program = gl::GraphicsLink<float, Task, Mesh, Fragment>;
+using Program = gl::RenderProgram<float, Task, Mesh, Fragment>;
 
 Program program(1, 1);          // mesh workgroups, tasks
 program.uniform.set("mvp", &mvp);
 program.mesh_attribute.set("position", position);
 program.mesh_attribute.set("color", color);
 ```
+
+`RenderProgram` and `ComputeProgram` are the linked shader programs. Both
+satisfy the `Program` concept. `RenderPipeline` and `ComputePipeline` are the
+two pipeline concepts. `Context::draw` accepts a `RenderPipeline`.
+`Context::dispatch` accepts a `ComputePipeline`.
 
 Create a context, point it at a target, and draw. A fixed program uses the
 legacy task mask and passes the number of triangles in one task:
@@ -275,8 +280,8 @@ writes `gl_Position`, `gl_PrimitiveTriangleIndicesEXT`, `gl_VertexCount` and
 `gl_PrimitiveCount`. A mesh shader without `gl_MaxPrimitives` writes a
 triangle list and keeps the older interface.
 
-A plain compute shader runs each global invocation as one job. It cannot use
-`SHARED` or `barrier()`:
+A compute shader always declares a workgroup. The body is a coroutine. A body
+that does not use shared memory needs no barrier:
 
 ```cpp
 template<typename T>
@@ -287,24 +292,24 @@ struct Scale {
   BUFFER(input, float const *);
   BUFFER(output, float *);
 
-  void main() {
+  GROUP_MAIN() {
     unsigned i = gl_GlobalInvocationID.x;
 
     if (i < count)
       output[i] = input[i] * 2.0f;
+
+    co_return;
   }
 };
 ```
 
-A compute shader that needs shared memory uses the workgroup variant. Each
-local invocation is a coroutine on the shared work-stealing pool. A barrier
-suspends the invocation and returns the worker to the pool, so no worker
-blocks:
+A body that uses shared memory adds `SHARED` and `co_await barrier()`. A barrier
+suspends the invocation and returns the worker to the pool, so no worker blocks:
 
 ```cpp
 template<typename T>
 struct Reduce {
-  COMPUTE_SHADER_GROUP(Reduce, T, 64);
+  COMPUTE_SHADER(Reduce, T, 64);
 
   UNIFORM(count, unsigned);
   BUFFER(input, float const *);
@@ -328,7 +333,7 @@ struct Reduce {
   }
 };
 
-gl::ComputeLink<float, Reduce> program;
+gl::ComputeProgram<float, Reduce> program;
 program.uniform.set("count", &count);
 program.buffer.set("input", &input_ptr);
 program.buffer.set("sum", &sum_ptr);
@@ -371,7 +376,7 @@ RGBA32F float storage.
 ## How it works
 
 **Linking.** Shader members are recorded with hidden friend probes counted by
-`__COUNTER__`. `gl::GraphicsLink` collects the probe lists of all stages, checks that a
+`__COUNTER__`. `gl::RenderProgram` collects the probe lists of all stages, checks that a
 name has one type across stages, and builds name-indexed binding tables.
 
 **Vertex assembly.** A mesh workgroup runs its shader body and writes into its
@@ -449,8 +454,11 @@ same work-stealing pool. A suspended invocation returns its worker to the pool,
 so a barrier never blocks a worker. Each workgroup owns an arena for its
 coroutine frames.
 
-A plain `COMPUTE_SHADER` has no workgroup. Its invocations run as independent
-job-system jobs.
+Every compute workgroup submits its local invocations to the work-stealing
+pool. A workgroup invocation can run on any worker and at any time. A barrier
+only guarantees convergence: no invocation passes it before every local
+invocation arrives. It does not guarantee that the invocations run at the same
+time. Vulkan uses the same contract.
 
 A barrier must be in uniform control flow. An invocation that returns before a
 barrier can deadlock the workgroup. A data race in the shader stays a data race.
@@ -473,9 +481,9 @@ mesh-task dispatch. Graphics and compute use the same workgroup coroutine
 model and the same work-stealing pool: a barrier suspends an invocation and
 never blocks a worker.
 
-**Scheduling.** Task, mesh, fragment, group compute, binning and rasterization
-all use the same work-stealing pool. The pool spins for a short while before a
-worker blocks. Consecutive passes therefore do not pay a scheduler wake-up per
+**Scheduling.** Task, mesh, fragment, compute, binning and rasterization all use
+the same work-stealing pool. The pool spins for a short while before a worker
+blocks. Consecutive passes therefore do not pay a scheduler wake-up per
 `parallel_for`. By default the pool creates one worker per hardware thread
 minus one, because the calling thread also runs range work.
 

@@ -348,8 +348,8 @@ struct FragmentStage {
   }
 };
 
-using ClusterProgram = ::gl::GraphicsLink<float, TaskStage, MeshStage, FragmentStage>;
-using PrimitiveProgram = ::gl::GraphicsLink<float, TaskStage, PrimitiveMeshStage, FragmentStage>;
+using ClusterProgram = ::gl::RenderProgram<float, TaskStage, MeshStage, FragmentStage>;
+using PrimitiveProgram = ::gl::RenderProgram<float, TaskStage, PrimitiveMeshStage, FragmentStage>;
 
 } // namespace
 

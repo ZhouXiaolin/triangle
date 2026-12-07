@@ -67,9 +67,9 @@ namespace gl {
   }
 
   // Every linked program exposes the shader numeric types and the uniform
-  // binding block. Graphics and compute programs refine this base.
+  // binding block. Render and compute pipelines refine this base.
   template<typename P>
-  concept program = requires (P &p) {
+  concept Program = requires (P &p) {
     typename P::Float;
     typename P::vec2;
     typename P::vec3;
@@ -79,7 +79,7 @@ namespace gl {
   };
 
   template<typename P>
-  concept graphics_program = program<P> &&
+  concept RenderPipeline = Program<P> &&
     requires (P &p, P const &pc, ::std::size_t n,
               typename P::Mesh &v, typename P::Float const *w,
               typename P::vec3 const &q) {
@@ -110,12 +110,11 @@ namespace gl {
   };
 
   template<typename P>
-  concept compute_program = program<P> &&
+  concept ComputePipeline = Program<P> &&
     requires (P &p, typename P::Shader *s, void *base) {
     typename P::Shader;
     { P::local_size } -> ::std::convertible_to<::std::size_t>;
     { P::shared_bytes } -> ::std::convertible_to<::std::size_t>;
-    { P::group } -> ::std::convertible_to<bool>;
     p.buffer;
     p.bind_shared(s, base);
   };
@@ -258,7 +257,7 @@ namespace gl {
     return true;
   }
 
-  template<graphics_program Prog>
+  template<RenderPipeline Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,
@@ -327,7 +326,7 @@ namespace gl {
 
     // Dynamic draw. The task shader emits mesh workgroups, and every emitted
     // workgroup runs. This is the modern task/mesh dataflow.
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     draw(P& p, PipelineState const& state = {}) {
       static_assert(P::dynamic,
@@ -339,7 +338,7 @@ namespace gl {
     // Mesh-task indirect draw. Each record supplies a 1D task count and a
     // base instance. The record index becomes gl_DrawID. Tasks beyond the
     // linked task capacity are dropped.
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     draw_indirect(P& p, MeshTasksIndirect const *records, ::std::size_t count,
                   PipelineState const& state = {}) {
@@ -365,10 +364,9 @@ namespace gl {
       draw_impl(p, 0, tasks, state);
     }
 
-    // Compute dispatch. A plain shader runs one invocation per job. A
-    // workgroup shader submits one coroutine per local invocation to the same
-    // work-stealing pool that runs the graphics stages.
-    template<compute_program P>
+    // Compute dispatch. One workgroup runs at a time. Its local invocations use
+    // the same work-stealing pool as the graphics stages.
+    template<ComputePipeline P>
     void
     dispatch(P& p, unsigned groups_x, unsigned groups_y = 1, unsigned groups_z = 1) {
       using Shader = typename P::Shader;
@@ -379,79 +377,50 @@ namespace gl {
 
       ::std::size_t groups = ::std::size_t(groups_x) * groups_y * groups_z;
 
-      if constexpr (P::group) {
-        parallel_for(groups, [&p,groups_x,groups_y,groups_z,local](::std::size_t group) {
-          ::std::size_t const bytes = sizeof(Shader) * local;
-          ::std::unique_ptr<unsigned char[]> storage(new unsigned char[bytes]);
-          ::std::memset(storage.get(), 0, bytes);
-          Shader *stages = reinterpret_cast<Shader *>(storage.get());
+      parallel_for(groups, [&p,groups_x,groups_y,groups_z,local](::std::size_t group) {
+        ::std::size_t const bytes = sizeof(Shader) * local;
+        ::std::unique_ptr<unsigned char[]> storage(new unsigned char[bytes]);
+        ::std::memset(storage.get(), 0, bytes);
+        Shader *stages = reinterpret_cast<Shader *>(storage.get());
 
-          ::std::unique_ptr<unsigned char[]> shared_storage;
-          unsigned char *shared = nullptr;
+        ::std::unique_ptr<unsigned char[]> shared_storage;
+        unsigned char *shared = nullptr;
 
-          if constexpr (P::shared_bytes > 0) {
-            shared_storage = ::std::make_unique<unsigned char[]>(P::shared_bytes);
-            ::std::memset(shared_storage.get(), 0, P::shared_bytes);
-            shared = shared_storage.get();
-          }
+        if constexpr (P::shared_bytes > 0) {
+          shared_storage = ::std::make_unique<unsigned char[]>(P::shared_bytes);
+          ::std::memset(shared_storage.get(), 0, P::shared_bytes);
+          shared = shared_storage.get();
+        }
 
-          unsigned gx = unsigned(group % groups_x);
-          unsigned gy = unsigned((group / groups_x) % groups_y);
-          unsigned gz = unsigned(group / (::std::size_t(groups_x) * groups_y));
+        unsigned gx = unsigned(group % groups_x);
+        unsigned gy = unsigned((group / groups_x) % groups_y);
+        unsigned gz = unsigned(group / (::std::size_t(groups_x) * groups_y));
 
-          for (::std::size_t j=0; j<local; ++j) {
-            Shader *s = stages + j;
-
-            s->gl_WorkGroupID = ::gl::vec<3,unsigned>(gx, gy, gz);
-            s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
-            s->gl_LocalInvocationIndex = unsigned(j);
-            s->gl_GlobalInvocationID = ::gl::vec<3,unsigned>(
-              gx * unsigned(local) + unsigned(j), gy, gz);
-            s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(groups_x, groups_y, groups_z);
-            s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(unsigned(local), 1u, 1u);
-
-            p.uniform.bind(s);
-            p.buffer.bind(s);
-
-            if constexpr (P::shared_bytes > 0)
-              p.bind_shared(s, shared);
-          }
-
-          p.run(stages, local);
-        }, 1);
-      } else {
-        ::std::size_t invocations = groups * local;
-
-        parallel_for(invocations, [&p,groups_x,groups_y,groups_z](::std::size_t index) {
-          unsigned local_index = unsigned(index % local);
-          unsigned workgroup = unsigned(index / local);
-          unsigned gx = workgroup % groups_x;
-          unsigned gy = (workgroup / groups_x) % groups_y;
-          unsigned gz = workgroup / (unsigned(groups_x) * groups_y);
-
-          unsigned char *storage = static_cast<unsigned char *>(
-            detail::workgroup_registers(sizeof(Shader)));
-          ::std::memset(storage, 0, sizeof(Shader));
-          Shader *s = reinterpret_cast<Shader *>(storage);
+        for (::std::size_t j=0; j<local; ++j) {
+          Shader *s = stages + j;
 
           s->gl_WorkGroupID = ::gl::vec<3,unsigned>(gx, gy, gz);
-          s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(local_index, 0u, 0u);
-          s->gl_LocalInvocationIndex = local_index;
+          s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+          s->gl_LocalInvocationIndex = unsigned(j);
           s->gl_GlobalInvocationID = ::gl::vec<3,unsigned>(
-            gx * unsigned(local) + local_index, gy, gz);
+            gx * unsigned(local) + unsigned(j), gy, gz);
           s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(groups_x, groups_y, groups_z);
           s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(unsigned(local), 1u, 1u);
 
           p.uniform.bind(s);
           p.buffer.bind(s);
-          s->main();
-        }, 64);
-      }
+
+          if constexpr (P::shared_bytes > 0)
+            p.bind_shared(s, shared);
+        }
+
+        p.run(stages, local);
+      }, 1);
     }
 
     // Legacy draw. Each task sets gl_TaskCount, and a mesh invocation runs
     // when its task is visible.
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     draw(P& p, ::std::size_t triangles_per_task, PipelineState const& state = {}) {
       static_assert(!P::dynamic,
@@ -459,7 +428,7 @@ namespace gl {
       draw_impl(p, triangles_per_task, p.tasks, state);
     }
 
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     draw_impl(P& p, ::std::size_t triangles_per_task, ::std::size_t task_count,
               PipelineState const& state) {
@@ -565,7 +534,7 @@ namespace gl {
     // Rasterizes the emitted triangles over the whole target. Use this for
     // fullscreen passes: it skips binning and the depth buffer. The program
     // should emit one fullscreen triangle.
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     draw_fullscreen(P& p, PipelineState const& state = {}) {
       if constexpr (P::dynamic) {
@@ -622,7 +591,7 @@ namespace gl {
       }, 4);
     }
 
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     run_task(P& p, ::std::size_t i) {
       using Task = typename P::Task;
@@ -690,7 +659,7 @@ namespace gl {
       p.gl_TaskCount[i] = count;
     }
 
-    template<graphics_program P>
+    template<RenderPipeline P>
     void
     run_mesh(P& p, ::std::size_t i) {
       using T = typename P::Float;
@@ -901,7 +870,7 @@ namespace gl {
   // Rasterizes one triangle over one rectangle of the target. The setup and
   // the hierarchical traversal share the same edge values, so both run here,
   // once per tile that the triangle touches.
-  template<graphics_program Prog>
+  template<RenderPipeline Prog>
   void
   draw_triangle(Context& context, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
                 ::std::size_t col_begin, ::std::size_t col_end,

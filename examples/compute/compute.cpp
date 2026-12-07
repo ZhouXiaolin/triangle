@@ -18,7 +18,7 @@ using uvec4 = ::gl::vec<4,unsigned>;
 
 template<typename T>
 struct ScaleShader {
-  COMPUTE_SHADER_GROUP(ScaleShader, T, kLocal);
+  COMPUTE_SHADER(ScaleShader, T, kLocal);
 
   UNIFORM(count, unsigned);
   BUFFER(input, float const*);
@@ -57,13 +57,14 @@ struct CoordShader {
 
   BUFFER(ids, uvec4*);
 
-  void
-  main() {
+  GROUP_MAIN() {
     uvec3 id = gl_GlobalInvocationID;
     unsigned stride = gl_NumWorkGroups.x * unsigned(gl_WorkGroupSize.x);
     unsigned index = ((id.z * gl_NumWorkGroups.y + id.y) * stride) + id.x;
 
     ids[index] = uvec4(id, gl_LocalInvocationIndex);
+
+    co_return;
   }
 };
 
@@ -84,7 +85,7 @@ main() {
   unsigned *peak_ptr = &peak;
   unsigned count = kCount;
 
-  ::gl::ComputeLink<float, ScaleShader> program;
+  ::gl::ComputeProgram<float, ScaleShader> program;
   program.uniform.set("count", &count);
   program.buffer.set("input", &input_ptr);
   program.buffer.set("output", &output_ptr);
@@ -122,7 +123,7 @@ main() {
   ::std::vector<uvec4> ids(kGroupsX * kGroupsY * kGroupsZ * kCoordLocal);
   uvec4 *ids_ptr = ids.data();
 
-  ::gl::ComputeLink<float, CoordShader> coords;
+  ::gl::ComputeProgram<float, CoordShader> coords;
   coords.buffer.set("ids", &ids_ptr);
   context.dispatch(coords, kGroupsX, kGroupsY, kGroupsZ);
 

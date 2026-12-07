@@ -4,15 +4,15 @@
 //
 // A graphics program is a task, mesh and fragment shader linked together:
 //
-//   using Program = gl::GraphicsLink<float, Task, Mesh, Fragment>;
+//   using Program = gl::RenderProgram<float, Task, Mesh, Fragment>;
 //
 // A compute program is one compute shader:
 //
-//   using Program = gl::ComputeLink<float, Compute>;
+//   using Program = gl::ComputeProgram<float, Compute>;
 //
 // Shader members use the UNIFORM, BUFFER, ATTRIBUTE, VARYING and VARYING_OUT
-// macros, which record their names and types at compile time. GraphicsLink and
-// ComputeLink then validate the interfaces and expose typed bindings.
+// macros, which record their names and types at compile time. RenderProgram and
+// ComputeProgram then validate the interfaces and expose typed bindings.
 // Shaders run with a struct of the same name; the task stage runs once per
 // task workgroup, the mesh stage once per mesh workgroup, the fragment stage
 // once per 2x2 quad and the compute stage once per invocation. Compute local
@@ -932,7 +932,7 @@ namespace gl {
 
     template<typename T, template<typename> typename TaskStage, template<typename> typename MeshStage, template<typename> typename F>
       requires task_stage<TaskStage<T>> && mesh_stage<MeshStage<T>> && fragment_stage<F<T>>
-    struct GraphicsLink {
+    struct RenderProgram {
       using Float = T;
       using Task = TaskStage<T>;
       using Mesh = MeshStage<T>;
@@ -1049,7 +1049,7 @@ namespace gl {
       ::std::vector<unsigned> emit_count;
       ::std::vector<detail::TaskEmitContext> emit_context;
 
-      GraphicsLink(size_t groups, size_t task_count)
+      RenderProgram(size_t groups, size_t task_count)
         : mesh_groups(groups), tasks(task_count) {
         if constexpr (dynamic) {
           emit_per_task = tasks ? (mesh_groups + tasks - 1) / tasks : 0;
@@ -1091,14 +1091,14 @@ namespace gl {
           emit_context.resize(tasks);
 
           for (size_t i=0; i<tasks; ++i)
-            emit_context[i] = { &GraphicsLink::emit_thunk, this, unsigned(i) };
+            emit_context[i] = { &RenderProgram::emit_thunk, this, unsigned(i) };
         }
       }
 
-      GraphicsLink(GraphicsLink const&) = delete;
-      GraphicsLink& operator=(GraphicsLink const&) = delete;
+      RenderProgram(RenderProgram const&) = delete;
+      RenderProgram& operator=(RenderProgram const&) = delete;
 
-      GraphicsLink(GraphicsLink&& other) noexcept
+      RenderProgram(RenderProgram&& other) noexcept
         : uniform(other.uniform), task_attribute(other.task_attribute),
           mesh_attribute(other.mesh_attribute), varying(other.varying),
           mesh_groups(other.mesh_groups), tasks(other.tasks),
@@ -1130,7 +1130,7 @@ namespace gl {
           c.owner = this;
       }
 
-      ~GraphicsLink() {
+      ~RenderProgram() {
         varying.data.free();
         free(gl_Position);
         free(gl_VertexCount);
@@ -1145,7 +1145,7 @@ namespace gl {
       void
       emit_thunk(void *owner, unsigned task, void const *payload, size_t size,
                  unsigned x, unsigned y, unsigned z) {
-        GraphicsLink *self = static_cast<GraphicsLink *>(owner);
+        RenderProgram *self = static_cast<RenderProgram *>(owner);
         if (size != payload_bytes || task >= self->tasks || self->emit_per_task == 0)
           return;
 
@@ -1271,7 +1271,7 @@ namespace gl {
       inline
       auto
       interpolate(vec3 const& P, size_t i0, size_t i1, size_t i2, LIST<U...>) {
-        return INTERPOLATION<GraphicsLink, U...>(P, varying.data, i0, i1, i2);
+        return INTERPOLATION<RenderProgram, U...>(P, varying.data, i0, i1, i2);
       }
 
       template<typename L=fragment_varyings>
@@ -1285,7 +1285,7 @@ namespace gl {
       inline
       auto
       interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, LIST<U...>) {
-        return INTERPOLATION<GraphicsLink, U...>(P, varying.data, i0, i1, i2);
+        return INTERPOLATION<RenderProgram, U...>(P, varying.data, i0, i1, i2);
       }
 
       void
@@ -1311,7 +1311,7 @@ namespace gl {
 
     template<typename T, template<typename> typename C>
       requires compute_stage<C<T>>
-    struct ComputeLink {
+    struct ComputeProgram {
       using Float = T;
       using Shader = C<T>;
 
@@ -1329,12 +1329,13 @@ namespace gl {
 
       static constexpr size_t local_size = local_size_of<Shader>::value;
       static constexpr size_t shared_bytes = shared_bytes_of<shared>::VALUE;
-      static constexpr bool group = workgroup_stage<Shader>::value;
 
       static_assert(local_size >= 1 && local_size <= 1024,
                     "compute local size is outside 1..1024");
-      static_assert(group || shared_bytes == 0,
-                    "SHARED requires COMPUTE_SHADER_GROUP");
+      static_assert(requires (Shader &s) {
+                      { s.main() } -> ::std::same_as<::gl::detail::WorkgroupTask>;
+                    },
+                    "COMPUTE_SHADER body must use GROUP_MAIN()");
 
       void
       bind_shared(Shader *s, void *base) const {
@@ -1343,13 +1344,13 @@ namespace gl {
 
       void
       run(Shader *shaders, size_t count) const {
-        ::gl::shader::run_workgroup<group, false>(shaders, count);
+        ::gl::shader::run_workgroup<true, false>(shaders, count);
       }
     };
   }
 
-  using shader::GraphicsLink;
-  using shader::ComputeLink;
+  using shader::RenderProgram;
+  using shader::ComputeProgram;
 
   // Storage-buffer atomics. Global buffers are shared by every workgroup, so
   // these use relaxed atomic operations. Shared memory is already serialized
@@ -1608,8 +1609,10 @@ namespace gl {
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
-// A compute shader. Each invocation is a plain function. dispatch() maps
-// global invocations onto job-system work. It cannot use SHARED or barrier().
+// A compute shader. The body is a coroutine, like the task and mesh workgroup
+// stages. Use GROUP_MAIN and co_await barrier(). SHARED and barrier() are
+// always available. Each local invocation is one coroutine on the shared
+// work-stealing pool.
 #define COMPUTE_SHADER(T,F,N)                                           \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
@@ -1618,20 +1621,14 @@ namespace gl {
   using uvec3 = ::gl::vec<3,unsigned>;                                  \
   using vec4 = ::gl::vec<4,F>;                                          \
   using mat4 = ::gl::mat<4,4,F>;                                        \
+  using __workgroup = void;                                             \
   static constexpr ::std::size_t gl_LocalSize = N;                      \
   uvec3 gl_WorkGroupID;                                                 \
   uvec3 gl_LocalInvocationID;                                           \
   unsigned gl_LocalInvocationIndex;                                     \
   uvec3 gl_GlobalInvocationID;                                          \
   uvec3 gl_NumWorkGroups;                                               \
-  uvec3 gl_WorkGroupSize
-
-// A workgroup compute shader. Its body is a coroutine like the task and mesh
-// workgroup stages. Use GROUP_MAIN and co_await barrier(). SHARED is
-// workgroup storage.
-#define COMPUTE_SHADER_GROUP(T,F,N)                                     \
-  COMPUTE_SHADER(T,F,N);                                                \
-  using __workgroup = void;                                             \
+  uvec3 gl_WorkGroupSize;                                               \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
 #define FRAGMENT_SHADER(T,F)                                            \

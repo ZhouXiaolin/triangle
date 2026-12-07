@@ -139,7 +139,7 @@ namespace {
     }
   };
 
-  using Program = ::gl::GraphicsLink<float, Task, Mesh, Fragment>;
+  using Program = ::gl::RenderProgram<float, Task, Mesh, Fragment>;
 
   ::std::vector<vec3>
   make_grid() {

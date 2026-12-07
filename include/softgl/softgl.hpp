@@ -7,7 +7,7 @@
 //   math.hpp     vec2/vec3/vec4, mat4 and camera helpers
 //   lane.hpp     4-wide scalar/vector math for shader code
 //   texture.hpp  Texture2D with runtime formats and mip generation
-//   shader.hpp   shader macros, gl::GraphicsLink and gl::ComputeLink
+//   shader.hpp   shader macros, gl::RenderProgram and gl::ComputeProgram
 //   context.hpp  the rasterizer and compute dispatcher
 //   job_system.hpp  work-stealing thread pool
 
