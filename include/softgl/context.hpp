@@ -1,10 +1,24 @@
 #pragma once
+
+// Software rasterizer.
+//
+// Context owns the depth buffer and the tile bins. Create one per target size
+// and call draw() for each linked program:
+//
+//   gl::Context context(width, height, bgra_pixels);
+//   context.draw(program, triangles_per_task);
+//
+// The color target is BGRA8, or RGBA32F when an hdr_buffer is supplied.
+
 #include <algorithm>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <vector>
+
 #include <glm/glm.hpp>
+
 #include "job_system.hpp"
 #include "shader.hpp"
 
@@ -70,6 +84,13 @@ namespace gl {
         tiles_x((width + tile_size - 1) / tile_size), tiles_y((height + tile_size - 1) / tile_size),
         slices(job_system().threads() + 1) {
       local_bins.resize(slices * tiles_x * tiles_y);
+    }
+
+    // Resets the depth buffer before a new frame. The tile bins are cleared
+    // by draw() itself.
+    void
+    clear_depth(float value = 0.0f) {
+      ::std::fill(depth.begin(), depth.end(), value);
     }
 
     template<program P>

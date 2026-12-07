@@ -1,119 +1,202 @@
-# triangle
+# softgl
 
-There are many good OpenGL tutorials out there. They have good
-explanation on how OpenGL works. However, most of them treat OpenGL as
-a black box. It would be better to implement a small part of OpenGL to
-see how things fit together.
+A small software rasterizer with a GLSL-like C++ shader language. Everything is
+header-only, the pipeline runs on a work-stealing thread pool, and shading is
+evaluated four pixels at a time.
 
-The biggest challenge of emulating GLSL in C++ is shader linking. Hidden
-friend probes counted by `__COUNTER__` record names of all uniform,
-attribute, varying variables, so that when linking, we can check if
-variables of same name have same type.
+The project started as an exercise: OpenGL tutorials explain the API, but not
+how the pipeline fits together. softgl implements the interesting parts —
+shader linking, task/mesh/fragment stages, triangle setup, perspective-correct
+interpolation, tile binning and parallel rasterization.
 
-Another problem is that shaders will be run many times, and at each run,
-attribute and varying variables point to different locations. Uniforms and
-fragment varyings are unions of a reference and a pointer. Mesh shaders are
-different: they generate vertices, so their inputs and outputs are pointers.
-Each mesh invocation owns a slab of `gl_MaxVertices` output vertices,
-and `gl_Position`, together with mesh varyings, points into that slab.
-The shader writes `gl_VertexCount` to say how many vertices it emitted.
+## Features
 
-The pipeline is task, mesh, rasterizer, fragment. A task shader runs once
-per group of triangles and writes `gl_TaskCount`. A mesh shader runs
-once per triangle and can emit any number of vertices and triangles. The
-rasterizer splits the screen into horizontal bands and runs one thread per
-band, so mesh work and raster work run in parallel.
+- **Shader language in C++.** `TASK_SHADER`, `MESH_SHADER` and `FRAGMENT_SHADER`
+  declare stages; `UNIFORM`, `ATTRIBUTE_IN`, `VARYING_OUT` and `VARYING` declare
+  their interfaces. Names and types are checked when the program is linked.
+- **Task, mesh and fragment stages.** A task shader culls groups of triangles, a
+  mesh shader can emit a variable number of vertices, and a fragment shader runs
+  once per 2x2 quad.
+- **Parallel by default.** Job groups, mesh work, binning and tile rasterization
+  all use the same work-stealing job system.
+- **No external renderer.** Only `glm` is required. Windowed examples use
+  `MiniFB`, image decoding uses `stb_image`.
 
-Let's see a complete example.
+## Layout
 
-the task shader
+```
+include/softgl/          public API (header-only)
+  lane.hpp               4-wide scalar and vector math
+  texture.hpp            Sampler2D, Sampler2DFloat and mip generation
+  shader.hpp             shader macros and gl::Link
+  context.hpp            depth buffer, tile bins and rasterizer
+  job_system.hpp         work-stealing thread pool
+  ibl.hpp                optional environment map, SH, DFG and shadow helpers
+  softgl.hpp             umbrella header
 
-```c++
+examples/
+  triangle/              minimal one-triangle program
+  terrain/               task culling and mesh tessellation
+  flight_helmet/         Filament-style PBR renderer, view and benchmark
+
+third_party/stb/         stb_image.h
+glm/                     submodule
+minifb/                  submodule
+assets/                  local model and texture data (not in git)
+tools/                   asset conversion scripts
+CMakeLists.txt
+```
+
+## Build
+
+Initialize the submodules once:
+
+```sh
+git submodule update --init --recursive
+```
+
+Then configure and build:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSOFTGL_NATIVE=ON
+cmake --build build --parallel
+```
+
+Options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `SOFTGL_BUILD_EXAMPLES` | `ON` | Build the example programs. |
+| `SOFTGL_NATIVE` | `OFF` | Add `-march=native` / `/arch:AVX2`. |
+| `SOFTGL_FAST_MATH` | `ON` | Add `-ffast-math` / `/fp:fast`. |
+
+`SOFTGL_NATIVE` is recommended for local runs; leave it off for redistributable
+binaries.
+
+The API is header-only, so a program can also include `include/softgl` directly
+and link with its own build system. The only required compile option is
+`-fms-extensions` for Clang/GCC, because the shader macros use anonymous
+structs.
+
+## Run
+
+```sh
+./build/examples/triangle/triangle        # esc quits
+./build/examples/terrain/terrain          # keys 1-4 change tessellation
+./build/examples/flight_helmet/helmet_view
+./build/examples/flight_helmet/helmet_bench assets/flight_helmet 60 frame.ppm
+```
+
+`helmet_view` rotates while the left mouse button is held. `helmet_bench` takes
+`[asset-dir] [frames] [output.ppm]` and prints average, median and percentile
+frame times.
+
+Set `SOFTGL_THREADS` to override the worker count (for example
+`SOFTGL_THREADS=4`).
+
+### Flight Helmet assets
+
+The helmet example expects this directory:
+
+```
+assets/flight_helmet/
+  helmet.bin
+  FlightHelmet_Materials_*_BaseColor.png
+  FlightHelmet_Materials_*_Normal.png
+  FlightHelmet_Materials_*_OcclusionRoughMetal.png
+  env/default_env_ibl.ktx
+  env/default_env_skybox.ktx
+```
+
+The files are not committed because of their size. The model and textures come
+from the Khronos Flight Helmet glTF sample. `tools/convert_helmet.js` converts a
+decoded `mesh.json` into the compact `helmet.bin` layout used by the renderer.
+
+## API tour
+
+A complete program has three stages. They are templates so the same code can be
+statically linked for `float` or another scalar type.
+
+```cpp
 template<typename T>
 struct Task {
   TASK_SHADER(Task, T);
 
-  void
-  main() {
+  void main() {
     gl_TaskCount = 1;
   }
 };
-```
 
-the mesh shader
-
-```c++
 template<typename T>
 struct Mesh {
   MESH_SHADER(Mesh, T);
-  static constexpr ::std::size_t gl_MaxVertices = 3;
+  static constexpr std::size_t gl_MaxVertices = 3;
 
-  UNIFORM(perspective, mat4);
+  UNIFORM(mvp, mat4);
   ATTRIBUTE_IN(position, vec3);
-  ATTRIBUTE_IN(aColor, vec3);
+  ATTRIBUTE_IN(color, vec3);
   VARYING_OUT(vColor, vec3);
 
-  void
-  main() {
-    for (::std::size_t i=0; i<3; ++i) {
-      gl_Position[i] = perspective * vec4(position[i], 1.0);
-      vColor[i] = aColor[i];
+  void main() {
+    for (std::size_t i=0; i<3; ++i) {
+      gl_Position[i] = mvp * vec4(position[i], T(1.0));
+      vColor[i] = color[i];
     }
     gl_VertexCount = 3;
   }
 };
-```
 
-the fragment shader
-
-```c++
 template<typename T>
 struct Fragment {
   FRAGMENT_SHADER(Fragment, T);
 
   VARYING(vColor, vec3);
 
-  void
-  main() {
-    gl_FragColor = vec4(vColor, 1.0);
+  void main() {
+    gl_FragColor = vec4(vColor, T(1.0));
   }
 };
 ```
 
-link, then create a program of 3 vertices and 1 task
+Link the stages, create a program, and bind its inputs:
 
-```c++
-using Program = ::gl::Link<float, Task, Mesh, Fragment>;
-using T = typename Program::Float;
-using vec3 = typename Program::vec3;
+```cpp
+using Program = gl::Link<float, Task, Mesh, Fragment>;
 
-Program prog(3, 1);
+Program program(3, 1);          // vertices, tasks
+program.uniform.set("mvp", &mvp);
+program.mesh_attribute.set("position", position);
+program.mesh_attribute.set("color", color);
 ```
 
-specify locations of variables.
+Create a context and draw. The last argument is the number of triangles in one
+task:
 
-```c++
-auto p = ::glm::perspective(::glm::pi<T>() * T(0.5), T(width)/T(height), T(0.1), T(100.0));
-
-vec3 position[] = {
-  {-0.5, -0.5, -1.0},
-  { 0.5, -0.5, -1.0},
-  { 0.5,  0.5, -5.0}
-};
-
-vec3 color[] = {
-  {1.0, 0.0, 0.0},
-  {0.0, 1.0, 0.0},
-  {0.0, 0.0, 1.0}
-};
-
-prog.uniform.set("perspective", &p);
-prog.mesh_attribute.set("position", position);
-prog.mesh_attribute.set("aColor", color);
+```cpp
+gl::Context context(width, height, pixels);   // pixels are BGRA8
+context.clear_depth();
+context.draw(program, 1);
 ```
 
-draw. The second argument is the number of triangles in one task.
+## How it works
 
-```c++
-::gl::Context(width, height, buffer).draw(prog, 1);
-```
+**Linking.** Shader members are recorded with hidden friend probes counted by
+`__COUNTER__`. `gl::Link` collects the probe lists of all stages, checks that a
+name has one type across stages, and builds name-indexed binding tables.
+
+**Vertex assembly.** A mesh shader runs once per triangle and writes into its
+own slab of `gl_MaxVertices` output vertices. `gl_Position` and the mesh
+varyings point into that slab, so a mesh invocation never allocates.
+
+**Binning.** After the mesh stage, the renderer projects each primitive, clips
+it against the screen, and appends it to per-slice bins for every 16x16 tile it
+touches. Binning is parallel over invocation ranges.
+
+**Rasterization.** Tiles are independent jobs. A triangle is tested in 2x2
+quads: one coverage mask drives a single fragment-shader invocation per quad,
+and the four colors are spilled to the four covered pixels. Depth is
+perspective-correct and strictly greater-wins.
+
+**Shading.** Fragment shaders operate on `gl::lane::vec2/3/4`, which are SSE
+vectors when available and plain arrays otherwise. Texture sampling,
+`dFdx`/`dFdy` and most vector operations are defined on those types.

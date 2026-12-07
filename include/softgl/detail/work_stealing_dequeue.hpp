@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef GL_WORK_STEALING_DEQUEUE_HPP
-#define GL_WORK_STEALING_DEQUEUE_HPP
+#ifndef SOFTGL_DETAIL_WORK_STEALING_DEQUEUE_HPP
+#define SOFTGL_DETAIL_WORK_STEALING_DEQUEUE_HPP
 
 #include <atomic>
 #include <type_traits>
@@ -24,7 +24,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace utils {
+namespace gl {
+namespace detail {
 
 /*
  * A templated, lockless, fixed-size work-stealing dequeue
@@ -211,6 +212,7 @@ TYPE WorkStealingDequeue<TYPE, COUNT>::steal() noexcept {
 }
 
 
-} // namespace utils
+} // namespace detail
+} // namespace gl
 
-#endif // GL_WORK_STEALING_DEQUEUE_HPP
+#endif // SOFTGL_DETAIL_WORK_STEALING_DEQUEUE_HPP

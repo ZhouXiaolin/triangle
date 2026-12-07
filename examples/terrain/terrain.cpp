@@ -3,13 +3,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <vector>
+
 #include <MiniFB.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include "gl.hpp"
+#include <softgl/softgl.hpp>
 
 namespace {
   constexpr ::std::size_t WIDTH = 800;
@@ -268,6 +268,7 @@ main() {
     scene.update(t);
 
     ::std::fill(buffer.begin(), buffer.end(), ::std::uint32_t(0xFF101820));
+    context.clear_depth();
     context.draw(scene.prog, TRIANGLES_PER_TASK);
 
     if (frame % 15 == 0) {

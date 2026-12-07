@@ -1,12 +1,18 @@
 #pragma once
 
-// Environment map (KTX1 + R11G11B10F cubemap), spherical harmonics, DFG LUT
-// and the extra 4-wide math needed by the Filament-style shading model.
+// Image-based lighting helpers for physically based rendering:
+//
+//   EnvMap      KTX1 + R11G11B10F cubemap converted to an equirectangular
+//               mip chain, sampled with trilinear filtering.
+//   SH9         spherical harmonics read from the "sh" KTX metadata key.
+//   DfgLut      prefiltered split-sum BRDF lookup table (multiscatter variant).
+//   ShadowMap   light-space depth map and a 3x3 PCF visibility query.
+//
+// These are optional utilities; the core rasterizer does not depend on them.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -16,309 +22,9 @@
 #include <glm/glm.hpp>
 
 #include "lane.hpp"
+#include "texture.hpp"
 
 namespace gl {
-
-namespace lane {
-
-// ---------------------------------------------------------------------------
-// small extensions to the lane math (all 4-wide)
-// ---------------------------------------------------------------------------
-
-inline f absf(f x) {
-#ifdef GL_LANE_SSE
-  return f(_mm_and_ps(x.v, _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff))));
-#else
-  return f(::std::fabs(x.v[0]), ::std::fabs(x.v[1]), ::std::fabs(x.v[2]), ::std::fabs(x.v[3]));
-#endif
-}
-
-inline f eqf(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmpeq_ps(a.v, b.v));
-#else
-  return f(a.v[0] == b.v[0] ? 1.0f : 0.0f, a.v[1] == b.v[1] ? 1.0f : 0.0f,
-           a.v[2] == b.v[2] ? 1.0f : 0.0f, a.v[3] == b.v[3] ? 1.0f : 0.0f);
-#endif
-}
-
-inline f ltf(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmplt_ps(a.v, b.v));
-#else
-  return f(a.v[0] < b.v[0] ? 1.0f : 0.0f, a.v[1] < b.v[1] ? 1.0f : 0.0f,
-           a.v[2] < b.v[2] ? 1.0f : 0.0f, a.v[3] < b.v[3] ? 1.0f : 0.0f);
-#endif
-}
-
-inline f gtf(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmpgt_ps(a.v, b.v));
-#else
-  return f(a.v[0] > b.v[0] ? 1.0f : 0.0f, a.v[1] > b.v[1] ? 1.0f : 0.0f,
-           a.v[2] > b.v[2] ? 1.0f : 0.0f, a.v[3] > b.v[3] ? 1.0f : 0.0f);
-#endif
-}
-
-inline f lef(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmple_ps(a.v, b.v));
-#else
-  return f(a.v[0] <= b.v[0] ? 1.0f : 0.0f, a.v[1] <= b.v[1] ? 1.0f : 0.0f,
-           a.v[2] <= b.v[2] ? 1.0f : 0.0f, a.v[3] <= b.v[3] ? 1.0f : 0.0f);
-#endif
-}
-
-inline f select(f m, f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_blendv_ps(b.v, a.v, m.v));
-#else
-  return f(m.v[0] != 0.0f ? a.v[0] : b.v[0], m.v[1] != 0.0f ? a.v[1] : b.v[1],
-           m.v[2] != 0.0f ? a.v[2] : b.v[2], m.v[3] != 0.0f ? a.v[3] : b.v[3]);
-#endif
-}
-
-inline f signf(f x) { return select(ltf(x, f(0.0f)), f(-1.0f), f(1.0f)); }
-
-inline f floorf(f x) {
-#ifdef GL_LANE_SSE
-  return f(_mm_round_ps(x.v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
-#else
-  return f(::std::floor(x.v[0]), ::std::floor(x.v[1]), ::std::floor(x.v[2]), ::std::floor(x.v[3]));
-#endif
-}
-
-inline f fractf(f x) { return x - floorf(x); }
-
-inline f exp2f(f x) {
-#ifdef GL_LANE_SSE
-  f xc = clamp(x, f(-126.0f), f(126.0f));
-  f n = floorf(xc + f(0.5f));
-  f t = xc - n;
-  // 2^t for |t| <= 0.5 (degree 6 minimax)
-  f p = f(0.0001540353039338161f);
-  p = p * t + f(0.0013333558146428443f);
-  p = p * t + f(0.009618129107628477f);
-  p = p * t + f(0.05550410866482158f);
-  p = p * t + f(0.2402265069591007f);
-  p = p * t + f(0.6931471805599453f);
-  p = p * t + f(1.0f);
-  __m128i e = _mm_slli_epi32(_mm_cvtps_epi32(n.v), 23);
-  return f(_mm_mul_ps(p.v, _mm_castsi128_ps(_mm_add_epi32(e, _mm_set1_epi32(0x3f800000)))));
-#else
-  return f(::std::exp2(x.v[0]), ::std::exp2(x.v[1]), ::std::exp2(x.v[2]), ::std::exp2(x.v[3]));
-#endif
-}
-
-inline f log2f(f x) {
-#ifdef GL_LANE_SSE
-  f xc = max(x, f(1e-30f));
-  __m128i bits = _mm_castps_si128(xc.v);
-  __m128i ei = _mm_sub_epi32(_mm_srli_epi32(bits, 23), _mm_set1_epi32(127));
-  f e = f(_mm_cvtepi32_ps(ei));
-  f m = f(_mm_castsi128_ps(_mm_or_si128(
-      _mm_and_si128(bits, _mm_set1_epi32(0x007fffff)), _mm_set1_epi32(0x3f800000))));
-  f big = gtf(m, f(1.41421356237f));
-  m = select(big, m * f(0.5f), m);
-  e = e + select(big, f(1.0f), f(0.0f));
-  f t = (m - f(1.0f)) / (m + f(1.0f));
-  f t2 = t * t;
-  f s = f(1.0f / 9.0f);
-  s = s * t2 + f(1.0f / 7.0f);
-  s = s * t2 + f(1.0f / 5.0f);
-  s = s * t2 + f(1.0f / 3.0f);
-  s = s * t2 + f(1.0f);
-  return e + t * s * f(2.8853900817779268f);
-#else
-  return f(::std::log2(x.v[0]), ::std::log2(x.v[1]), ::std::log2(x.v[2]), ::std::log2(x.v[3]));
-#endif
-}
-
-inline f powf(f x, f y) { return exp2f(y * log2f(x)); }
-
-inline f atan_poly(f z) {
-  // minimax odd polynomial, |z| <= 1, error < 2e-7
-  f t = z * z;
-  f p = f(-0.0040540580f);
-  p = p * t + f(0.0218612288f);
-  p = p * t + f(-0.0559098861f);
-  p = p * t + f(0.0964200441f);
-  p = p * t + f(-0.1390853351f);
-  p = p * t + f(0.1994653599f);
-  p = p * t + f(-0.3332985605f);
-  p = p * t + f(0.9999993329f);
-  return z * p;
-}
-
-inline f atanf(f x) {
-  f ax = absf(x);
-  f inv = gtf(ax, f(1.0f));
-  f z = select(inv, f(1.0f) / max(ax, f(1e-30f)), ax);
-  f a = atan_poly(z);
-  a = select(inv, f(1.5707963267948966f) - a, a);
-  return signf(x) * a;
-}
-
-inline f atan2f(f y, f x) {
-  f ax = absf(x), ay = absf(y);
-  f swap = gtf(ay, ax);
-  f z = select(swap, x / max(ay, f(1e-30f)), y / max(ax, f(1e-30f)));
-  f a = atan_poly(clamp(z, f(-1.0f), f(1.0f)));
-  f sy = select(ltf(y, f(0.0f)), f(-1.0f), f(1.0f));
-  f r = select(swap, sy * f(1.5707963267948966f) - a, a);
-  return select(ltf(x, f(0.0f)), r + sy * f(3.141592653589793f), r);
-}
-
-inline f acosf(f x) {
-  f xc = clamp(x, f(-1.0f), f(1.0f));
-  return atan2f(sqrt(max(f(1.0f) - xc * xc, f(0.0f))), xc);
-}
-
-inline f smoothstepf(f x) {
-  f t = clamp(x, f(0.0f), f(1.0f));
-  return t * t * (f(3.0f) - f(2.0f) * t);
-}
-
-// sRGB EOTF for a byte value.
-inline float srgb_to_linear_byte(unsigned char v) {
-  float x = float(v) / 255.0f;
-  return x <= 0.04045f ? x / 12.92f : ::std::pow((x + 0.055f) / 1.055f, 2.4f);
-}
-
-// Same filtering as texture(sampler2D) but decodes sRGB before filtering.
-inline vec<4>
-texture_srgb(sampler2D const& s, vec<2> const& uv) {
-  static float lut[256];
-  static bool init = false;
-  if (!init) {
-    for (int i=0; i<256; ++i)
-      lut[i] = srgb_to_linear_byte((unsigned char)i);
-    init = true;
-  }
-
-  float u[4], v[4];
-  uv.x.store(u);
-  uv.y.store(v);
-
-  ::std::size_t width = s.width, height = s.height;
-  unsigned char const *data = s.data;
-
-  if (s.levels > 1) {
-    float dudx = u[1] - u[0], dvdx = v[1] - v[0];
-    float dudy = u[2] - u[0], dvdy = v[2] - v[0];
-    float rx = dudx * float(width), ry = dvdx * float(height);
-    float ux = dudy * float(width), uy = dvdy * float(height);
-    float rho2 = ::std::max(rx*rx + ry*ry, ux*ux + uy*uy);
-    unsigned bits;
-    ::std::memcpy(&bits, &rho2, 4);
-    int e = int(bits >> 23) - 127;
-    int level = e > 0 ? e >> 1 : 0;
-    if (level > 0) {
-      if (level >= s.levels)
-        level = s.levels - 1;
-      data = s.mip[level];
-      width = ::std::max(::std::size_t(1), width >> level);
-      height = ::std::max(::std::size_t(1), height >> level);
-    }
-  }
-
-  float out[4][4];
-
-  for (int i=0; i<4; ++i) {
-    float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(width - 1);
-    float y = ::std::min(::std::max(v[i], 0.0f), 1.0f) * float(height - 1);
-
-    int x0 = int(x), y0 = int(y);
-    int x1 = ::std::min(x0 + 1, int(width) - 1);
-    int y1 = ::std::min(y0 + 1, int(height) - 1);
-    float fx = x - float(x0), fy = y - float(y0);
-
-    auto texel = [&](int tx, int ty, float *dst) {
-      unsigned char const *p = data + (::std::size_t(ty) * width + ::std::size_t(tx)) * 4;
-      dst[0] = lut[p[0]];
-      dst[1] = lut[p[1]];
-      dst[2] = lut[p[2]];
-      dst[3] = float(p[3]) / 255.0f;
-    };
-
-    float a[4], b[4], c[4], d[4];
-    texel(x0, y0, a);
-    texel(x1, y0, b);
-    texel(x0, y1, c);
-    texel(x1, y1, d);
-
-    for (int k=0; k<4; ++k) {
-      float top = a[k] + (b[k] - a[k]) * fx;
-      float bottom = c[k] + (d[k] - c[k]) * fx;
-      out[k][i] = top + (bottom - top) * fy;
-    }
-  }
-
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
-}
-
-// GL-convention bilinear sampling of an HDR buffer (texel centers at
-// (i+0.5)/w, clamp to edge, v=0 is the bottom row).
-inline vec<4>
-texture_gl(sampler2DFloat const& s, vec<2> const& uv) {
-  float u[4], v[4];
-  uv.x.store(u);
-  uv.y.store(v);
-  float out[4][4];
-  int w = int(s.width), h = int(s.height);
-  for (int i=0; i<4; ++i) {
-    float x = u[i] * float(w) - 0.5f;
-    float y = (1.0f - v[i]) * float(h) - 0.5f;
-    int x0 = int(::std::floor(x)), y0 = int(::std::floor(y));
-    float fx = x - float(x0), fy = y - float(y0);
-    int x1 = x0 + 1, y1 = y0 + 1;
-    x0 = ::std::min(::std::max(x0, 0), w - 1);
-    x1 = ::std::min(::std::max(x1, 0), w - 1);
-    y0 = ::std::min(::std::max(y0, 0), h - 1);
-    y1 = ::std::min(::std::max(y1, 0), h - 1);
-    float const *a = s.data + (::std::size_t(y0) * w + x0) * 4;
-    float const *b = s.data + (::std::size_t(y0) * w + x1) * 4;
-    float const *c = s.data + (::std::size_t(y1) * w + x0) * 4;
-    float const *d = s.data + (::std::size_t(y1) * w + x1) * 4;
-    for (int k=0; k<4; ++k) {
-      float top = a[k] + (b[k] - a[k]) * fx;
-      float bottom = c[k] + (d[k] - c[k]) * fx;
-      out[k][i] = top + (bottom - top) * fy;
-    }
-  }
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
-}
-
-// GL-convention nearest sampling of an HDR buffer.
-inline vec<4>
-texture_gl_nearest(sampler2DFloat const& s, vec<2> const& uv) {
-  float u[4], v[4];
-  uv.x.store(u);
-  uv.y.store(v);
-  float out[4][4];
-  int w = int(s.width), h = int(s.height);
-  for (int i=0; i<4; ++i) {
-    int x = int(::std::floor(u[i] * float(w)));
-    int y = int(::std::floor((1.0f - v[i]) * float(h)));
-    x = ::std::min(::std::max(x, 0), w - 1);
-    y = ::std::min(::std::max(y, 0), h - 1);
-    float const *p = s.data + (::std::size_t(y) * w + x) * 4;
-    for (int k=0; k<4; ++k)
-      out[k][i] = p[k];
-  }
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
-}
-
-} // namespace lane
 
 // ---------------------------------------------------------------------------
 // images
@@ -773,7 +479,7 @@ shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
   f v = clip.y * invw * f(0.5f) + f(0.5f);
   f depth = clip.w;
 
-  sampler2DFloat sm{smap.data, ::std::size_t(smap.size), ::std::size_t(smap.size)};
+  Sampler2DFloat sm{smap.data, ::std::size_t(smap.size), ::std::size_t(smap.size)};
   f texel = f(1.0f / float(smap.size));
   f sum = f(0.0f);
   for (int j=-1; j<=1; ++j) {

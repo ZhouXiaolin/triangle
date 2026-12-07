@@ -1,5 +1,17 @@
 #pragma once
 
+// Shader language and program linking.
+//
+// A program is a task, mesh and fragment shader linked together:
+//
+//   using Program = gl::Link<float, Task, Mesh, Fragment>;
+//
+// Shader members use the UNIFORM, ATTRIBUTE, VARYING and VARYING_OUT macros,
+// which record their names and types at compile time. Link then validates the
+// interfaces and exposes typed bindings through uniform, task_attribute,
+// mesh_attribute and varying. Shaders run with a struct of the same name; the
+// stages are invoked once per task, once per triangle and once per 2x2 quad.
+
 #include <new>
 #include <concepts>
 #include <cstdlib>

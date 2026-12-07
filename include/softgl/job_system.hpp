@@ -1,7 +1,11 @@
-#ifndef GL_JOB_SYSTEM_HPP
-#define GL_JOB_SYSTEM_HPP
+#ifndef SOFTGL_JOB_SYSTEM_HPP
+#define SOFTGL_JOB_SYSTEM_HPP
 
-#include "work_stealing_dequeue.hpp"
+// Work-stealing thread pool. parallel_for() runs index ranges on all worker
+// threads and falls back to a serial loop when the range is small or when the
+// system has no worker threads.
+
+#include "detail/work_stealing_dequeue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +32,7 @@ public:
       threads = ::std::thread::hardware_concurrency();
     if (threads == 0)
       threads = 1;
-    if (char const* s = ::std::getenv("TRIANGLE_THREADS")) {
+    if (char const* s = ::std::getenv("SOFTGL_THREADS")) {
       unsigned v = ::std::strtoul(s, nullptr, 10);
       if (v >= 1)
         threads = v;
@@ -101,7 +105,7 @@ private:
   };
 
   struct alignas(64) Worker {
-    utils::WorkStealingDequeue<Job*, max_jobs> queue;
+    detail::WorkStealingDequeue<Job*, max_jobs> queue;
     ::std::uint32_t seed = 1;
     ::std::thread thread;
   };
@@ -233,4 +237,4 @@ job_system() {
 
 }
 
-#endif
+#endif // SOFTGL_JOB_SYSTEM_HPP

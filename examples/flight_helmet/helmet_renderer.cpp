@@ -1,3 +1,5 @@
+#include "helmet_renderer.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -6,26 +8,20 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include "gl.hpp"
-#include "env.hpp"
-#include "texture.hpp"
+#include <softgl/softgl.hpp>
 
 #define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
-
-extern "C" {
-  extern const size_t width = 512;
-  extern const size_t height = 512;
-}
+#include <stb_image.h>
 
 namespace {
   constexpr size_t TRIANGLES_PER_TASK = 256;
   constexpr size_t MATERIAL_COUNT = 6;
-  constexpr char const *ASSET_DIR = "assets/flight_helmet/";
 
   // Filament defaults for the helmet sample.
   constexpr float EXPOSURE = 1.0f / (1.2f * 32000.0f);   // f/16, 1/125s, ISO 100
@@ -39,6 +35,8 @@ namespace {
   constexpr float BLOOM_STRENGTH = 0.2f;
   constexpr float BLOOM_HIGHLIGHT = 1000.0f;
 }
+
+namespace {
 
 template<typename T>
 class Task {
@@ -373,9 +371,9 @@ class Fragment {
 public:
   FRAGMENT_SHADER(Fragment, T);
 
-  UNIFORM(baseColor, ::gl::sampler2D);
-  UNIFORM(normalMap, ::gl::sampler2D);
-  UNIFORM(ormMap, ::gl::sampler2D);
+  UNIFORM(baseColor, ::gl::Sampler2D);
+  UNIFORM(normalMap, ::gl::Sampler2D);
+  UNIFORM(ormMap, ::gl::Sampler2D);
   UNIFORM(cameraPos, vec3);
   UNIFORM(sunDir, vec3);
   UNIFORM(sunColor, vec3);
@@ -576,7 +574,7 @@ class Downsample2xFragment {
 public:
   FRAGMENT_SHADER(Downsample2xFragment, T);
 
-  UNIFORM(source, ::gl::sampler2DFloat);
+  UNIFORM(source, ::gl::Sampler2DFloat);
   UNIFORM(texelSize, vec2);
   UNIFORM(threshold, f);
   UNIFORM(fireflies, f);
@@ -638,7 +636,7 @@ class Downsample9Fragment {
 public:
   FRAGMENT_SHADER(Downsample9Fragment, T);
 
-  UNIFORM(source, ::gl::sampler2DFloat);
+  UNIFORM(source, ::gl::Sampler2DFloat);
   UNIFORM(texelSize, vec2);
   VARYING(vUv, vec2);
 
@@ -676,8 +674,8 @@ class UpsampleFragment {
 public:
   FRAGMENT_SHADER(UpsampleFragment, T);
 
-  UNIFORM(source, ::gl::sampler2DFloat);
-  UNIFORM(base, ::gl::sampler2DFloat);
+  UNIFORM(source, ::gl::Sampler2DFloat);
+  UNIFORM(base, ::gl::Sampler2DFloat);
   UNIFORM(resolution, vec4);
   VARYING(vUv, vec2);
 
@@ -700,8 +698,8 @@ class CompositeFragment {
 public:
   FRAGMENT_SHADER(CompositeFragment, T);
 
-  UNIFORM(source, ::gl::sampler2DFloat);
-  UNIFORM(bloom, ::gl::sampler2DFloat);
+  UNIFORM(source, ::gl::Sampler2DFloat);
+  UNIFORM(bloom, ::gl::Sampler2DFloat);
   UNIFORM(bloomStrength, f);
   UNIFORM(vignetteParams, vec4);
   VARYING(vUv, vec2);
@@ -729,9 +727,8 @@ public:
   }
 };
 
-namespace {
-  using T = float;
-  using vec3 = ::glm::vec<3,T>;
+using T = float;
+using vec3 = ::glm::vec<3,T>;
   using vec2 = ::glm::vec<2,T>;
   using vec4 = ::glm::vec<4,T>;
   using mat4 = ::glm::mat<4,4,T>;
@@ -744,7 +741,7 @@ namespace {
   using CompositeProgram = ::gl::Link<T, PostTask, PostMesh, CompositeFragment>;
 
   struct TextureSet {
-    ::gl::sampler2D base, normal, orm;
+    ::gl::Sampler2D base, normal, orm;
     std::vector<unsigned char> data[3];
     std::vector<unsigned char> mip[3];
   };
@@ -754,8 +751,17 @@ namespace {
     size_t count;
     size_t tasks;
   };
+} // namespace
 
-  struct Scene {
+namespace helmet {
+
+struct Renderer::Impl {
+    using vec2 = ::glm::vec<2,float>;
+    using vec3 = ::glm::vec<3,float>;
+    using vec4 = ::glm::vec<4,float>;
+
+    std::string asset_dir;
+    size_t width, height;
     std::vector<vec3> position, normal;
     std::vector<vec4> tangent;
     std::vector<vec2> texcoord;
@@ -764,6 +770,11 @@ namespace {
     std::vector<Program> programs;
     std::vector<ShadowProgram> shadowPrograms;
     SkyProgram skyProgram;
+    Down2Program down2;
+    Down9Program down9;
+    UpProgram upsample;
+    CompositeProgram composite;
+    bool post_bound = false;
     mat4 mvp;
     ::gl::lane::vec3 cameraPos;
     ::gl::lane::vec3 cameraRight, cameraUp, cameraForward;
@@ -798,8 +809,8 @@ namespace {
 
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
-    ::gl::sampler2DFloat sceneSampler;
-    ::gl::sampler2DFloat bloomSamplers[BLOOM_LEVELS];
+    ::gl::Sampler2DFloat sceneSampler;
+    ::gl::Sampler2DFloat bloomSamplers[BLOOM_LEVELS];
     ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
     int bloom_w[BLOOM_LEVELS], bloom_h[BLOOM_LEVELS];
     ::gl::lane::vec2 sceneTexel;
@@ -808,9 +819,16 @@ namespace {
     ::gl::lane::f bloomStrength;
     ::gl::lane::f bloomThreshold, bloomFireflies, bloomInvHighlight;
 
-    explicit Scene(char const*)
+    Impl(std::string directory, size_t width, size_t height)
       :
+        asset_dir(std::move(directory)),
+        width(width),
+        height(height),
         skyProgram(3, 1),
+        down2(3, 1),
+        down9(3, 1),
+        upsample(3, 1),
+        composite(3, 1),
         bloomStrength(::gl::lane::f(BLOOM_STRENGTH / float(BLOOM_LEVELS))),
         bloomThreshold(::gl::lane::f(1.0f)),
         bloomFireflies(::gl::lane::f(1.0f)),
@@ -835,7 +853,9 @@ namespace {
       vignetteParams = ::gl::lane::vec4(::gl::lane::f(0.57f), ::gl::lane::f(1.0f),
                                         ::gl::lane::f(1.0f), ::gl::lane::f(0.5f));
 
-      std::string dir = ASSET_DIR;
+      std::string dir = asset_dir;
+      if (!dir.empty() && dir.back() != '/')
+        dir += '/';
       std::ifstream in(dir + "helmet.bin", std::ios::binary);
       if (!in) throw std::runtime_error("cannot open helmet.bin");
       uint32_t nv, ni;
@@ -952,7 +972,7 @@ namespace {
           if (!img) throw std::runtime_error("cannot load texture");
           textures[m].data[k].assign(img, img + size_t(w)*h*4);
           stbi_image_free(img);
-          ::gl::sampler2D s = {textures[m].data[k].data(), size_t(w), size_t(h)};
+          ::gl::Sampler2D s = {textures[m].data[k].data(), size_t(w), size_t(h)};
           ::gl::build_mipmaps(s, textures[m].mip[k]);
           if (k == 0) textures[m].base = s;
           else if (k == 1) textures[m].normal = s;
@@ -1127,12 +1147,7 @@ namespace {
         if (ranges[m].count)
           context.draw(programs[m], TRIANGLES_PER_TASK);
 
-      static Down2Program down2(3, 1);
-      static Down9Program down9(3, 1);
-      static UpProgram up(3, 1);
-      static CompositeProgram composite(3, 1);
-      static bool bound = false;
-      if (!bound) {
+      if (!post_bound) {
         down2.uniform.set("source", &sceneSampler);
         down2.uniform.set("texelSize", &sceneTexel);
         down2.uniform.set("threshold", &bloomThreshold);
@@ -1142,7 +1157,7 @@ namespace {
         composite.uniform.set("bloom", &bloomSamplers[0]);
         composite.uniform.set("bloomStrength", &bloomStrength);
         composite.uniform.set("vignetteParams", &vignetteParams);
-        bound = true;
+        post_bound = true;
       }
 
       // level 0: 512 -> 384 (threshold + fireflies)
@@ -1165,43 +1180,58 @@ namespace {
 
       // upsample: additive 4-tap from level l into level l-1
       for (int l=BLOOM_LEVELS-1; l>=1; --l) {
-        up.uniform.set("source", &bloomSamplers[l]);
-        up.uniform.set("base", &bloomSamplers[l-1]);
+        upsample.uniform.set("source", &bloomSamplers[l]);
+        upsample.uniform.set("base", &bloomSamplers[l-1]);
         bloomResolution = ::gl::lane::vec4(
           ::gl::lane::f(0.0f), ::gl::lane::f(0.0f),
           ::gl::lane::f(1.0f / float(bloom_w[l-1])),
           ::gl::lane::f(1.0f / float(bloom_h[l-1])));
-        up.uniform.set("resolution", &bloomResolution);
+        upsample.uniform.set("resolution", &bloomResolution);
         ::gl::Context c(bloom_w[l-1], bloom_h[l-1], buffer,
                         (float (*)[4])bloom_data[l-1].data());
-        c.draw(up, 1);
+        c.draw(upsample, 1);
       }
 
       ::gl::Context composite_context(width, height, buffer);
       composite_context.draw(composite, 1);
     }
-  };
+};
+
+} // namespace helmet
+
+namespace helmet {
+
+Renderer::Renderer(std::string asset_dir, int width, int height)
+  : impl_(::std::make_unique<Impl>(::std::move(asset_dir),
+                                   static_cast<::std::size_t>(width),
+                                   static_cast<::std::size_t>(height))) {
 }
 
-namespace {
-  Scene* scene_instance = nullptr;
+Renderer::~Renderer() = default;
 
-  Scene& scene() {
-    if (!scene_instance)
-      scene_instance = new Scene("");
-    return *scene_instance;
-  }
+void
+Renderer::render(unsigned char (*bgra)[4]) {
+  impl_->render(bgra);
 }
 
-extern "C" void draw(unsigned char buffer[][4], char const* path) {
-  (void)path;
-  scene().render(buffer);
+void
+Renderer::start_drag(float x) {
+  impl_->start_drag(x);
 }
 
-extern "C" void start_drag(float x) {
-  scene().start_drag(x);
+void
+Renderer::drag(float x) {
+  impl_->drag(x);
 }
 
-extern "C" void drag(float x) {
-  scene().drag(x);
+int
+Renderer::width() const {
+  return static_cast<int>(impl_->width);
 }
+
+int
+Renderer::height() const {
+  return static_cast<int>(impl_->height);
+}
+
+} // namespace helmet
