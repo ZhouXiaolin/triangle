@@ -60,32 +60,32 @@ namespace gl {
   using plain_t = typename plain<T>::TYPE;
 
   inline ::gl::lane::f
-  pack4(float a, float b, float c, float d) {
-    return ::gl::lane::f(a, b, c, d);
+  pack_lanes(float const (&v)[lane::width]) {
+    return ::gl::lane::pack(v);
+  }
+
+  template<typename V>
+  inline ::gl::lane::f
+  pack_lanes(V const (&v)[lane::width], int c) {
+    float a[lane::width];
+    for (int i=0; i<lane::width; ++i)
+      a[i] = v[i][c];
+    return ::gl::lane::pack(a);
   }
 
   inline ::gl::lane::vec<2>
-  pack4(::glm::vec<2,float> const& a, ::glm::vec<2,float> const& b,
-        ::glm::vec<2,float> const& c, ::glm::vec<2,float> const& d) {
-    return ::gl::lane::vec<2>(::gl::lane::f(a.x, b.x, c.x, d.x),
-                              ::gl::lane::f(a.y, b.y, c.y, d.y));
+  pack_lanes(::glm::vec<2,float> const (&v)[lane::width]) {
+    return ::gl::lane::vec<2>(pack_lanes(v, 0), pack_lanes(v, 1));
   }
 
   inline ::gl::lane::vec<3>
-  pack4(::glm::vec<3,float> const& a, ::glm::vec<3,float> const& b,
-        ::glm::vec<3,float> const& c, ::glm::vec<3,float> const& d) {
-    return ::gl::lane::vec<3>(::gl::lane::f(a.x, b.x, c.x, d.x),
-                              ::gl::lane::f(a.y, b.y, c.y, d.y),
-                              ::gl::lane::f(a.z, b.z, c.z, d.z));
+  pack_lanes(::glm::vec<3,float> const (&v)[lane::width]) {
+    return ::gl::lane::vec<3>(pack_lanes(v, 0), pack_lanes(v, 1), pack_lanes(v, 2));
   }
 
   inline ::gl::lane::vec<4>
-  pack4(::glm::vec<4,float> const& a, ::glm::vec<4,float> const& b,
-        ::glm::vec<4,float> const& c, ::glm::vec<4,float> const& d) {
-    return ::gl::lane::vec<4>(::gl::lane::f(a.x, b.x, c.x, d.x),
-                              ::gl::lane::f(a.y, b.y, c.y, d.y),
-                              ::gl::lane::f(a.z, b.z, c.z, d.z),
-                              ::gl::lane::f(a.w, b.w, c.w, d.w));
+  pack_lanes(::glm::vec<4,float> const (&v)[lane::width]) {
+    return ::gl::lane::vec<4>(pack_lanes(v, 0), pack_lanes(v, 1), pack_lanes(v, 2), pack_lanes(v, 3));
   }
 
   namespace shader {
@@ -374,7 +374,7 @@ namespace gl {
            data.template lookup<M>(i2)),...);
       }
 
-      INTERPOLATION(typename Program::vec3 const (&P)[4], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
+      INTERPOLATION(typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
         char *p = buf;
         (assign<M>(p, P, data, i0, i1, i2),...);
       }
@@ -383,18 +383,18 @@ namespace gl {
       template<typename U>
       static
       void
-      assign(char *&p, typename Program::vec3 const (&P)[4], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
+      assign(char *&p, typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
         using V = ::gl::plain_t<typename U::TYPE>;
 
         auto x = data.template lookup_typed<U, V>(i0);
         auto y = data.template lookup_typed<U, V>(i1);
         auto z = data.template lookup_typed<U, V>(i2);
 
-        *reinterpret_cast<typename U::TYPE *>(p) = ::gl::pack4(
-          ::gl::interpolate(P[0], *x, *y, *z),
-          ::gl::interpolate(P[1], *x, *y, *z),
-          ::gl::interpolate(P[2], *x, *y, *z),
-          ::gl::interpolate(P[3], *x, *y, *z));
+        V q[lane::width];
+        for (int i=0; i<lane::width; ++i)
+          q[i] = ::gl::interpolate(P[i], *x, *y, *z);
+
+        *reinterpret_cast<typename U::TYPE *>(p) = ::gl::pack_lanes(q);
 
         p += sizeof(typename U::TYPE);
       }
@@ -579,14 +579,14 @@ namespace gl {
       template<typename L=fragment_varyings>
       inline
       auto
-      interpolate(vec3 const (&P)[4], size_t i0, size_t i1, size_t i2) {
+      interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2) {
         return interpolate(P, i0, i1, i2, L());
       }
 
       template<typename... U>
       inline
       auto
-      interpolate(vec3 const (&P)[4], size_t i0, size_t i1, size_t i2, LIST<U...>) {
+      interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, LIST<U...>) {
         return INTERPOLATION<Link, U...>(P, varying.data, i0, i1, i2);
       }
     };

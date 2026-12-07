@@ -516,6 +516,9 @@ namespace gl {
     if (minx > maxx || miny > maxy)
       return;
 
+    // One fragment call covers a 2-wide by `rows`-tall block of pixels.
+    constexpr int rows = lane::width / 2;
+
     ::gl::lane::vec<4> color;
 
     alignas(Fragment) char buf[sizeof(Fragment)];
@@ -524,19 +527,20 @@ namespace gl {
 
     struct Rect { int x0, y0, x1, y1; };
 
-    // Evaluates one 2x2 quad. `whole` means the traversal already proved
-    // that all four pixels are inside, so no edge test is needed.
+    // Evaluates one 2-wide, `rows`-tall block of pixels: one fragment call.
+    // `whole` means the traversal already proved that every pixel is inside,
+    // so no edge test is needed.
     auto quad = [&](Rect const& r, int x, int y, T r0, T r1, T r2, bool whole) {
-      if (!whole && (r0 + mx0x + mx0y < 0
-                  || r1 + mx1x + mx1y < 0
-                  || r2 + mx2x + mx2y < 0))
+      if (!whole && (r0 + mx0x + T(rows - 1) * mx0y < 0
+                  || r1 + mx1x + T(rows - 1) * mx1y < 0
+                  || r2 + mx2x + T(rows - 1) * mx2y < 0))
         return;
 
       T rd = r0 * v0.w + r1 * v1.w + r2 * v2.w;
 
       unsigned mask = 0;
 
-      for (int l=0; l<4; ++l) {
+      for (int l=0; l<lane::width; ++l) {
         int dx = l & 1, dy = l >> 1;
 
         T w0 = r0 + T(dx) * e0x + T(dy) * e0y;
@@ -575,9 +579,9 @@ namespace gl {
 
       // Bounding-box quads that cover no pixel stop here, so the
       // perspective divide runs only for quads that shade.
-      ::glm::vec<3,T> P[4];
+      ::glm::vec<3,T> P[lane::width];
 
-      for (int l=0; l<4; ++l) {
+      for (int l=0; l<lane::width; ++l) {
         int dx = l & 1, dy = l >> 1;
 
         T w0 = r0 + T(dx) * e0x + T(dy) * e0y;
@@ -598,13 +602,13 @@ namespace gl {
       input.bind(f);
       f->main();
 
-      alignas(16) float cr[4], cg[4], cb[4], ca[4];
+      alignas(32) float cr[lane::width], cg[lane::width], cb[lane::width], ca[lane::width];
       color.x.store(cr);
       color.y.store(cg);
       color.z.store(cb);
       color.w.store(ca);
 
-      for (int l=0; l<4; ++l) {
+      for (int l=0; l<lane::width; ++l) {
         if (!(mask >> l & 1))
           continue;
 
@@ -656,7 +660,9 @@ namespace gl {
         T sx0 = T(2) * e0x, sx1 = T(2) * e1x, sx2 = T(2) * e2x;
         T sy0 = T(2) * e0y, sy1 = T(2) * e1y, sy2 = T(2) * e2y;
 
-        for (int y=r.y0; y<=r.y1; y+=2) {
+        T vy0 = T(rows) * e0y, vy1 = T(rows) * e1y, vy2 = T(rows) * e2y;
+
+        for (int y=r.y0; y<=r.y1; y+=rows) {
           T q0 = b0, q1 = b1, q2 = b2;
 
           for (int x=r.x0; x<=r.x1; x+=2) {
@@ -666,11 +672,11 @@ namespace gl {
             q2 += sx2;
           }
 
-          b0 += sy0;
-          b1 += sy1;
-          b2 += sy2;
+          b0 += vy0;
+          b1 += vy1;
+          b2 += vy2;
         }
-      } else if (rw <= 1 && rh <= 1) {
+      } else if (rw <= 1 && rh <= rows - 1) {
         quad(r, r.x0, r.y0, a0, a1, a2, false);
       } else {
         int w = rw + 1, h = rh + 1;

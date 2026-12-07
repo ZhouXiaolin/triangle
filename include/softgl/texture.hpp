@@ -119,7 +119,7 @@ namespace lane {
 // quad where lanes 0..3 are the four fragment positions.
 inline vec<4>
 texture(Sampler2D const& s, vec<2> const& uv) {
-  float u[4], v[4];
+  float u[lane::width], v[lane::width];
   uv.x.store(u);
   uv.y.store(v);
 
@@ -147,9 +147,9 @@ texture(Sampler2D const& s, vec<2> const& uv) {
     }
   }
 
-  float out[4][4];
+  float out[4][lane::width];
 
-  for (int i=0; i<4; ++i) {
+  for (int i=0; i<lane::width; ++i) {
     float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(width - 1);
     float y = ::std::min(::std::max(v[i], 0.0f), 1.0f) * float(height - 1);
 
@@ -177,10 +177,7 @@ texture(Sampler2D const& s, vec<2> const& uv) {
     }
   }
 
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
 // Same as texture(), but decodes sRGB to linear light before filtering.
@@ -188,7 +185,7 @@ inline vec<4>
 texture_srgb(Sampler2D const& s, vec<2> const& uv) {
   ::std::array<float, 256> const& lut = detail::srgb_lut();
 
-  float u[4], v[4];
+  float u[lane::width], v[lane::width];
   uv.x.store(u);
   uv.y.store(v);
 
@@ -216,9 +213,9 @@ texture_srgb(Sampler2D const& s, vec<2> const& uv) {
     }
   }
 
-  float out[4][4];
+  float out[4][lane::width];
 
-  for (int i=0; i<4; ++i) {
+  for (int i=0; i<lane::width; ++i) {
     float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(width - 1);
     float y = ::std::min(::std::max(v[i], 0.0f), 1.0f) * float(height - 1);
 
@@ -248,23 +245,20 @@ texture_srgb(Sampler2D const& s, vec<2> const& uv) {
     }
   }
 
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
 // Bilinear RGBA32F sampling. Like texture(), it clamps to the edge, but v is
 // flipped so v = 0 addresses the last row.
 inline vec<4>
 texture(Sampler2DFloat const& s, vec<2> const& uv) {
-  float u[4], v[4];
+  float u[lane::width], v[lane::width];
   uv.x.store(u);
   uv.y.store(v);
 
-  float out[4][4];
+  float out[4][lane::width];
 
-  for (int i=0; i<4; ++i) {
+  for (int i=0; i<lane::width; ++i) {
     float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(s.width - 1);
     float y = (1.0f - ::std::min(::std::max(v[i], 0.0f), 1.0f)) * float(s.height - 1);
 
@@ -292,22 +286,19 @@ texture(Sampler2DFloat const& s, vec<2> const& uv) {
     }
   }
 
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
 // Bilinear sampling of a float image using GL conventions: texel centers at
 // (i + 0.5) / size, clamp to edge, and v = 0 is the bottom row.
 inline vec<4>
 texture_gl(Sampler2DFloat const& s, vec<2> const& uv) {
-  float u[4], v[4];
+  float u[lane::width], v[lane::width];
   uv.x.store(u);
   uv.y.store(v);
-  float out[4][4];
+  float out[4][lane::width];
   int w = int(s.width), h = int(s.height);
-  for (int i=0; i<4; ++i) {
+  for (int i=0; i<lane::width; ++i) {
     float x = u[i] * float(w) - 0.5f;
     float y = (1.0f - v[i]) * float(h) - 0.5f;
     int x0 = int(::std::floor(x)), y0 = int(::std::floor(y));
@@ -327,21 +318,18 @@ texture_gl(Sampler2DFloat const& s, vec<2> const& uv) {
       out[k][i] = top + (bottom - top) * fy;
     }
   }
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
 // Nearest-neighbor sampling of a float image, GL conventions.
 inline vec<4>
 texture_gl_nearest(Sampler2DFloat const& s, vec<2> const& uv) {
-  float u[4], v[4];
+  float u[lane::width], v[lane::width];
   uv.x.store(u);
   uv.y.store(v);
-  float out[4][4];
+  float out[4][lane::width];
   int w = int(s.width), h = int(s.height);
-  for (int i=0; i<4; ++i) {
+  for (int i=0; i<lane::width; ++i) {
     int x = int(::std::floor(u[i] * float(w)));
     int y = int(::std::floor((1.0f - v[i]) * float(h)));
     x = ::std::min(::std::max(x, 0), w - 1);
@@ -350,10 +338,7 @@ texture_gl_nearest(Sampler2DFloat const& s, vec<2> const& uv) {
     for (int k=0; k<4; ++k)
       out[k][i] = p[k];
   }
-  return vec<4>(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-                f(out[1][0], out[1][1], out[1][2], out[1][3]),
-                f(out[2][0], out[2][1], out[2][2], out[2][3]),
-                f(out[3][0], out[3][1], out[3][2], out[3][3]));
+  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
 } // namespace lane

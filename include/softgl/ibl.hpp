@@ -383,11 +383,11 @@ sample_env(EnvMap const &env, ::gl::lane::vec3 const &dir, ::gl::lane::f lod) {
   f u = atan2f(dir.z, dir.x) * f(0.15915494309189535f) + f(0.5f);
   f v = acosf(clamp(dir.y, f(-1.0f), f(1.0f))) * f(0.3183098861837907f);
 
-  float uu[4], vv[4], ll[4];
+  float uu[lane::width], vv[lane::width], ll[lane::width];
   u.store(uu); v.store(vv); lod.store(ll);
 
-  float out[3][4];
-  for (int i=0; i<4; ++i) {
+  float out[3][lane::width];
+  for (int i=0; i<lane::width; ++i) {
     float l = ::std::min(::std::max(ll[i], 0.0f), float(env.count - 1));
     int l0 = int(::std::floor(l));
     int l1 = ::std::min(l0 + 1, env.count - 1);
@@ -398,9 +398,7 @@ sample_env(EnvMap const &env, ::gl::lane::vec3 const &dir, ::gl::lane::f lod) {
     for (int k=0; k<3; ++k)
       out[k][i] = a[k] + (b[k] - a[k]) * t;
   }
-  return vec3(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-              f(out[1][0], out[1][1], out[1][2], out[1][3]),
-              f(out[2][0], out[2][1], out[2][2], out[2][3]));
+  return vec3(pack(out[0]), pack(out[1]), pack(out[2]));
 }
 
 inline ::gl::lane::vec3
@@ -411,11 +409,11 @@ sample_env_base(EnvMap const &env, ::gl::lane::vec3 const &dir) {
 inline ::gl::lane::vec2
 sample_dfg(DfgLut const &lut, ::gl::lane::f NoV, ::gl::lane::f pr) {
   using namespace ::gl::lane;
-  float uu[4], vv[4];
+  float uu[lane::width], vv[lane::width];
   NoV.store(uu);
   pr.store(vv);
-  float out[2][4];
-  for (int i=0; i<4; ++i) {
+  float out[2][lane::width];
+  for (int i=0; i<lane::width; ++i) {
     float fx = ::std::min(::std::max(uu[i], 0.0f), 1.0f) * float(lut.size) - 0.5f;
     float fy = ::std::min(::std::max(vv[i], 0.0f), 1.0f) * float(lut.size) - 0.5f;
     int x0 = int(::std::floor(fx)), y0 = int(::std::floor(fy));
@@ -433,8 +431,7 @@ sample_dfg(DfgLut const &lut, ::gl::lane::f NoV, ::gl::lane::f pr) {
       out[k][i] = top + (bottom - top) * dy;
     }
   }
-  return vec2(f(out[0][0], out[0][1], out[0][2], out[0][3]),
-              f(out[1][0], out[1][1], out[1][2], out[1][3]));
+  return vec2(pack(out[0]), pack(out[1]));
 }
 
 // Filament reads the SH with the rotated normal (-x, y, -z).

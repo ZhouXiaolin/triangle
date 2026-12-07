@@ -218,6 +218,10 @@ blocks. Consecutive passes therefore do not pay a scheduler wake-up per
 `parallel_for`. By default the pool creates one worker per hardware thread
 minus one, because the calling thread also runs range work.
 
-**Shading.** Fragment shaders operate on `gl::lane::vec2/3/4`, which are SSE
-vectors when available and plain arrays otherwise. Texture sampling,
-`dFdx`/`dFdy` and most vector operations are defined on those types.
+**Shading.** Fragment shaders operate on `gl::lane::vec2/3/4`. One backend
+struct supplies the arithmetic: SSE (4 lanes), AVX2 (8 lanes) or a scalar loop.
+The algorithm is written once. The default is SSE. Define `SOFTGL_LANE8` with
+`-mavx2` to use 8 lanes. On the flight helmet scene the 8-lane build is 0.5 to
+3 ms slower per frame, because the fragment stage is limited by texture
+sampling and memory, not by lane arithmetic. Texture sampling, `dFdx`/`dFdy`
+and most vector operations are defined on those types.

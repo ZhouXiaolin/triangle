@@ -1,13 +1,22 @@
 #pragma once
 
-// Four-wide scalar math used by fragment shaders. The same source compiles
-// either to SSE (one 4-wide lane per register) or to a portable scalar fallback.
-// The public types are lane::f, lane::vec2, lane::vec3 and lane::vec4.
+// Wide scalar math used by fragment shaders. One source serves three
+// backends: AVX2 (8 lanes), SSE (4 lanes) and a portable scalar loop. Define
+// SOFTGL_LANE8 to pick the AVX2 backend. The public types are lane::f,
+// lane::vec2, lane::vec3 and lane::vec4.
+//
+// Lanes follow a 2-wide block: lane 2*y+x is pixel (x, y). So lane 1 is one
+// pixel to the right of lane 0, and lane 2 is one pixel below it. The
+// derivative helpers and the rasterizer rely on this order.
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
-#if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
+#if defined(__AVX2__) && defined(SOFTGL_LANE8)
+#include <immintrin.h>
+#define GL_LANE_AVX 1
+#elif defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #define GL_LANE_SSE 1
 #endif
@@ -18,70 +27,336 @@ namespace lane {
 struct f;
 template<int L> struct vec;
 
-struct f {
-#ifdef GL_LANE_SSE
-  __m128 v;
+// AVX2 backend: 8 lanes, one register per lane value.
+#ifdef GL_LANE_AVX
 
-  f(): v(_mm_setzero_ps()) {}
-  f(float x): v(_mm_set1_ps(x)) {}
-  f(float a, float b, float c, float d): v(_mm_set_ps(d, c, b, a)) {}
-  f(__m128 x): v(x) {}
-  float operator[](int i) const { alignas(16) float x[4]; _mm_storeu_ps(x, v); return x[i]; }
-  void store(float *p) const { _mm_storeu_ps(p, v); }
-#else
-  float v[4];
+struct avx {
+  static constexpr int width = 8;
 
-  f(): v{0, 0, 0, 0} {}
-  f(float x): v{x, x, x, x} {}
-  float operator[](int i) const { return v[i]; }
-  void store(float *p) const { for (int i=0; i<4; ++i) p[i] = v[i]; }
-#endif
+  struct reg { __m256 v; };
+  struct ireg { __m256i v; };
+
+  static reg zero() { return reg{_mm256_setzero_ps()}; }
+  static reg set1(float x) { return reg{_mm256_set1_ps(x)}; }
+  static reg add(reg a, reg b) { return reg{_mm256_add_ps(a.v, b.v)}; }
+  static reg sub(reg a, reg b) { return reg{_mm256_sub_ps(a.v, b.v)}; }
+  static reg mul(reg a, reg b) { return reg{_mm256_mul_ps(a.v, b.v)}; }
+  static reg div(reg a, reg b) { return reg{_mm256_div_ps(a.v, b.v)}; }
+  static reg sqrt(reg a) { return reg{_mm256_sqrt_ps(a.v)}; }
+  static reg min(reg a, reg b) { return reg{_mm256_min_ps(a.v, b.v)}; }
+  static reg max(reg a, reg b) { return reg{_mm256_max_ps(a.v, b.v)}; }
+  static reg bitand_(reg a, reg b) { return reg{_mm256_and_ps(a.v, b.v)}; }
+  static reg bitor_(reg a, reg b) { return reg{_mm256_or_ps(a.v, b.v)}; }
+  static reg bitandnot(reg a, reg b) { return reg{_mm256_andnot_ps(a.v, b.v)}; }
+  static reg select(reg m, reg a, reg b) {
+    return reg{_mm256_or_ps(_mm256_and_ps(m.v, a.v), _mm256_andnot_ps(m.v, b.v))};
+  }
+  static reg lt(reg a, reg b) { return reg{_mm256_cmp_ps(a.v, b.v, _CMP_LT_OQ)}; }
+  static reg gt(reg a, reg b) { return reg{_mm256_cmp_ps(a.v, b.v, _CMP_GT_OQ)}; }
+  static reg le(reg a, reg b) { return reg{_mm256_cmp_ps(a.v, b.v, _CMP_LE_OQ)}; }
+  static reg floor(reg a) { return reg{_mm256_floor_ps(a.v)}; }
+  static reg load(float const *p) { return reg{_mm256_loadu_ps(p)}; }
+  static void store(float *p, reg a) { _mm256_storeu_ps(p, a.v); }
+
+  static ireg set1_i(int x) { return ireg{_mm256_set1_epi32(x)}; }
+  static ireg f2i(reg a) { return ireg{_mm256_cvtps_epi32(a.v)}; }
+  static reg i2f(ireg a) { return reg{_mm256_cvtepi32_ps(a.v)}; }
+  static ireg and_i(ireg a, ireg b) { return ireg{_mm256_and_si256(a.v, b.v)}; }
+  static ireg or_i(ireg a, ireg b) { return ireg{_mm256_or_si256(a.v, b.v)}; }
+  static ireg add_i(ireg a, ireg b) { return ireg{_mm256_add_epi32(a.v, b.v)}; }
+  static ireg sub_i(ireg a, ireg b) { return ireg{_mm256_sub_epi32(a.v, b.v)}; }
+  static ireg shl(ireg a, int n) { return ireg{_mm256_slli_epi32(a.v, n)}; }
+  static ireg shr(ireg a, int n) { return ireg{_mm256_srli_epi32(a.v, n)}; }
+  static reg f_bits(ireg a) { return reg{_mm256_castsi256_ps(a.v)}; }
+  static ireg i_bits(reg a) { return ireg{_mm256_castps_si256(a.v)}; }
 };
 
-inline f
-operator+(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_add_ps(a.v, b.v);
+using backend = avx;
+
+// SSE backend: 4 lanes.
+#elif defined(GL_LANE_SSE)
+
+struct sse {
+  static constexpr int width = 4;
+
+  struct reg { __m128 v; };
+  struct ireg { __m128i v; };
+
+  static reg zero() { return reg{_mm_setzero_ps()}; }
+  static reg set1(float x) { return reg{_mm_set1_ps(x)}; }
+  static reg add(reg a, reg b) { return reg{_mm_add_ps(a.v, b.v)}; }
+  static reg sub(reg a, reg b) { return reg{_mm_sub_ps(a.v, b.v)}; }
+  static reg mul(reg a, reg b) { return reg{_mm_mul_ps(a.v, b.v)}; }
+  static reg div(reg a, reg b) { return reg{_mm_div_ps(a.v, b.v)}; }
+  static reg sqrt(reg a) { return reg{_mm_sqrt_ps(a.v)}; }
+  static reg min(reg a, reg b) { return reg{_mm_min_ps(a.v, b.v)}; }
+  static reg max(reg a, reg b) { return reg{_mm_max_ps(a.v, b.v)}; }
+  static reg bitand_(reg a, reg b) { return reg{_mm_and_ps(a.v, b.v)}; }
+  static reg bitor_(reg a, reg b) { return reg{_mm_or_ps(a.v, b.v)}; }
+  static reg bitandnot(reg a, reg b) { return reg{_mm_andnot_ps(a.v, b.v)}; }
+  static reg select(reg m, reg a, reg b) {
+    return reg{_mm_or_ps(_mm_and_ps(m.v, a.v), _mm_andnot_ps(m.v, b.v))};
+  }
+  static reg lt(reg a, reg b) { return reg{_mm_cmplt_ps(a.v, b.v)}; }
+  static reg gt(reg a, reg b) { return reg{_mm_cmpgt_ps(a.v, b.v)}; }
+  static reg le(reg a, reg b) { return reg{_mm_cmple_ps(a.v, b.v)}; }
+  static reg floor(reg a) {
+#if defined(__SSE4_1__)
+    return reg{_mm_round_ps(a.v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)};
 #else
-  return f{a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3]};
+    alignas(16) float x[4];
+    _mm_storeu_ps(x, a.v);
+    return reg{_mm_set_ps(::std::floor(x[3]), ::std::floor(x[2]),
+                          ::std::floor(x[1]), ::std::floor(x[0]))};
 #endif
+  }
+  static reg load(float const *p) { return reg{_mm_loadu_ps(p)}; }
+  static void store(float *p, reg a) { _mm_storeu_ps(p, a.v); }
+
+  static ireg set1_i(int x) { return ireg{_mm_set1_epi32(x)}; }
+  static ireg f2i(reg a) { return ireg{_mm_cvtps_epi32(a.v)}; }
+  static reg i2f(ireg a) { return reg{_mm_cvtepi32_ps(a.v)}; }
+  static ireg and_i(ireg a, ireg b) { return ireg{_mm_and_si128(a.v, b.v)}; }
+  static ireg or_i(ireg a, ireg b) { return ireg{_mm_or_si128(a.v, b.v)}; }
+  static ireg add_i(ireg a, ireg b) { return ireg{_mm_add_epi32(a.v, b.v)}; }
+  static ireg sub_i(ireg a, ireg b) { return ireg{_mm_sub_epi32(a.v, b.v)}; }
+  static ireg shl(ireg a, int n) { return ireg{_mm_slli_epi32(a.v, n)}; }
+  static ireg shr(ireg a, int n) { return ireg{_mm_srli_epi32(a.v, n)}; }
+  static reg f_bits(ireg a) { return reg{_mm_castsi128_ps(a.v)}; }
+  static ireg i_bits(reg a) { return ireg{_mm_castps_si128(a.v)}; }
+};
+
+using backend = sse;
+
+// Portable backend: 4 lanes, plain arrays.
+#else
+
+struct scalar {
+  static constexpr int width = 4;
+
+  struct reg { float v[4]; };
+  struct ireg { int v[4]; };
+
+  static reg zero() { return reg{{0, 0, 0, 0}}; }
+  static reg set1(float x) { return reg{{x, x, x, x}}; }
+
+  static reg add(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] + b.v[i];
+    return r;
+  }
+
+  static reg sub(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] - b.v[i];
+    return r;
+  }
+
+  static reg mul(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] * b.v[i];
+    return r;
+  }
+
+  static reg div(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] / b.v[i];
+    return r;
+  }
+
+  static reg sqrt(reg a) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = ::std::sqrt(a.v[i]);
+    return r;
+  }
+
+  static reg min(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = ::std::min(a.v[i], b.v[i]);
+    return r;
+  }
+
+  static reg max(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = ::std::max(a.v[i], b.v[i]);
+    return r;
+  }
+
+  static reg bitand_(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) {
+      unsigned x, y;
+      ::std::memcpy(&x, &a.v[i], 4);
+      ::std::memcpy(&y, &b.v[i], 4);
+      x &= y;
+      ::std::memcpy(&r.v[i], &x, 4);
+    }
+    return r;
+  }
+
+  static reg bitor_(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) {
+      unsigned x, y;
+      ::std::memcpy(&x, &a.v[i], 4);
+      ::std::memcpy(&y, &b.v[i], 4);
+      x |= y;
+      ::std::memcpy(&r.v[i], &x, 4);
+    }
+    return r;
+  }
+
+  static reg bitandnot(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) {
+      unsigned x, y;
+      ::std::memcpy(&x, &a.v[i], 4);
+      ::std::memcpy(&y, &b.v[i], 4);
+      x = ~x & y;
+      ::std::memcpy(&r.v[i], &x, 4);
+    }
+    return r;
+  }
+
+  static reg select(reg m, reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = m.v[i] != 0.0f ? a.v[i] : b.v[i];
+    return r;
+  }
+
+  static reg lt(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] < b.v[i] ? 1.0f : 0.0f;
+    return r;
+  }
+
+  static reg gt(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] > b.v[i] ? 1.0f : 0.0f;
+    return r;
+  }
+
+  static reg le(reg a, reg b) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] <= b.v[i] ? 1.0f : 0.0f;
+    return r;
+  }
+
+  static reg floor(reg a) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = ::std::floor(a.v[i]);
+    return r;
+  }
+
+  static reg load(float const *p) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = p[i];
+    return r;
+  }
+
+  static void store(float *p, reg a) {
+    for (int i=0; i<4; ++i) p[i] = a.v[i];
+  }
+
+  static ireg set1_i(int x) { return ireg{{x, x, x, x}}; }
+
+  static ireg f2i(reg a) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = int(::std::floor(a.v[i] + 0.5f));
+    return r;
+  }
+
+  static reg i2f(ireg a) {
+    reg r;
+    for (int i=0; i<4; ++i) r.v[i] = float(a.v[i]);
+    return r;
+  }
+
+  static ireg and_i(ireg a, ireg b) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] & b.v[i];
+    return r;
+  }
+
+  static ireg or_i(ireg a, ireg b) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] | b.v[i];
+    return r;
+  }
+
+  static ireg add_i(ireg a, ireg b) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] + b.v[i];
+    return r;
+  }
+
+  static ireg sub_i(ireg a, ireg b) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] - b.v[i];
+    return r;
+  }
+
+  static ireg shl(ireg a, int n) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = a.v[i] << n;
+    return r;
+  }
+
+  static ireg shr(ireg a, int n) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = int(unsigned(a.v[i]) >> n);
+    return r;
+  }
+
+  static reg f_bits(ireg a) {
+    reg r;
+    for (int i=0; i<4; ++i) ::std::memcpy(&r.v[i], &a.v[i], 4);
+    return r;
+  }
+
+  static ireg i_bits(reg a) {
+    ireg r;
+    for (int i=0; i<4; ++i) ::std::memcpy(&r.v[i], &a.v[i], 4);
+    return r;
+  }
+};
+
+using backend = scalar;
+
+#endif
+
+inline constexpr int width = backend::width;
+
+struct f {
+  backend::reg v;
+
+  f(): v(backend::zero()) {}
+  f(float x): v(backend::set1(x)) {}
+  f(backend::reg x): v(x) {}
+  float operator[](int i) const { alignas(32) float a[width]; backend::store(a, v); return a[i]; }
+  void store(float *p) const { backend::store(p, v); }
+};
+
+// Builds one lane from one value per pixel.
+inline f
+pack(float const (&a)[width]) {
+  return f(backend::load(a));
 }
 
 inline f
-operator-(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_sub_ps(a.v, b.v);
-#else
-  return f{a.v[0] - b.v[0], a.v[1] - b.v[1], a.v[2] - b.v[2], a.v[3] - b.v[3]};
-#endif
-}
+operator+(f a, f b) { return backend::add(a.v, b.v); }
 
 inline f
-operator*(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_mul_ps(a.v, b.v);
-#else
-  return f{a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3]};
-#endif
-}
+operator-(f a, f b) { return backend::sub(a.v, b.v); }
 
 inline f
-operator/(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_div_ps(a.v, b.v);
-#else
-  return f{a.v[0] / b.v[0], a.v[1] / b.v[1], a.v[2] / b.v[2], a.v[3] / b.v[3]};
-#endif
-}
+operator*(f a, f b) { return backend::mul(a.v, b.v); }
 
 inline f
-operator-(f a) {
-#ifdef GL_LANE_SSE
-  return _mm_sub_ps(_mm_setzero_ps(), a.v);
-#else
-  return f{-a.v[0], -a.v[1], -a.v[2], -a.v[3]};
-#endif
-}
+operator/(f a, f b) { return backend::div(a.v, b.v); }
+
+inline f
+operator-(f a) { return backend::sub(backend::zero(), a.v); }
 
 inline f &
 operator+=(f &a, f b) { return a = a + b; }
@@ -120,31 +395,13 @@ inline f
 operator/(float a, f b) { return f(a) / b; }
 
 inline f
-sqrt(f a) {
-#ifdef GL_LANE_SSE
-  return _mm_sqrt_ps(a.v);
-#else
-  return f{::std::sqrt(a.v[0]), ::std::sqrt(a.v[1]), ::std::sqrt(a.v[2]), ::std::sqrt(a.v[3])};
-#endif
-}
+sqrt(f a) { return backend::sqrt(a.v); }
 
 inline f
-min(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_min_ps(a.v, b.v);
-#else
-  return f{::std::min(a.v[0], b.v[0]), ::std::min(a.v[1], b.v[1]), ::std::min(a.v[2], b.v[2]), ::std::min(a.v[3], b.v[3])};
-#endif
-}
+min(f a, f b) { return backend::min(a.v, b.v); }
 
 inline f
-max(f a, f b) {
-#ifdef GL_LANE_SSE
-  return _mm_max_ps(a.v, b.v);
-#else
-  return f{::std::max(a.v[0], b.v[0]), ::std::max(a.v[1], b.v[1]), ::std::max(a.v[2], b.v[2]), ::std::max(a.v[3], b.v[3])};
-#endif
-}
+max(f a, f b) { return backend::max(a.v, b.v); }
 
 inline f
 clamp(f x, f lo, f hi) { return min(max(x, lo), hi); }
@@ -204,21 +461,21 @@ using vec4 = vec<4>;
   inline vec<L> operator OP(vec<L> a, vec<L> b) {                       \
     vec<L> r;                                                           \
     for (int i=0; i<L; ++i)                                             \
-      r.comp(i) = a.comp(i) OP b.comp(i);                                        \
+      r.comp(i) = a.comp(i) OP b.comp(i);                               \
     return r;                                                           \
   }                                                                     \
   template<int L>                                                       \
   inline vec<L> operator OP(vec<L> a, f b) {                            \
     vec<L> r;                                                           \
     for (int i=0; i<L; ++i)                                             \
-      r.comp(i) = a.comp(i) OP b;                                             \
+      r.comp(i) = a.comp(i) OP b;                                       \
     return r;                                                           \
   }                                                                     \
   template<int L>                                                       \
   inline vec<L> operator OP(f a, vec<L> b) {                            \
     vec<L> r;                                                           \
     for (int i=0; i<L; ++i)                                             \
-      r.comp(i) = a OP b.comp(i);                                             \
+      r.comp(i) = a OP b.comp(i);                                       \
     return r;                                                           \
   }
 
@@ -271,77 +528,34 @@ dFdy(vec<L> const& v) {
 }
 
 // ---------------------------------------------------------------------------
-// scalar helpers for shader code (4-wide)
+// scalar helpers for shader code
 // ---------------------------------------------------------------------------
 
 inline f
 absf(f x) {
-#ifdef GL_LANE_SSE
-  return f(_mm_and_ps(x.v, _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff))));
-#else
-  return f(::std::fabs(x.v[0]), ::std::fabs(x.v[1]), ::std::fabs(x.v[2]), ::std::fabs(x.v[3]));
-#endif
+  return f(backend::bitand_(x.v, backend::f_bits(backend::set1_i(0x7fffffff))));
 }
 
 inline f
-ltf(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmplt_ps(a.v, b.v));
-#else
-  return f(a.v[0] < b.v[0] ? 1.0f : 0.0f, a.v[1] < b.v[1] ? 1.0f : 0.0f,
-           a.v[2] < b.v[2] ? 1.0f : 0.0f, a.v[3] < b.v[3] ? 1.0f : 0.0f);
-#endif
-}
+ltf(f a, f b) { return f(backend::lt(a.v, b.v)); }
 
 inline f
-gtf(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmpgt_ps(a.v, b.v));
-#else
-  return f(a.v[0] > b.v[0] ? 1.0f : 0.0f, a.v[1] > b.v[1] ? 1.0f : 0.0f,
-           a.v[2] > b.v[2] ? 1.0f : 0.0f, a.v[3] > b.v[3] ? 1.0f : 0.0f);
-#endif
-}
+gtf(f a, f b) { return f(backend::gt(a.v, b.v)); }
 
 inline f
-lef(f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_cmple_ps(a.v, b.v));
-#else
-  return f(a.v[0] <= b.v[0] ? 1.0f : 0.0f, a.v[1] <= b.v[1] ? 1.0f : 0.0f,
-           a.v[2] <= b.v[2] ? 1.0f : 0.0f, a.v[3] <= b.v[3] ? 1.0f : 0.0f);
-#endif
-}
+lef(f a, f b) { return f(backend::le(a.v, b.v)); }
 
 inline f
-select(f m, f a, f b) {
-#ifdef GL_LANE_SSE
-  return f(_mm_or_ps(_mm_and_ps(m.v, a.v), _mm_andnot_ps(m.v, b.v)));
-#else
-  return f(m.v[0] != 0.0f ? a.v[0] : b.v[0], m.v[1] != 0.0f ? a.v[1] : b.v[1],
-           m.v[2] != 0.0f ? a.v[2] : b.v[2], m.v[3] != 0.0f ? a.v[3] : b.v[3]);
-#endif
-}
+select(f m, f a, f b) { return f(backend::select(m.v, a.v, b.v)); }
 
 inline f
 signf(f x) { return select(ltf(x, f(0.0f)), f(-1.0f), f(1.0f)); }
 
 inline f
-floorf(f x) {
-#if defined(GL_LANE_SSE) && defined(__SSE4_1__)
-  return f(_mm_round_ps(x.v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
-#elif defined(GL_LANE_SSE)
-  alignas(16) float a[4];
-  _mm_storeu_ps(a, x.v);
-  return f(::std::floor(a[0]), ::std::floor(a[1]), ::std::floor(a[2]), ::std::floor(a[3]));
-#else
-  return f(::std::floor(x.v[0]), ::std::floor(x.v[1]), ::std::floor(x.v[2]), ::std::floor(x.v[3]));
-#endif
-}
+floorf(f x) { return backend::floor(x.v); }
 
 inline f
 exp2f(f x) {
-#ifdef GL_LANE_SSE
   f xc = clamp(x, f(-126.0f), f(126.0f));
   f n = floorf(xc + f(0.5f));
   f t = xc - n;
@@ -353,22 +567,18 @@ exp2f(f x) {
   p = p * t + f(0.2402265069591007f);
   p = p * t + f(0.6931471805599453f);
   p = p * t + f(1.0f);
-  __m128i e = _mm_slli_epi32(_mm_cvtps_epi32(n.v), 23);
-  return f(_mm_mul_ps(p.v, _mm_castsi128_ps(_mm_add_epi32(e, _mm_set1_epi32(0x3f800000)))));
-#else
-  return f(::std::exp2(x.v[0]), ::std::exp2(x.v[1]), ::std::exp2(x.v[2]), ::std::exp2(x.v[3]));
-#endif
+  auto e = backend::shl(backend::f2i(n.v), 23);
+  return f(backend::mul(p.v, backend::f_bits(backend::add_i(e, backend::set1_i(0x3f800000)))));
 }
 
 inline f
 log2f(f x) {
-#ifdef GL_LANE_SSE
   f xc = max(x, f(1e-30f));
-  __m128i bits = _mm_castps_si128(xc.v);
-  __m128i ei = _mm_sub_epi32(_mm_srli_epi32(bits, 23), _mm_set1_epi32(127));
-  f e = f(_mm_cvtepi32_ps(ei));
-  f m = f(_mm_castsi128_ps(_mm_or_si128(
-      _mm_and_si128(bits, _mm_set1_epi32(0x007fffff)), _mm_set1_epi32(0x3f800000))));
+  auto bits = backend::i_bits(xc.v);
+  auto ei = backend::sub_i(backend::shr(bits, 23), backend::set1_i(127));
+  f e = backend::i2f(ei);
+  f m = backend::f_bits(backend::or_i(
+      backend::and_i(bits, backend::set1_i(0x007fffff)), backend::set1_i(0x3f800000)));
   f big = gtf(m, f(1.41421356237f));
   m = select(big, m * f(0.5f), m);
   e = e + select(big, f(1.0f), f(0.0f));
@@ -380,9 +590,6 @@ log2f(f x) {
   s = s * t2 + f(1.0f / 3.0f);
   s = s * t2 + f(1.0f);
   return e + t * s * f(2.8853900817779268f);
-#else
-  return f(::std::log2(x.v[0]), ::std::log2(x.v[1]), ::std::log2(x.v[2]), ::std::log2(x.v[3]));
-#endif
 }
 
 inline f
