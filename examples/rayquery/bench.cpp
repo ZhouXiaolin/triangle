@@ -1,0 +1,181 @@
+// Offline render with ray queried shadows.
+//
+//   rayquery_bench [frames] [output.ppm]
+//
+// Before the first frame the bench checks the BVH against a linear scan.
+
+#include "rayquery_renderer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+using vec3 = ::gl::vec<3,float>;
+
+struct Rng {
+  std::uint32_t state = 0x1307u;
+
+  float
+  next() {
+    state = state * 1664525u + 1013904223u;
+    return float(state >> 8) * (1.0f / 16777216.0f);
+  }
+
+  float
+  range(float lo, float hi) {
+    return lo + (hi - lo) * next();
+  }
+};
+
+bool
+ray_triangle(vec3 const &origin, vec3 const &direction,
+             vec3 const &a, vec3 const &b, vec3 const &c, float &t) {
+  vec3 e1 = b - a;
+  vec3 e2 = c - a;
+  vec3 p = cross(direction, e2);
+  float det = dot(e1, p);
+  if (det == 0.0f)
+    return false;
+
+  float inv = 1.0f / det;
+  vec3 s = origin - a;
+  float u = dot(s, p) * inv;
+  if (u < 0.0f || u > 1.0f)
+    return false;
+
+  vec3 q = cross(s, e1);
+  float v = dot(direction, q) * inv;
+  if (v < 0.0f || u + v > 1.0f)
+    return false;
+
+  t = dot(e2, q) * inv;
+  return t > 0.0f;
+}
+
+// Compares the BVH query with a linear scan. t must agree, and the instance
+// too unless two triangles tie at the same distance.
+bool
+check_bvh(::gl::Tracing const &tracing,
+          std::vector<rayquery::WorldTriangle> const &triangles) {
+  Rng rng;
+  int tested = 0;
+  int failed = 0;
+
+  for (int i=0; i<1024; ++i) {
+    vec3 origin(rng.range(-14.0f, 14.0f), rng.range(-2.0f, 9.0f),
+                rng.range(-14.0f, 14.0f));
+    vec3 target(rng.range(-6.0f, 6.0f), rng.range(0.0f, 3.0f),
+                rng.range(-6.0f, 6.0f));
+    vec3 direction = normalize(target - origin);
+
+    ::gl::RayQuery query;
+    query.initialize(tracing, ::gl::RayQuery::FlagNone, 0xFFu,
+                     origin, 0.0f, direction, 1e30f);
+    while (query.proceed())
+      query.confirm();
+
+    float first = 1e30f;
+    float second = 1e30f;
+    std::uint32_t instance = 0;
+
+    for (rayquery::WorldTriangle const &triangle : triangles) {
+      float t;
+      if (!ray_triangle(origin, direction, triangle.a, triangle.b, triangle.c, t))
+        continue;
+      if (t < first) {
+        second = first;
+        first = t;
+        instance = triangle.instance;
+      } else if (t < second) {
+        second = t;
+      }
+    }
+
+    bool expected = first < 1e30f;
+    tested++;
+
+    bool bad = false;
+    char const *reason = nullptr;
+
+    if (query.committed() != expected) {
+      bad = true;
+      reason = "hit/miss";
+    } else if (expected) {
+      float tolerance = 1e-3f * ::std::max(1.0f, first);
+      if (::std::fabs(query.t() - first) > tolerance)
+        bad = true, reason = "t";
+      else if (second - first > 1e-3f && query.instance() != instance)
+        bad = true, reason = "instance";
+    }
+
+    if (bad) {
+      failed++;
+      if (failed <= 5) {
+        ::std::printf("failed %s: origin %g %g %g, dir %g %g %g, query %d t %g i %u, "
+                      "brute %d t %g i %u (second %g)\n",
+                      reason, origin.x, origin.y, origin.z,
+                      direction.x, direction.y, direction.z,
+                      query.committed(), query.t(), query.instance(),
+                      expected, first, instance, second);
+      }
+    }
+  }
+
+  ::std::printf("bvh check: %d rays, %d failed\n", tested, failed);
+  return failed == 0;
+}
+
+void
+write_ppm(char const *path, std::vector<unsigned char> const &buffer,
+          int width, int height) {
+  FILE *file = ::std::fopen(path, "wb");
+  if (!file)
+    return;
+
+  ::std::fprintf(file, "P6\n%d %d\n255\n", width, height);
+  for (int y=0; y<height; ++y) {
+    for (int x=0; x<width; ++x) {
+      unsigned char const *p = &buffer[(std::size_t(y) * width + x) * 4];
+      unsigned char rgb[3] = { p[2], p[1], p[0] };
+      ::std::fwrite(rgb, 1, 3, file);
+    }
+  }
+  ::std::fclose(file);
+}
+
+} // namespace
+
+int
+main(int argc, char **argv) {
+  int frames = argc > 1 ? ::std::atoi(argv[1]) : 1;
+  if (frames <= 0)
+    frames = 1;
+  char const *out = argc > 2 ? argv[2] : "frame_rayquery.ppm";
+
+  rayquery::Renderer renderer;
+  renderer.set_auto_rotate(false);
+
+  rayquery::Renderer::Info info = renderer.info();
+  ::std::printf("instances: %zu, triangles: %zu\n", info.instances, info.triangles);
+  if (!check_bvh(renderer.tracing(), renderer.triangles()))
+    return 1;
+
+  std::vector<unsigned char> buffer(
+    std::size_t(renderer.width()) * renderer.height() * 4);
+  auto pixels = (unsigned char (*)[4])buffer.data();
+
+  double average = 0.0;
+  for (int frame=0; frame<frames; ++frame) {
+    renderer.render(pixels, 0.0f);
+    average += renderer.stats().frame_ms;
+  }
+
+  write_ppm(out, buffer, renderer.width(), renderer.height());
+  ::std::printf("render: %.2f ms per frame, wrote %s\n", average / frames, out);
+  return 0;
+}

@@ -35,6 +35,9 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   and the blend operation for color and alpha.
 - **Runtime textures.** `Texture2D` uses one type for RGBA8, sRGB and RGBA32F
   data, with an optional mip chain.
+- **Ray queries.** `gl::Tracing` is a two-level BVH over triangle meshes and
+  instances, built with binned SAH. `gl::RayQuery` and `gl::RayQueryLanes` run
+  the GLSL ray query state machine in compute and fragment shaders.
 - **Parallel by default.** Job groups, compute work, mesh work, binning and
   tile rasterization all use the same work-stealing job system.
 - **No external renderer.** softgl has no dependencies. Windowed examples use
@@ -47,6 +50,7 @@ include/softgl/          public API (header-only)
   math.hpp               vec2/vec3/vec4, mat4 and camera helpers
   lane.hpp               4-wide scalar and vector math
   texture.hpp            Texture2D with runtime formats and mip generation
+  tracing.hpp            BVH builder, gl::Tracing and shader ray queries
   shader.hpp             shader macros, Program concepts and RenderProgram/ComputeProgram
   context.hpp            depth buffer, tile bins and rasterizer
   job_system.hpp         work-stealing thread pool
@@ -60,6 +64,7 @@ examples/
   meshlet/               clustered mesh with task and mesh culling
   flight_helmet/         Filament-style PBR renderer, view and benchmark
     ibl.hpp              environment map, SH, DFG and shadow helpers
+  rayquery/              rasterized spheres with ray queried shadows (view and bench)
 
 third_party/stb/         stb_image.h
 glm/                     external math library, not used by softgl
@@ -111,6 +116,8 @@ structs.
 ./build/examples/meshlet/meshlet_bench 60 frame_meshlet.ppm 3 0
 ./build/examples/flight_helmet/helmet_view
 ./build/examples/flight_helmet/helmet_bench assets/flight_helmet 60 frame.ppm
+./build/examples/rayquery/rayquery_view      # real-time ray queried shadows
+./build/examples/rayquery/rayquery_bench 3 frame_rayquery.ppm
 ```
 
 `meshlet_view` orbits with the left mouse button, zooms with the wheel, switches
@@ -120,7 +127,9 @@ between the cluster and triangle mesh paths with `m`, selects culling with
 
 `helmet_view` rotates while the left mouse button is held. `helmet_bench` takes
 `[asset-dir] [frames] [output.ppm]` and prints average, median and percentile
-frame times.
+frame times. `rayquery_view` orbits while the left mouse button is held, zooms
+with the wheel, toggles the shadows with `s` and auto rotation with space.
+`rayquery_bench` takes `[frames] [output.ppm]`.
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -204,6 +213,9 @@ program.mesh_attribute.set("color", color);
 satisfy the `Program` concept. `RenderPipeline` and `ComputePipeline` are the
 two pipeline concepts. `Context::draw` accepts a `RenderPipeline`.
 `Context::dispatch` accepts a `ComputePipeline`.
+
+A binding keeps the pointer that `set` receives, and a draw copies the value
+from it. Keep the value alive while the program draws.
 
 Create a context, point it at a target, and draw. A fixed program uses the
 legacy task mask and passes the number of triangles in one task:
@@ -373,6 +385,70 @@ decodes sRGB data. `texture_gl()` and `texture_gl_nearest()` use GL
 conventions. `build_mipmaps` has an overload for RGBA8 byte storage and one for
 RGBA32F float storage.
 
+### Ray queries
+
+`gl::TracingBuilder` copies triangle meshes and builds one BVH per mesh plus a
+BVH over instances. `tracing()` returns a plain view that a shader binds like
+any other uniform:
+
+```cpp
+gl::TracingBuilder builder;
+unsigned mesh = builder.add_mesh(positions.data(), vertex_count,
+                                 indices.data(), triangle_count, normals.data());
+for (std::size_t i=0; i<models.size(); ++i)
+  builder.add_instance(mesh, models[i]);
+builder.build();
+
+gl::Tracing tracing = builder.tracing();
+program.uniform.set("tracing", &tracing);
+```
+
+The builder uses binned SAH with 16 bins per axis and leaves of up to four
+triangles. A node is 32 bytes: bounds, a child or first primitive index, and a
+leaf count.
+
+A fragment shader uses `gl::RayQueryLanes`, which traces one ray per lane of the
+2x2 quad:
+
+```cpp
+FRAGMENT_SHADER(Fragment, T);
+using f = ::gl::lane::f;
+UNIFORM(tracing, ::gl::Tracing);
+UNIFORM(lightDir, vec3);
+VARYING(vPosition, vec3);
+VARYING(vNormal, vec3);
+
+void main() {
+  vec3 origin = vPosition + normalize(vNormal) * f(0.01f);
+
+  gl::RayQueryLanes query;
+  query.initialize(tracing, gl::RayQuery::FlagTerminateOnFirstHit, 0xFFu,
+                   origin, f(0.001f), lightDir, f(1e30f));
+  while (query.proceed() != 0)
+    query.confirm();
+
+  f shadow = f(1.0f) - query.committed();
+}
+```
+
+`initialize` sets the ray and starts the traversal. `proceed` advances to the
+next candidate and returns a lane mask. `confirm` commits the candidate and
+lowers the ray interval. When `proceed` returns zero the traversal is over.
+`committed()`, `t()`, `barycentrics()`, `position()`, `normal()` and
+`shading_normal()` then read the hit. `FlagTerminateOnFirstHit` commits the first
+hit and stops, which is what a shadow ray needs. The scalar `gl::RayQuery` has
+the same methods, so a compute shader traces rays one invocation at a time.
+
+Both levels share the builder. A top-level leaf selects an instance, the ray
+transforms into object space once, and a bottom-level leaf tests its triangles.
+The traversal visits the nearer child first, and the current best `t` filters
+both levels. An affine transform preserves the ray parameter, so one `t` works
+in world and object space. Normals transform with the inverse transpose.
+
+`examples/rayquery` shows the result in real time. The view orbits the camera
+and traces the shadow rays again on each frame. The bench renders to a file and
+compares 1024 random queries with a linear scan before the first frame.
+
 ## How it works
 
 **Linking.** Shader members are recorded with hidden friend probes counted by
@@ -418,6 +494,15 @@ This is the hierarchical traversal used by Larrabee. A triangle is tested in
 2x2 quads: one coverage mask drives a single fragment-shader invocation per
 quad, and the four colors are spilled to the four covered pixels. Depth is
 perspective-correct and strictly greater-wins.
+
+**Ray queries.** The builder bins each axis into 16 buckets and keeps the split
+with the lowest surface area cost. The primitives are partitioned in place, so a
+leaf is one contiguous range of the order array. Every leaf keeps its nearest
+hit, so traversal order cannot hide a nearer triangle. Instances store both
+affine transforms and the inverse transpose for normals. The top-level and
+bottom-level traversals share one stack; entries carry the instance index, so a
+ray switches object space only when it pops a different instance. A ray tests a
+triangle with Moller-Trumbore. Only an exactly parallel ray is rejected.
 
 **Meshlets.** The meshlet example builds clusters on the CPU. Triangles grow
 over shared-edge adjacency until a cluster holds 64 vertices or 126 triangles.
