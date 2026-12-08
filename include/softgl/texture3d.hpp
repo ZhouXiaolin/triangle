@@ -208,6 +208,10 @@ public:
       level.width = ::std::max(::std::size_t(1), source.width >> l);
       level.height = ::std::max(::std::size_t(1), source.height >> l);
       level.depth = ::std::max(::std::size_t(1), source.depth >> l);
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+      level.scale = _mm_setr_ps(float(level.width), float(level.height), float(level.depth), 0.0f);
+      level.last = _mm_sub_ps(level.scale, _mm_set1_ps(1.0f));
+#endif
       auto data = static_cast<unsigned char const*>(l ? source.mip[l] : source.data);
       level.cells.clear();
       if (!source.data || !data || !source.width || !source.height || !source.depth)
@@ -241,11 +245,21 @@ public:
     auto const& level = levels_[l];
     if (level.cells.empty())
       return 0.0f;
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    auto uv = _mm_setr_ps(uvw.x, uvw.y, uvw.z, 0.0f);
+    auto pixel = _mm_max_ps(_mm_sub_ps(_mm_mul_ps(uv, level.scale), _mm_set1_ps(0.5f)),
+                           _mm_setzero_ps());
+    auto index = _mm_cvttps_epi32(_mm_min_ps(pixel, level.last));
+    auto x = ::std::size_t(_mm_cvtsi128_si32(index));
+    auto y = ::std::size_t(_mm_cvtsi128_si32(_mm_srli_si128(index, 4)));
+    auto z = ::std::size_t(_mm_cvtsi128_si32(_mm_srli_si128(index, 8)));
+#else
     auto pixel = max(uvw * ::gl::vec3(float(level.width), float(level.height), float(level.depth))
                      - 0.5f, 0.0f);
     auto x = ::std::min(::std::size_t(pixel.x), level.width - 1);
     auto y = ::std::min(::std::size_t(pixel.y), level.height - 1);
     auto z = ::std::min(::std::size_t(pixel.z), level.depth - 1);
+#endif
     auto row = z * level.height + y;
     auto cell = level.cells.data() + 4 * (row * (level.width + 1) + x);
     ::std::uint64_t bits;
@@ -253,9 +267,13 @@ public:
     if (!bits)
       return 0.0f;
 
-    float fx = pixel.x - float(x), fy = pixel.y - float(y), fz = pixel.z - float(z);
+    float fx, fy, fz;
     float rows[4];
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    auto weights = _mm_sub_ps(pixel, _mm_cvtepi32_ps(index));
+    fx = _mm_cvtss_f32(weights);
+    fy = _mm_cvtss_f32(_mm_shuffle_ps(weights, weights, 1));
+    fz = _mm_cvtss_f32(_mm_movehl_ps(weights, weights));
     auto bytes = _mm_loadl_epi64(reinterpret_cast<__m128i const*>(cell));
     auto zero = _mm_setzero_si128();
     auto words = _mm_unpacklo_epi8(bytes, zero);
@@ -263,6 +281,9 @@ public:
     auto hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(words, zero));
     _mm_storeu_ps(rows, _mm_add_ps(lo, _mm_mul_ps(_mm_sub_ps(hi, lo), _mm_set1_ps(fx))));
 #else
+    fx = pixel.x - float(x);
+    fy = pixel.y - float(y);
+    fz = pixel.z - float(z);
     for (int row=0; row<4; ++row)
       rows[row] = float(cell[row]) + (float(cell[row + 4]) - float(cell[row])) * fx;
 #endif
@@ -274,6 +295,9 @@ public:
 private:
   struct Level {
     ::std::size_t width = 0, height = 0, depth = 0;
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    __m128 scale, last;
+#endif
     ::std::vector<unsigned char> cells;
   };
 

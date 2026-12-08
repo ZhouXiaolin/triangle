@@ -213,7 +213,7 @@ trace_shadow(::gl::Texture3DAlpha8 const& volume,
 
   float acc = 0.0f;
   for (auto const& step : steps) {
-    if (step.distance >= stop || acc >= 1.0f)
+    if (step.distance >= stop)
       break;
 
     ::gl::vec3 uv = (from + direction * step.distance - lo) * inv;
@@ -225,6 +225,9 @@ trace_shadow(::gl::Texture3DAlpha8 const& volume,
     for (unsigned i=0; i<step.count; ++i)
       s += step.taps[i].weight * volume.sample(step.taps[i].level, uv);
     acc += (1.0f - acc) * s;
+    // The response clamps once the accumulated opacity reaches this value.
+    if (acc * 1.4f >= 1.0f)
+      return 0.0f;
   }
 
   float t = ::std::min(::std::max(acc * 1.4f, 0.0f), 1.0f);

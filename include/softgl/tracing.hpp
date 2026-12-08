@@ -553,13 +553,11 @@ namespace gl {
       mask_ = mask;
       origin_ = origin;
       direction_ = direction;
-      inverse_direction_ = reciprocal(direction);
+      world_slabs_ = SlabRay(origin, direction);
       tmin_ = tmin;
       best_t_ = tmax;
       stack_size_ = 0;
       instance_ = -1;
-      object_origin_ = vec3();
-      object_direction_ = vec3();
       committed_ = Hit();
       candidate_ = Hit();
       candidate_valid_ = false;
@@ -589,7 +587,7 @@ namespace gl {
           Tracing::Node const &node = tracing_->top_nodes[entry.node];
           float t;
           if (entry.node == 0 &&
-              !intersect(node.min, node.max, origin_, inverse_direction_, t))
+              !intersect(node.min, node.max, world_slabs_, t))
             continue;
 
           if (node.right <= 0) {
@@ -599,11 +597,11 @@ namespace gl {
               if ((object.mask & mask_) == 0)
                 continue;
               float object_t;
-              if (intersect(object.bounds, object.bounds + 3, origin_, inverse_direction_, object_t))
+              if (intersect(object.bounds, object.bounds + 3, world_slabs_, object_t))
                 push(0, std::int32_t(instance), object_t);
             }
           } else {
-            push_children(node, tracing_->top_nodes, entry.instance, origin_, inverse_direction_);
+            push_children(node, tracing_->top_nodes, entry.instance, world_slabs_);
           }
           continue;
         }
@@ -613,7 +611,7 @@ namespace gl {
           Tracing::Instance const &object = tracing_->instances[instance_];
           object_origin_ = detail::tracing::point(object.world_to_object, origin_);
           object_direction_ = detail::tracing::direction(object.world_to_object, direction_);
-          object_inverse_direction_ = reciprocal(object_direction_);
+          object_slabs_ = SlabRay(object_origin_, object_direction_);
         }
 
         Tracing::Geometry const &geometry = tracing_->geometries[
@@ -621,11 +619,11 @@ namespace gl {
         Tracing::Node const &node = geometry.nodes[entry.node];
         float t;
         if (entry.node == 0 &&
-            !intersect(node.min, node.max, object_origin_, object_inverse_direction_, t))
+            !intersect(node.min, node.max, object_slabs_, t))
           continue;
 
         if (node.right > 0) {
-          push_children(node, geometry.nodes, entry.instance, object_origin_, object_inverse_direction_);
+          push_children(node, geometry.nodes, entry.instance, object_slabs_);
           continue;
         }
 
@@ -750,17 +748,31 @@ namespace gl {
         stack_[stack_size_++] = { node, instance, t };
     }
 
+    struct SlabRay {
+      vec3 origin, inverse;
+      bool parallel = false;
+
+      SlabRay() = default;
+      SlabRay(vec3 o, vec3 d) : origin(o) {
+        for (int i=0; i<3; ++i) {
+          bool zero = d[i] == 0.0f;
+          parallel |= zero;
+          inverse[i] = zero ? 0.0f : 1.0f / d[i];
+        }
+      }
+    };
+
     // Visits the nearer child first. This keeps the current best t small
     // early, so farther subtrees fail the slab test sooner.
     void
     push_children(Tracing::Node const &node, Tracing::Node const *children,
-                  std::int32_t instance, vec3 const &origin, vec3 const &inv) {
+                  std::int32_t instance, SlabRay const &ray) {
       Tracing::Node const &a = children[node.left];
       Tracing::Node const &b = children[node.right];
 
       float ta, tb;
-      bool ha = intersect(a.min, a.max, origin, inv, ta);
-      bool hb = intersect(b.min, b.max, origin, inv, tb);
+      bool ha = intersect(a.min, a.max, ray, ta);
+      bool hb = intersect(b.min, b.max, ray, tb);
       if (ha && (!hb || ta >= tb)) {
         push(node.left, instance, ta);
         ha = false;
@@ -771,32 +783,39 @@ namespace gl {
         push(node.left, instance, ta);
     }
 
-    static float
-    inverse(float d) {
-      return ::std::fabs(d) < 1e-20f ? 1e30f : 1.0f / d;
-    }
-
-    static vec3
-    reciprocal(vec3 const &direction) {
-      return vec3(inverse(direction.x), inverse(direction.y), inverse(direction.z));
-    }
-
     bool
-    intersect(float const lo[3], float const hi[3], vec3 const &origin,
-              vec3 const &inv, float &t_entry) const {
-      float a0 = (lo[0] - origin.x) * inv.x;
-      float a1 = (hi[0] - origin.x) * inv.x;
-      float b0 = (lo[1] - origin.y) * inv.y;
-      float b1 = (hi[1] - origin.y) * inv.y;
-      float c0 = (lo[2] - origin.z) * inv.z;
-      float c1 = (hi[2] - origin.z) * inv.z;
+    intersect(float const lo[3], float const hi[3], SlabRay const &ray,
+              float &t_entry) const {
+      float enter = tmin_, exit = best_t_;
+      if (ray.parallel) {
+        // Parallel to a face: an origin on or inside the slab puts no
+        // constraint on t. An origin outside the slab rules out the hit.
+        for (int i=0; i<3; ++i) {
+          if (ray.inverse[i] == 0.0f) {
+            if (ray.origin[i] < lo[i] || ray.origin[i] > hi[i])
+              return false;
+            continue;
+          }
+          float a = (lo[i] - ray.origin[i]) * ray.inverse[i];
+          float b = (hi[i] - ray.origin[i]) * ray.inverse[i];
+          enter = ::std::max(enter, ::std::min(a, b));
+          exit = ::std::min(exit, ::std::max(a, b));
+        }
+      } else {
+        float a0 = (lo[0] - ray.origin.x) * ray.inverse.x;
+        float a1 = (hi[0] - ray.origin.x) * ray.inverse.x;
+        float b0 = (lo[1] - ray.origin.y) * ray.inverse.y;
+        float b1 = (hi[1] - ray.origin.y) * ray.inverse.y;
+        float c0 = (lo[2] - ray.origin.z) * ray.inverse.z;
+        float c1 = (hi[2] - ray.origin.z) * ray.inverse.z;
 
-      float enter = ::std::max(::std::max(::std::min(a0, a1), ::std::min(b0, b1)),
-                               ::std::min(c0, c1));
-      float exit = ::std::min(::std::min(::std::max(a0, a1), ::std::max(b0, b1)),
-                              ::std::max(c0, c1));
-      enter = ::std::max(enter, tmin_);
-      exit = ::std::min(exit, best_t_);
+        enter = ::std::max(::std::max(::std::min(a0, a1), ::std::min(b0, b1)),
+                                 ::std::min(c0, c1));
+        exit = ::std::min(::std::min(::std::max(a0, a1), ::std::max(b0, b1)),
+                                ::std::max(c0, c1));
+        enter = ::std::max(enter, tmin_);
+        exit = ::std::min(exit, best_t_);
+      }
       t_entry = enter;
       return enter <= exit;
     }
@@ -847,16 +866,16 @@ namespace gl {
     Tracing const *tracing_ = nullptr;
     vec3 origin_;
     vec3 direction_;
-    vec3 inverse_direction_;
+    SlabRay world_slabs_;
     vec3 object_origin_;
     vec3 object_direction_;
-    vec3 object_inverse_direction_;
+    SlabRay object_slabs_;
     float tmin_ = 0.0f;
     float best_t_ = 0.0f;
     std::uint32_t flags_ = 0;
     std::uint32_t mask_ = 0xFFu;
     std::int32_t instance_ = -1;
-    Entry stack_[STACK_SIZE] = {};
+    Entry stack_[STACK_SIZE];
     int stack_size_ = 0;
     Hit committed_;
     Hit candidate_;

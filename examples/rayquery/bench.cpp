@@ -130,6 +130,28 @@ check_bvh(::gl::Tracing const &tracing,
   return failed == 0;
 }
 
+// The ray stays on the upper y face of the box until it hits the edge.
+bool
+check_parallel_slab() {
+  vec3 vertices[] = {{0, 0, 2}, {1, 1, 2}, {0, 1, 2}};
+  std::uint32_t indices[] = {0, 1, 2};
+  ::gl::TracingBuilder builder;
+  auto mesh = builder.add_mesh(vertices, 3, indices, 1);
+  builder.add_instance(mesh, ::gl::mat4(1.0f), 0xFFu);
+  builder.build();
+  auto tracing = builder.tracing();
+
+  for (float y : {0.5f, 1.0f, 1.001f}) {
+    ::gl::RayQuery query;
+    query.initialize(tracing, ::gl::RayQuery::FlagTerminateOnFirstHit, 0xFFu,
+                     vec3(0.25f, y, 0.0f), 0.001f, vec3(0, 0, 1), 10.0f);
+    query.proceed();
+    if (query.committed() != (y <= 1.0f) || (query.committed() && query.t() != 2.0f))
+      return false;
+  }
+  return true;
+}
+
 void
 write_ppm(char const *path, std::vector<unsigned char> const &buffer,
           int width, int height) {
@@ -162,6 +184,10 @@ main(int argc, char **argv) {
 
   rayquery::Renderer::Info info = renderer.info();
   ::std::printf("instances: %zu, triangles: %zu\n", info.instances, info.triangles);
+  if (!check_parallel_slab()) {
+    ::std::puts("parallel slab check failed");
+    return 1;
+  }
   if (!check_bvh(renderer.tracing(), renderer.triangles()))
     return 1;
 
