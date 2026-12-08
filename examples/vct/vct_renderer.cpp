@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -70,7 +71,7 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
     // sample clamps to the edge, so the sum stays continuous.
     // The footprint decides the mip level. A larger footprint reads a coarser
     // level, so the cone stays soft far from the surface.
-    float level = float(::std::log2(double(1.0f + spread * distance / VOXEL)));
+    float level = ::std::log2(1.0f + spread * distance / VOXEL);
     float step = (level + 1.0f) * (level + 1.0f);
     ::gl::vec4 s = ::gl::texture3d(volume, uv, ::std::min(level, 5.4f));
 
@@ -82,9 +83,12 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
     distance += step * VOXEL * 2.0f;
   }
 
-  return ::gl::vec3(::std::pow(acc.x * 2.0f, 1.5f),
-                    ::std::pow(acc.y * 2.0f, 1.5f),
-                    ::std::pow(acc.z * 2.0f, 1.5f));
+  // `pow(x, 1.5)` is `x * sqrt(x)`, and the sum is never negative here.
+  ::gl::vec3 x = ::gl::vec3(::std::max(acc.x * 2.0f, 0.0f),
+                            ::std::max(acc.y * 2.0f, 0.0f),
+                            ::std::max(acc.z * 2.0f, 0.0f));
+  return ::gl::vec3(x.x * ::std::sqrt(x.x), x.y * ::std::sqrt(x.y),
+                    x.z * ::std::sqrt(x.z));
 }
 
 // Nine diffuse cones: the normal, four at an angle and four corners. Each cone
@@ -139,8 +143,7 @@ trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
-    float level = 0.1f * diffusion
-                * float(::std::log2(double(1.0f + distance / VOXEL)));
+    float level = 0.1f * diffusion * ::std::log2(1.0f + distance / VOXEL);
     ::gl::vec4 s = ::gl::texture3d(volume, uv, ::std::min(level, 5.4f));
 
     float weight = 0.25f * (1.0f + diffusion) * (1.0f - acc.w);
@@ -182,9 +185,10 @@ trace_shadow(::gl::Texture3D const& volume, ::gl::vec3 const& p,
 
     // The squared distance widens the read mips, so a far step sees the whole
     // room. A near step stays sharp and keeps contact shadows.
+    // The shadow cone reads the coverage only, so it skips the colour mix.
     float sq = distance * distance;
-    float s = 0.062f * ::gl::texture3d(volume, uv, 1.0f + 0.75f * sq).w
-            + 0.135f * ::gl::texture3d(volume, uv, 4.5f * sq).w;
+    float s = 0.062f * ::gl::texture3d_alpha(volume, uv, 1.0f + 0.75f * sq)
+            + 0.135f * ::gl::texture3d_alpha(volume, uv, 4.5f * sq);
     acc += (1.0f - acc) * s;
     distance += 0.9f * VOXEL * (1.0f + 0.05f * sq);
   }
@@ -228,8 +232,7 @@ trace_reflection(::gl::Tracing const& tracing, ::gl::Texture3D const& volume,
   // offset and no alpha weight: a single well placed read replaces the blur
   // of the march.
   ::gl::vec3 p = query.position();
-  float level = 0.1f * diffusion
-              * float(::std::log2(double(1.0f + query.t() / VOXEL)));
+  float level = 0.1f * diffusion * ::std::log2(1.0f + query.t() / VOXEL);
   ::gl::vec4 s = ::gl::texture3d(volume, (p - lo) * inv,
                                  ::std::min(level, 5.4f));
 
@@ -893,6 +896,43 @@ bounds_center(cbox::Mesh const& mesh) {
   return (lo + hi) * 0.5f;
 }
 
+// Bilinear scale of a BGRA frame to the window size. Both frames hold the same
+// picture, so the copy needs no flip.
+inline void
+upsample(unsigned char (*src)[4], int sw, int sh,
+         unsigned char (*dst)[4], int dw, int dh) {
+  float const step_x = float(sw) / float(dw);
+  float const step_y = float(sh) / float(dh);
+
+  ::gl::parallel_for(::std::size_t(dh), [=](::std::size_t row) {
+    float v = (float(row) + 0.5f) * step_y - 0.5f;
+    int y0 = int(::std::floor(v));
+    float ty = v - float(y0);
+    int y1 = ::std::min(::std::max(y0 + 1, 0), sh - 1);
+    y0 = ::std::min(::std::max(y0, 0), sh - 1);
+
+    for (int x=0; x<dw; ++x) {
+      float u = (float(x) + 0.5f) * step_x - 0.5f;
+      int x0 = int(::std::floor(u));
+      float tx = u - float(x0);
+      int x1 = ::std::min(::std::max(x0 + 1, 0), sw - 1);
+      x0 = ::std::min(::std::max(x0, 0), sw - 1);
+
+      unsigned char const *c00 = src[::std::size_t(y0) * sw + x0];
+      unsigned char const *c10 = src[::std::size_t(y0) * sw + x1];
+      unsigned char const *c01 = src[::std::size_t(y1) * sw + x0];
+      unsigned char const *c11 = src[::std::size_t(y1) * sw + x1];
+      unsigned char *out = dst[::std::size_t(row) * dw + x];
+
+      for (int k=0; k<4; ++k) {
+        float a = float(c00[k]) + (float(c10[k]) - float(c00[k])) * tx;
+        float b = float(c01[k]) + (float(c11[k]) - float(c01[k])) * tx;
+        out[k] = (unsigned char)(a + (b - a) * ty + 0.5f);
+      }
+    }
+  });
+}
+
 } // namespace
 
 struct Renderer::Impl {
@@ -960,6 +1000,22 @@ struct Renderer::Impl {
   bool glossy = true;
 
   Stats stats;
+
+  // A still camera and a still scene give the same frame again. The renderer
+  // keeps the last result and copies it back, so a still view costs one copy
+  // instead of a full trace. `cache_enabled` stays off for timing runs.
+  // A drag renders fewer pixels and scales the frame up. The window keeps the
+  // full size, so the camera stays easy to steer.
+  int render_scale = 1;
+  ::std::vector<unsigned char> low_pixels;
+
+  bool cache_enabled = false;
+  bool cache_valid = false;
+  ::std::vector<unsigned char> cache;
+  ::gl::vec3 cache_eye = ::gl::vec3(1e30f);
+  ::gl::vec3 cache_target = ::gl::vec3(1e30f);
+  bool cache_flags[4] = { false, false, false, false };
+  int cache_scale = 0;
 
   void build();
   void build_volume();
@@ -1185,23 +1241,80 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
     im.yaw += dt * 0.2f;
   im.update_uniforms();
 
-  auto pixels = reinterpret_cast<std::uint32_t *>(bgra);
-  ::std::fill(pixels, pixels + std::size_t(im.width) * im.height, 0xFF141210u);
-  im.context.set_target(std::size_t(im.width), std::size_t(im.height), bgra);
+  auto const size = ::std::size_t(im.width) * im.height * 4;
+  int const scale = ::std::max(1, im.render_scale);
+  int const low_w = ::std::max(1, im.width / scale);
+  int const low_h = ::std::max(1, im.height / scale);
+  ::gl::vec3 eye_now(im.eye.x[0], im.eye.y[0], im.eye.z[0]);
+
+  if (im.cache_enabled && im.cache_valid
+      && eye_now.x == im.cache_eye.x && eye_now.y == im.cache_eye.y
+      && eye_now.z == im.cache_eye.z
+      && im.target.x == im.cache_target.x && im.target.y == im.cache_target.y
+      && im.target.z == im.cache_target.z
+      && im.shadows == im.cache_flags[0] && im.glossy == im.cache_flags[1]
+      && im.bounce == im.cache_flags[2] && im.gi == im.cache_flags[3]
+      && scale == im.cache_scale) {
+    ::std::memcpy(bgra, im.cache.data(), size);
+    im.stats.frame_ms = ::std::chrono::duration<double, ::std::milli>(
+      ::std::chrono::steady_clock::now() - start).count();
+    return;
+  }
+
+  unsigned char (*target)[4] = bgra;
+
+  if (scale > 1) {
+    im.low_pixels.resize(::std::size_t(low_w) * low_h * 4);
+    target = reinterpret_cast<unsigned char (*)[4]>(im.low_pixels.data());
+  }
+
+  auto pixels = reinterpret_cast<std::uint32_t *>(target);
+  ::std::fill(pixels, pixels + ::std::size_t(low_w) * low_h, 0xFF141210u);
+  im.context.set_target(std::size_t(low_w), std::size_t(low_h), target);
   im.context.clear_depth();
 
   vec3 eye(im.eye.x[0], im.eye.y[0], im.eye.z[0]);
   mat4 view = ::gl::lookAt(eye, im.target, vec3(0.0f, 1.0f, 0.0f));
   mat4 projection = ::gl::perspective(::gl::radians(T(70.0f)),
-                                      T(im.width) / T(im.height), T(0.05f), T(100.0f));
+                                      T(low_w) / T(low_h), T(0.05f), T(100.0f));
   mat4 mvp = projection * view;
   im.program->uniform.set("mvp", &mvp);
 
   im.context.draw(*im.program, im.triangles, im.state);
 
+  if (scale > 1)
+    upsample(target, low_w, low_h, bgra, im.width, im.height);
+
+  if (im.cache_enabled) {
+    im.cache.assign(reinterpret_cast<unsigned char *>(bgra),
+                    reinterpret_cast<unsigned char *>(bgra) + size);
+    im.cache_eye = eye_now;
+    im.cache_target = im.target;
+    im.cache_flags[0] = im.shadows;
+    im.cache_flags[1] = im.glossy;
+    im.cache_flags[2] = im.bounce;
+    im.cache_flags[3] = im.gi;
+    im.cache_scale = scale;
+    im.cache_valid = true;
+  }
+
   auto const end = ::std::chrono::steady_clock::now();
   im.stats.frame_ms =
     ::std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+void
+Renderer::set_scale(int scale) {
+  impl_->render_scale = ::std::clamp(scale, 1, 4);
+  impl_->cache_valid = false;
+}
+
+void
+Renderer::set_cache(bool on) {
+  impl_->cache_enabled = on;
+
+  if (!on)
+    impl_->cache_valid = false;
 }
 
 void

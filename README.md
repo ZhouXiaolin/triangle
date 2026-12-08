@@ -150,7 +150,8 @@ a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
 `s` toggles the soft shadows, `b` the mirror and glass rays, `g` the indirect
 light and `r` the glossy reflection. The example takes an optional asset
 directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
-takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce].
+takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
+[shadows] [cache] [scale].
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -527,6 +528,8 @@ The fragment stage adds five traces to the direct light:
 
 - A shadow cone toward the light. Two mip reads per step, widened by the
   distance squared, give the soft shadows and the dim floor of the reference.
+  The cone needs the coverage only, so it reads `texture3d_alpha` and skips
+  the colour mix.
 - Nine diffuse cones for the indirect light. They start a little apart along
   their own directions; a shared start point leaves bands that point away from
   the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
@@ -567,11 +570,26 @@ body and lose the cyan that the reference picture shows.
 The output is gamma 2.2 only. The reference has no tone curve.
 
 The scene holds 877k triangles. The object files load in about 1.4 s, and the
-BVH build adds about 1 s. The volume build takes about 80 ms. A 660x660 frame
-takes about 1.5 s with the shadow, indirect, glossy and glass passes on. The
-dragon's ray removes the longest specular march and saves about 10% of the
-frame. One trace per pixel is what the reference does. A trace shared by a 2 by
-4 block is about five times faster and shows a grid on a flat wall.
+BVH build adds about 1 s. The volume build takes about 80 ms.
+
+A 660x660 frame takes about 1.39 s with every pass on. The vertex and raster
+stages alone take about 72 ms at any render scale, so that is the floor of this
+scene. Three settings keep the view usable:
+
+- The shadow cone reads the coverage channel only. The cone levels also use
+  `log2` and `sqrt` in place of `double log2` and `pow`. The frame drops from
+  1.47 s to 1.39 s, and the pixels stay the same.
+- `Renderer::set_scale(n)` renders every n-th pixel and scales the frame up.
+  A scale of 3 costs 224 ms and a scale of 4 costs 194 ms.
+- `Renderer::set_cache` repeats the last frame while the camera, the passes and
+  the scale stay the same. A still view then costs one copy, about 0.4 ms.
+
+`vct_view` uses all three. A drag and the auto rotation render at scale 3, so
+the camera follows the mouse at about four frames per second. The full frame
+returns 0.25 s after the camera rests. The cache holds it after that.
+
+One trace per pixel is what the reference does. A trace shared by a 2 by 4
+block is about five times faster and shows a grid on a flat wall.
 
 
 ## How it works

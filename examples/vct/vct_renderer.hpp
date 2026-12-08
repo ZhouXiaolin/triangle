@@ -6,8 +6,8 @@
 // key per surface voxel, a second pass injects direct light, and a third pass
 // builds the mip chain. The frame is then rasterized as usual. The fragment
 // stage traces every cone that the reference traces: a shadow cone, nine
-// diffuse cones, one specular cone and one refraction cone. The shadow and the
-// indirect cones run once per fragment block, so a block pays one trace.
+// diffuse cones, one reflection ray, one specular cone and one refraction
+// cone. Every cone runs for every lane, so a flat wall shows no grid.
 
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +30,14 @@ namespace vct {
 
     // Draws one frame into BGRA8 pixels. dt advances the auto rotation.
     void render(unsigned char (*bgra)[4], float dt);
+
+    // Repeats the last frame while the camera and the passes stay the same.
+    // A still view then costs one copy. Timing runs keep this off.
+    void set_cache(bool on);
+
+    // Renders every scale-th pixel and scales the frame up. Two halves the
+    // work on each axis, so a drag stays responsive.
+    void set_scale(int scale);
 
     void orbit(float dx, float dy);
     void zoom(float amount);

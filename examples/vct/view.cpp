@@ -23,6 +23,10 @@ main(int argc, char **argv) {
 
   vct::Renderer renderer(assets, 660, 660, voxel_dim);
 
+  // A still view repeats the last frame, so the window stays responsive while
+  // the camera rests.
+  renderer.set_cache(true);
+
   int width = renderer.width();
   int height = renderer.height();
 
@@ -47,6 +51,8 @@ main(int argc, char **argv) {
   bool g_was_down = false;
   bool r_was_down = false;
   unsigned frame = 0;
+  int scale = 1;
+  auto last_move = start;
 
   {
     vct::Renderer::Stats stats = renderer.stats();
@@ -95,19 +101,34 @@ main(int argc, char **argv) {
       last_x = mouse_x;
       last_y = mouse_y;
       dragging = true;
+      last_move = std::chrono::steady_clock::now();
     } else {
       dragging = false;
     }
 
     float scroll = mfb_get_mouse_scroll_y(window);
-    if (scroll != 0.0f)
+    if (scroll != 0.0f) {
       renderer.zoom(scroll);
+      last_move = std::chrono::steady_clock::now();
+    }
 
     auto const now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - previous).count();
     if (dt > 0.1f)
       dt = 0.1f;
     previous = now;
+
+    // A drag renders fewer pixels, so the camera follows the mouse. The full
+    // frame returns a moment after the camera rests. The delay keeps a short
+    // drag from paying the full trace.
+    bool moving = dragging || renderer.auto_rotate();
+    float idle = std::chrono::duration<float>(
+      std::chrono::steady_clock::now() - last_move).count();
+    int wanted = (moving || idle < 0.25f) ? 3 : 1;
+    if (wanted != scale) {
+      renderer.set_scale(wanted);
+      scale = wanted;
+    }
 
     renderer.render(pixels, dt);
 
@@ -119,11 +140,11 @@ main(int argc, char **argv) {
       char title[256];
       std::snprintf(title, sizeof(title),
                     "VCT | %zu tris | %u^3 | %.1f ms | %.0f fps | "
-                    "gi %s | glossy %s | bounce %s",
+                    "gi %s | glossy %s | bounce %s | 1/%d",
                     info.triangles, info.voxel_dim, renderer.stats().frame_ms,
                     fps, renderer.gi() ? "on" : "off",
                     renderer.glossy() ? "on" : "off",
-                    renderer.bounce() ? "on" : "off");
+                    renderer.bounce() ? "on" : "off", scale);
       mfb_set_title(window, title);
     }
 
