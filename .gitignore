@@ -4,6 +4,7 @@
 *.elf
 *.exe
 *.ppm
+*.png
 *.pdb
 
 build*/
