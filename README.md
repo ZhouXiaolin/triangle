@@ -34,7 +34,8 @@ perspective-correct interpolation, tile binning and parallel rasterization.
 - **Blending.** `PipelineState::blend` selects source and destination factors
   and the blend operation for color and alpha.
 - **Runtime textures.** `Texture2D` uses one type for RGBA8, sRGB and RGBA32F
-  data, with an optional mip chain.
+  data, with an optional mip chain. `Texture3D` samples a volume at an explicit
+  level of detail for voxel cone tracing.
 - **Ray queries.** `gl::Tracing` is a two-level BVH over triangle meshes and
   instances, built with binned SAH. `gl::RayQuery` and `gl::RayQueryLanes` run
   the GLSL ray query state machine in compute and fragment shaders.
@@ -50,6 +51,7 @@ include/softgl/          public API (header-only)
   math.hpp               vec2/vec3/vec4, mat4 and camera helpers
   lane.hpp               4-wide scalar and vector math
   texture.hpp            Texture2D with runtime formats and mip generation
+  texture3d.hpp          Texture3D sampling with an explicit level of detail
   tracing.hpp            BVH builder, gl::Tracing and shader ray queries
   shader.hpp             shader macros, Program concepts and RenderProgram/ComputeProgram
   context.hpp            depth buffer, tile bins and rasterizer
@@ -66,6 +68,7 @@ examples/
     ibl.hpp              environment map, SH, DFG and shadow helpers
   rayquery/              rasterized spheres with ray queried shadows (view and bench)
   cornell_box/           Cornell box with glass and metal spheres, view and bench
+  vct/                   voxel cone traced reference scene, view and bench
 
 third_party/stb/         stb_image.h
 glm/                     external math library, not used by softgl
@@ -121,6 +124,8 @@ structs.
 ./build/examples/rayquery/rayquery_bench 3 frame_rayquery.ppm
 ./build/examples/cornell_box/cornell_view      # real-time Cornell box
 ./build/examples/cornell_box/cornell_bench 3 frame_cornell.ppm
+./build/examples/vct/vct_view                  # voxel cone traced indirect light
+./build/examples/vct/vct_bench 3 frame_vct.ppm
 ```
 
 `meshlet_view` orbits with the left mouse button, zooms with the wheel, switches
@@ -139,6 +144,13 @@ wheel, toggles the shadows with `s`, toggles the reflected and refracted rays
 with `b`, and toggles auto rotation with space. Both programs take an optional
 asset directory (`assets/cbox` by default). `cornell_bench` takes
 [asset-dir] [frames] [output.ppm].
+
+`vct_view` renders the reference voxel cone tracing scene: the Cornell box with
+a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
+`s` toggles the soft shadows, `b` the mirror and glass rays, `g` the indirect
+light and `r` the glossy reflection. The example takes an optional asset
+directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
+takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce].
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -160,6 +172,22 @@ assets/flight_helmet/
 The files are not committed because of their size. The model and textures come
 from the Khronos Flight Helmet glTF sample. `tools/convert_helmet.js` converts a
 decoded `mesh.json` into the compact `helmet.bin` layout used by the renderer.
+
+### VCT assets
+
+The voxel cone tracing example expects this directory:
+
+```
+assets/vct/
+  cornell.obj
+  dragon.obj
+  bunny.obj
+  susanne.obj
+  quad.obj
+```
+
+The files are not committed because of their size. They come from the
+voxel-cone-tracing reference project. `dragon.obj` alone holds 871k triangles.
 
 ## API tour
 
@@ -470,6 +498,70 @@ in world and object space. Normals transform with the inverse transpose.
 `examples/rayquery` shows the result in real time. The view orbits the camera
 and traces the shadow rays again on each frame. The bench renders to a file and
 compares 1024 random queries with a linear scan before the first frame.
+
+### Voxel cone tracing
+
+`examples/vct` combines the rasterizer and the compute passes into a voxel cone
+traced scene. The scene matches the reference project: a Cornell box
+with a dragon, a bunny, a glass monkey and a ceiling light. The object files
+keep their object transforms and material colours. Three compute passes build
+the volume:
+
+- `voxelize` projects each triangle on its dominant axis, tests the voxel
+  centres, and writes one packed 32 bit key per surface voxel. The key stores
+  the material, a quantized normal and an emitter flag. `atomicMax` keeps the
+  emitter when two surfaces share a voxel.
+- `inject` shades every surface voxel with the point light below the lamp, as
+  the reference does. The attenuation is bounded: `1 / (1 + (1.1 d)^2)`. The
+  volume is RGBA8, so each channel is clamped to [0, 1]. The pass writes
+  premultiplied radiance and opacity at the reference light strength of one.
+- `mip` builds a 2x2x2 box filtered chain with rounded averages, so the
+  premultiplied sum stays valid at every level.
+
+The volume is 64^3, the resolution of the reference, so it takes about 1 MB.
+
+The fragment stage adds four traces to the direct light:
+
+- A shadow cone toward the light. Two mip reads per step, widened by the
+  distance squared, give the soft shadows and the dim floor of the reference.
+- Nine diffuse cones for the indirect light. They start a little apart along
+  their own directions; a shared start point leaves bands that point away from
+  the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
+- One specular cone along the mirror direction for the dragon and the bunny.
+  The material's specular diffusion picks the mip level, so a rough surface
+  reads a blurrier reflection.
+- One refraction cone for the glass monkey. The glass keeps part of its cyan
+  body in the volume, so the cone reads that colour and the floor around it
+  glows.
+
+A cone step that leaves the room reads the room's edge voxels, as the reference
+does. A march that stopped there would lose the step in one go, and the place
+where it loses the step moves across a flat wall as a line.
+
+The reference shades one pixel at a time, so every cone runs for every lane of
+the 2 by 4 fragment block. Each cone picks its level from the footprint and
+samples the volume with `gl::texture3d`:
+
+```cpp
+gl::Texture3D volume{radiance.data(), 64, 64, 64,
+                     gl::TextureFormat::RGBA8};
+volume.mip[1] = level1;
+volume.levels = 7;
+
+gl::vec4 c = gl::texture3d(volume, uv, lod);
+```
+
+A fractional level blends the two nearest mip levels. The example uses no ray
+queries. Every light path comes from the volume, as in the reference.
+
+The output is gamma 2.2 only. The reference has no tone curve.
+
+The scene holds 877k triangles. The object files load in about 1.4 s. The
+volume build takes about 80 ms. A 660x660 frame takes about 1.5 s with the
+shadow, indirect, glossy and glass passes on. One trace per pixel is what the
+reference does; a trace shared by a 2 by 4 block is about five times faster and
+shows a grid on a flat wall.
+
 
 ## How it works
 

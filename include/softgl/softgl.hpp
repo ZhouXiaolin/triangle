@@ -7,6 +7,7 @@
 //   math.hpp     vec2/vec3/vec4, mat4 and camera helpers
 //   lane.hpp     4-wide scalar/vector math for shader code
 //   texture.hpp  Texture2D with runtime formats and mip generation
+//   texture3d.hpp  Texture3D sampling with an explicit level of detail
 //   tracing.hpp  BVH builder, gl::Tracing and shader ray queries
 //   shader.hpp   shader macros, gl::RenderProgram and gl::ComputeProgram
 //   context.hpp  the rasterizer and compute dispatcher
@@ -18,4 +19,5 @@
 #include "math.hpp"
 #include "shader.hpp"
 #include "texture.hpp"
+#include "texture3d.hpp"
 #include "tracing.hpp"
