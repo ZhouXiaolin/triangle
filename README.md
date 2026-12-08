@@ -65,6 +65,7 @@ examples/
   flight_helmet/         Filament-style PBR renderer, view and benchmark
     ibl.hpp              environment map, SH, DFG and shadow helpers
   rayquery/              rasterized spheres with ray queried shadows (view and bench)
+  cornell_box/           Cornell box with glass and metal spheres, view and bench
 
 third_party/stb/         stb_image.h
 glm/                     external math library, not used by softgl
@@ -118,6 +119,8 @@ structs.
 ./build/examples/flight_helmet/helmet_bench assets/flight_helmet 60 frame.ppm
 ./build/examples/rayquery/rayquery_view      # real-time ray queried shadows
 ./build/examples/rayquery/rayquery_bench 3 frame_rayquery.ppm
+./build/examples/cornell_box/cornell_view      # real-time Cornell box
+./build/examples/cornell_box/cornell_bench 3 frame_cornell.ppm
 ```
 
 `meshlet_view` orbits with the left mouse button, zooms with the wheel, switches
@@ -130,6 +133,12 @@ between the cluster and triangle mesh paths with `m`, selects culling with
 frame times. `rayquery_view` orbits while the left mouse button is held, zooms
 with the wheel, toggles the shadows with `s` and auto rotation with space.
 `rayquery_bench` takes `[frames] [output.ppm]`.
+
+`cornell_view` orbits while the left mouse button is held, zooms with the
+wheel, toggles the shadows with `s`, toggles the reflected and refracted rays
+with `b`, and toggles auto rotation with space. Both programs take an optional
+asset directory (`assets/cbox` by default). `cornell_bench` takes
+[asset-dir] [frames] [output.ppm].
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -197,6 +206,19 @@ struct Fragment {
   }
 };
 ```
+
+A fragment shader runs for every lane of the 2×N pixel block, including lanes
+whose pixel the triangle does not cover. Read `gl_CoverageMask` to find the
+lanes that own a pixel: `1.0` when the lane covers a pixel and passes the
+depth test, `0.0` otherwise. The varyings of an uncovered lane are
+extrapolated, so they can hold garbage. Use the mask to skip work:
+
+```cpp
+lane::f covered = gtf(gl_CoverageMask, lane::f(0.5f));
+```
+
+The uncovered lanes still run. They stay active so `dFdx` and `dFdy` can read
+their neighbours in the same block.
 
 Link the stages, create a program, and bind its inputs:
 

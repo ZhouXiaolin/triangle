@@ -1643,4 +1643,10 @@ namespace gl {
       vec4& gl_FragColor;                                               \
     };                                                                  \
     vec4* _ptr_gl_FragColor;                                            \
+  };                                                                    \
+  union {                                                               \
+    struct {                                                            \
+      ::gl::lane::f& gl_CoverageMask;                                   \
+    };                                                                  \
+    ::gl::lane::f* _ptr_gl_CoverageMask;                                \
   }

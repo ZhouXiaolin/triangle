@@ -948,6 +948,8 @@ namespace gl {
     constexpr int rows = lane::width / 2;
 
     ::gl::lane::vec<4> color;
+    ::gl::lane::f coverage;
+    alignas(32) float covered[lane::width] = {};
 
     alignas(Fragment) char buf[sizeof(Fragment)];
     auto f = (Fragment *)buf;
@@ -983,6 +985,8 @@ namespace gl {
 
         int x1p = x + dx, y1p = y + dy;
 
+        covered[l] = 0.0f;
+
         if (inside && x1p <= r.x1 && y1p <= r.y1) {
           T d = wd * inv_area;
 
@@ -993,17 +997,21 @@ namespace gl {
               if (state.depth_write)
                 depth = d;
               mask |= 1u << l;
+              covered[l] = 1.0f;
             }
           } else {
             if (state.depth_write)
               context.depth[y1p*context.width + x1p] = d;
             mask |= 1u << l;
+            covered[l] = 1.0f;
           }
         }
       }
 
       if (!mask)
         return;
+
+      coverage = ::gl::lane::pack(covered);
 
       // Bounding-box quads that cover no pixel stop here, so the
       // perspective divide runs only for quads that shade.
@@ -1022,6 +1030,7 @@ namespace gl {
 
       if (!bound) {
         f->_ptr_gl_FragColor = &color;
+        f->_ptr_gl_CoverageMask = &coverage;
         prog.uniform.bind(f);
         bound = true;
       }
