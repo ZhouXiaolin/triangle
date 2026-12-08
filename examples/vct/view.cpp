@@ -142,7 +142,7 @@ main(int argc, char **argv) {
       char title[256];
       std::snprintf(title, sizeof(title),
                     "VCT | %zu tris | %u^3 | %s %.1f ms | %.0f fps | "
-                    "gi %s | glossy %s | bounce %s | 1/%d",
+                    "gi %s | glossy %s | bounce %s | ind 1/%d glo 1/2",
                     info.triangles, info.voxel_dim,
                     st.cached ? "cached" : "trace", st.frame_ms, fps,
                     renderer.gi() ? "on" : "off",
