@@ -1649,4 +1649,10 @@ namespace gl {
       ::gl::lane::f& gl_CoverageMask;                                   \
     };                                                                  \
     ::gl::lane::f* _ptr_gl_CoverageMask;                                \
+  };                                                                    \
+  union {                                                               \
+    struct {                                                            \
+      vec4& gl_FragCoord;                                               \
+    };                                                                  \
+    vec4* _ptr_gl_FragCoord;                                            \
   }

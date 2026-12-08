@@ -1012,6 +1012,7 @@ namespace gl {
         return;
 
       coverage = ::gl::lane::pack(covered);
+      ::gl::lane::vec4 frag_coord;
 
       // Bounding-box quads that cover no pixel stop here, so the
       // perspective divide runs only for quads that shade.
@@ -1031,8 +1032,29 @@ namespace gl {
       if (!bound) {
         f->_ptr_gl_FragColor = &color;
         f->_ptr_gl_CoverageMask = &coverage;
+        f->_ptr_gl_FragCoord = &frag_coord;
         prog.uniform.bind(f);
         bound = true;
+      }
+
+      // gl_FragCoord carries the pixel centre with the origin at the lower
+      // left, so uv = gl_FragCoord.xy / size addresses the pixel in a texture
+      // that shares the target row order.
+      {
+        alignas(32) float fx[lane::width], fy[lane::width];
+        alignas(32) float fz[lane::width], fw[lane::width];
+
+        for (int l=0; l<lane::width; ++l) {
+          fx[l] = float(x + (l & 1)) + 0.5f;
+          fy[l] = float(context.height - 1 - (y + (l >> 1))) + 0.5f;
+          fz[l] = 0.0f;
+          fw[l] = 1.0f;
+        }
+
+        frag_coord = ::gl::lane::vec4(::gl::lane::pack(fx),
+                                      ::gl::lane::pack(fy),
+                                      ::gl::lane::pack(fz),
+                                      ::gl::lane::pack(fw));
       }
 
       auto input = prog.interpolate(P, i0, i1, i2);
