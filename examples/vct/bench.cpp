@@ -79,6 +79,10 @@ main(int argc, char **argv) {
   }
 
   write_ppm(out, buffer, renderer.width(), renderer.height());
-  std::printf("render: %.2f ms per frame, wrote %s\n", average / frames, out);
+  vct::Renderer::Stats s = renderer.stats();
+  std::printf("render: %.2f ms per frame (raster %.1f, indirect %.1f, "
+              "glossy %.1f, shade %.1f), wrote %s\n",
+              average / frames, s.raster_ms, s.indirect_ms, s.glossy_ms,
+              s.shade_ms, out);
   return 0;
 }

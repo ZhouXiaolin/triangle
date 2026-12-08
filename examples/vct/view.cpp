@@ -118,13 +118,13 @@ main(int argc, char **argv) {
       dt = 0.1f;
     previous = now;
 
-    // A drag renders fewer pixels, so the camera follows the mouse. The full
-    // frame returns a moment after the camera rests. The delay keeps a short
-    // drag from paying the full trace.
+    // A drag renders the cones on a smaller grid, so the camera follows the
+    // mouse. The full frame returns a moment after the camera rests. The delay
+    // keeps a short drag from paying the full trace.
     bool moving = dragging || renderer.auto_rotate();
     float idle = std::chrono::duration<float>(
       std::chrono::steady_clock::now() - last_move).count();
-    int wanted = (moving || idle < 0.25f) ? 4 : 1;
+    int wanted = (moving || idle < 0.25f) ? 6 : 1;
     if (wanted != scale) {
       renderer.set_scale(wanted, 2);
       scale = wanted;

@@ -4,10 +4,14 @@
 //
 // The volume is built by compute passes: a triangle splat writes one packed
 // key per surface voxel, a second pass injects direct light, and a third pass
-// builds the mip chain. The frame is then rasterized as usual. The fragment
-// stage traces every cone that the reference traces: a shadow cone, nine
-// diffuse cones, one reflection ray, one specular cone and one refraction
-// cone. Every cone runs for every lane, so a flat wall shows no grid.
+// builds the mip chain. A frame then draws the scene once. That draw writes a
+// g-buffer of world normals and material ids, and its depth holds the surface
+// point of every pixel. Compute passes read that g-buffer and trace the cones
+// that the reference traces: the shadow and the nine diffuse cones on a coarse
+// grid, the reflection and the refraction cone on a finer one. The last pass
+// runs at full size, adds the direct light and both grids, and writes the
+// picture. The geometry, the direct light and their edges therefore stay
+// sharp, and only the soft terms read a coarser grid.
 
 #include <cstddef>
 #include <cstdint>
@@ -36,8 +40,8 @@ namespace vct {
     void set_cache(bool on);
 
     // Renders the shadow, the diffuse cones, the reflection and the
-    // refraction on smaller targets. The geometry and the direct light stay
-    // at full size. A larger scale costs less and blurs more.
+    // refraction on smaller grids. A larger scale costs less and blurs more.
+    // The geometry and the direct light always stay at full size.
     void set_scale(int indirect, int glossy);
 
     void orbit(float dx, float dy);
@@ -76,6 +80,10 @@ namespace vct {
     struct Stats {
       double frame_ms = 0.0;
       bool cached = false; // The last render repeated the cached frame.
+      double raster_ms = 0.0;   // The g-buffer draw.
+      double indirect_ms = 0.0; // The shadow and the diffuse cones.
+      double glossy_ms = 0.0;   // The reflection and the refraction.
+      double shade_ms = 0.0;    // The direct light and the two grids.
       double load_ms = 0.0; // Object files and world space meshes.
       double build_ms = 0.0;
       double voxelize_ms = 0.0;

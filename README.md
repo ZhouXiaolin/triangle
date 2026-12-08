@@ -519,12 +519,12 @@ the volume:
 - `mip` builds a 2x2x2 box filtered chain with rounded averages, so the
   premultiplied sum stays valid at every level.
 
-`gl::TracingBuilder` copies the same triangles into one BVH, and the fragment
-stage reads it as a uniform.
+`gl::TracingBuilder` copies the same triangles into one BVH, and the glossy
+pass reads it as a uniform.
 
 The volume is 64^3, the resolution of the reference, so it takes about 1 MB.
 
-The fragment stage adds five traces to the direct light:
+The passes add five traces to the direct light:
 
 - A shadow cone toward the light. Two mip reads per step, widened by the
   distance squared, give the soft shadows and the dim floor of the reference.
@@ -545,9 +545,9 @@ A cone step that leaves the room reads the room's edge voxels, as the reference
 does. A march that stopped there would lose the step in one go, and the place
 where it loses the step moves across a flat wall as a line.
 
-The reference shades one pixel at a time, so every cone runs for every lane of
-the 2 by 4 fragment block. Each cone picks its level from the footprint and
-samples the volume with `gl::texture3d`:
+The reference shades one pixel at a time, with one surface point for each
+pixel. A cone pass does the same for each pixel of its grid. Each cone picks
+its level from the footprint and samples the volume with `gl::texture3d`:
 
 ```cpp
 gl::Texture3D volume{radiance.data(), 64, 64, 64,
@@ -572,40 +572,53 @@ The output is gamma 2.2 only. The reference has no tone curve.
 The scene holds 877k triangles. The object files load in about 1.4 s, and the
 BVH build adds about 1 s. The volume build takes about 80 ms.
 
-A 660x660 frame takes about 1.39 s with every pass on. Three passes share the
-work:
+A frame draws the scene once, then runs three compute passes:
 
-- The indirect pass runs on a coarse grid. It writes the shadow blend and the
-  diffuse cones, the terms that blur most.
+- The draw writes a g-buffer of world normals and material ids. Its depth holds
+  `1/w` of each pixel, so the camera ray and that depth give the surface point.
+- The indirect pass runs on a coarse grid. It takes the full size pixel under
+  each grid pixel, rebuilds the surface point, and writes the shadow blend and
+  the nine diffuse cones.
 - The glossy pass runs on a finer grid. It writes the reflection and the
   refraction, which keep more detail.
-- The shade pass runs at full size. It rasterizes the geometry, adds the direct
-  light and reads both small targets with the pixel centre, so an edge stays
-  sharp and no block shows.
+- The shade pass runs at full size. It reads the g-buffer and the depth again,
+  adds the direct light, reads both coarse maps with a bilinear filter, and
+  writes the picture.
 
-`gl_FragCoord` gives the shade pass the pixel centre, and `texture_gl` samples
-the small targets at texel centres.
+The geometry and the direct light stay at full size, so an edge stays sharp.
+The soft terms use a coarser grid, so the cone count drops without a block on
+a flat wall.
 
-`Renderer::set_scale(indirect, glossy)` sets the two grids. The vertex and
-raster stages take about 72 ms per draw at any grid, so the three draws set the
-floor. Measured at 660x660 with every pass on:
+`Renderer::set_scale(indirect, glossy)` sets the two grids. Measured at 660x660
+on 16 threads with every pass on:
 
-| indirect | glossy | frame |
-|---|---|---|
-| 1 | 1 | 1.39 s |
-| 3 | 2 | 410 ms |
-| 4 | 2 | 364 ms |
-| 4 | 3 | 343 ms |
+| indirect | glossy | frame | draw | indirect | glossy | shade |
+|---|---|---|---|---|---|---|
+| 1 | 1 | 615 ms | 69 ms | 486 ms | 42 ms | 8 ms |
+| 2 | 2 | 213 ms | 77 ms | 119 ms | 11 ms | 9 ms |
+| 3 | 2 | 147 ms | 63 ms | 53 ms | 11 ms | 8 ms |
+| 4 | 2 | 122 ms | 63 ms | 30 ms | 11 ms | 8 ms |
+| 6 | 3 | 91 ms | 63 ms | 13 ms | 5 ms | 7 ms |
+| 8 | 4 | 88 ms | 66 ms | 8 ms | 3 ms | 7 ms |
+
+The draw of 877k triangles takes about 65 ms at any grid, so it sets the floor
+of the frame. The coarse grids cost the picture little. At 4 and 2 against 1
+and 1, the mean difference is 1.6 of 255, on the shadows and the indirect light.
+The clock state of the machine moves these numbers by about 15 percent, so
+compare the rows and not the absolute values.
 
 `Renderer::set_cache` repeats the last frame while the camera, the passes and
 the grids stay the same. A still view then costs one copy, about 0.4 ms.
 
-`vct_view` uses both. A drag and the auto rotation render at 4 and 2, so the
-geometry stays sharp and the camera follows the mouse. The full frame returns
-0.25 s after the camera rests. The cache holds it after that.
+`vct_view` uses both. A drag and the auto rotation render at 6 and 2, about
+0.10 s per frame, so the camera follows the mouse. The full frame returns 0.25 s
+after the camera rests. The cache holds it after that.
 
-One trace per pixel is what the reference does. A trace shared by a 2 by 4
-block is about five times faster and shows a grid on a flat wall.
+A coarse grid is safe here, because the geometry, the normals and the direct
+light come from the full size draw. Two faults would show as a grid: an edge
+that comes from the coarse grid, and a hard read of a coarse texel. The design
+avoids both. The edges come from the depth of the draw, and a bilinear filter
+reads the maps.
 
 
 ## How it works

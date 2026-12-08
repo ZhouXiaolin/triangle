@@ -6,6 +6,7 @@
 #include "volume.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -23,9 +24,8 @@ using vec4 = ::gl::vec<4,T>;
 using mat4 = ::gl::mat<4,4,T>;
 
 // ---------------------------------------------------------------------------
-// Shading helpers. These run once per fragment block, not once per lane, so
-// they use plain floats. The cone tracer is the reference implementation's
-// march. Its constants are in world units: the room is two units wide, so one
+// Shading helpers. The cone tracer is the reference implementation's march.
+// Its constants are in world units: the room is two units wide, so one
 // reference voxel is 1/64 of a unit.
 // ---------------------------------------------------------------------------
 
@@ -34,6 +34,11 @@ constexpr float VOXEL = 1.0f / 64.0f;
 // The ray query takes a mask. Every instance carries this one, so the mask
 // keeps no surface out of the reflection.
 constexpr std::uint32_t MASK_SCENE = 0x01u;
+
+// A pixel with no geometry keeps the colour of the window.
+constexpr unsigned char CLEAR_B = 0x10u;
+constexpr unsigned char CLEAR_G = 0x12u;
+constexpr unsigned char CLEAR_R = 0x14u;
 
 inline ::gl::vec3
 orthogonal(::gl::vec3 u) {
@@ -261,6 +266,163 @@ quantize(float v) {
   return unsigned(q);
 }
 
+// ---------------------------------------------------------------------------
+// Surface data. One draw writes the world normal and the material of the
+// nearest surface. The depth of the same draw holds the distance in 1/w form,
+// so a pass rebuilds the surface point from the pixel and the camera. That
+// keeps the geometry and the direct light sharp at full size, and gives the
+// passes that trace on a smaller grid their input without a second raster.
+// ---------------------------------------------------------------------------
+
+struct Camera {
+  ::gl::vec3 eye;
+  ::gl::vec3 right;
+  ::gl::vec3 up;
+  ::gl::vec3 forward;
+  float tan_half = 0.7f;
+  float aspect = 1.0f;
+  unsigned width = 1;
+  unsigned height = 1;
+};
+
+// The ray through the centre of a pixel. `i` counts from the left and `j` from
+// row zero of the g-buffer, which holds the top of the picture. The forward
+// part of the ray is one, so the eye plus `ray * depth` gives the surface
+// point. `depth` holds 1/w, and the depth buffer counts its rows from the
+// bottom, so its row for `j` is height - 1 - j.
+inline ::gl::vec3
+camera_ray(Camera const& c, unsigned i, unsigned j) {
+  float x = (2.0f * (float(i) + 0.5f) / float(c.width) - 1.0f)
+          * c.tan_half * c.aspect;
+  float y = (1.0f - 2.0f * (float(j) + 0.5f) / float(c.height))
+          * c.tan_half;
+  return c.right * x + c.up * y + c.forward;
+}
+
+struct Surface {
+  ::gl::vec3 p;
+  ::gl::vec3 n;
+  unsigned material = 0;
+  bool hit = false;
+};
+
+// The surface of one pixel. The g-buffer holds the normal and the material.
+inline Surface
+surface_at(float const* gbuffer, float const* depth, Camera const& c,
+           unsigned i, unsigned j) {
+  float const* g = gbuffer + (::std::size_t(j) * c.width + i) * 4;
+  float inv = depth[::std::size_t(c.height - 1 - j) * c.width + i];
+
+  Surface s;
+  s.n = ::gl::normalize(::gl::vec3(g[0], g[1], g[2]));
+  s.material = unsigned(::std::min(::std::max(g[3], 0.0f),
+                                   float(MATERIAL_COUNT - 1)) + 0.5f);
+
+  if (!(inv > 0.0f))
+    return s;
+
+  s.p = c.eye + camera_ray(c, i, j) * (1.0f / inv);
+  s.hit = true;
+  return s;
+}
+
+// The full size pixel under the centre of a pixel of a smaller grid.
+inline unsigned
+upsample(unsigned i, unsigned low, unsigned full) {
+  unsigned k = unsigned((float(i) + 0.5f) * float(full) / float(low));
+  return ::std::min(k, full - 1);
+}
+
+// One texel of a float map.
+inline ::gl::vec4
+texel_at(float const* map, unsigned width, unsigned x, unsigned y) {
+  float const* p = map + (::std::size_t(y) * width + x) * 4;
+  return ::gl::vec4(p[0], p[1], p[2], p[3]);
+}
+
+// Bilinear read of a float map. `v` gives the row as a fraction of the map
+// height, counted from row zero, the way the g-buffer counts its rows.
+inline ::gl::vec4
+sample(float const* map, unsigned width, unsigned height, float u, float v) {
+  if (!map || !width || !height)
+    return ::gl::vec4(0.0f);
+
+  float x = u * float(width) - 0.5f;
+  float y = v * float(height) - 0.5f;
+  int x0 = int(::std::floor(x)), y0 = int(::std::floor(y));
+  float fx = x - float(x0), fy = y - float(y0);
+  int x1 = x0 + 1, y1 = y0 + 1;
+
+  x0 = ::std::clamp(x0, 0, int(width) - 1);
+  x1 = ::std::clamp(x1, 0, int(width) - 1);
+  y0 = ::std::clamp(y0, 0, int(height) - 1);
+  y1 = ::std::clamp(y1, 0, int(height) - 1);
+
+  ::gl::vec4 const a = texel_at(map, width, unsigned(x0), unsigned(y0));
+  ::gl::vec4 const b = texel_at(map, width, unsigned(x1), unsigned(y0));
+  ::gl::vec4 const c = texel_at(map, width, unsigned(x0), unsigned(y1));
+  ::gl::vec4 const d = texel_at(map, width, unsigned(x1), unsigned(y1));
+
+  float const corner[4][4] = {
+    { a.x, a.y, a.z, a.w }, { b.x, b.y, b.z, b.w },
+    { c.x, c.y, c.z, c.w }, { d.x, d.y, d.z, d.w }
+  };
+  float out[4];
+
+  for (int k=0; k<4; ++k) {
+    float top = corner[0][k] + (corner[1][k] - corner[0][k]) * fx;
+    float bottom = corner[2][k] + (corner[3][k] - corner[2][k]) * fx;
+    out[k] = top + (bottom - top) * fy;
+  }
+
+  return ::gl::vec4(out[0], out[1], out[2], out[3]);
+}
+
+// ---------------------------------------------------------------------------
+// Materials. Every table is indexed by the material id of the surface.
+// ---------------------------------------------------------------------------
+
+inline ::gl::vec3
+albedo(unsigned id) {
+  return ::gl::vec3(ALBEDO[id][0], ALBEDO[id][1], ALBEDO[id][2]);
+}
+
+// Direct light from the lamp. `blend` is the soft shadow from the volume: a
+// zero blend removes the light, a one blend keeps all of it. `refracted` is
+// the direction that the light takes through a transparent surface, and
+// `transparency` is its weight. `glint` receives the specular highlight.
+inline ::gl::vec3
+direct_light(::gl::vec3 const& p, ::gl::vec3 const& n, ::gl::vec3 const& v,
+             float spread, float blend, ::gl::vec3 const& refracted,
+             float transparency, ::gl::vec3 const& light_center,
+             float light_radiance, float& glint) {
+  ::gl::vec3 d = light_center - p;
+  float distance = ::gl::length(d);
+  ::gl::vec3 l = d / distance;
+
+  float cos_surface = ::std::max(::gl::dot(n, l), 0.0f);
+  float falloff = distance * 1.1f;
+  float attenuation = 1.0f / (1.0f + falloff * falloff);
+
+  // The reference scales the whole direct sum by this factor.
+  float light = light_radiance * attenuation * 0.96f;
+
+  // Perfect reflection model, as in the reference. Transparent surfaces also
+  // carry the light that they bend, so a glass body lights up like a lens.
+  ::gl::vec3 reflected = ::gl::normalize(v - n * (2.0f * ::gl::dot(v, n)));
+  float phong = 1.0f / (1.0f + 0.25f * spread);
+  float angle = ::std::max(::gl::dot(reflected, l), 0.0f);
+  float bent = transparency * ::std::max(::gl::dot(refracted, l), 0.0f);
+  glint = 4.0f * light * ::std::pow(::std::min(blend, ::std::max(angle, bent)),
+                                    phong * 65.0f);
+
+  return light * ::std::min(blend, cos_surface) * (1.0f - transparency);
+}
+
+// ---------------------------------------------------------------------------
+// Volume passes
+// ---------------------------------------------------------------------------
+
 template<typename T>
 class Task {
 public:
@@ -297,10 +459,6 @@ public:
     gl_VertexCount = 3;
   }
 };
-
-// ---------------------------------------------------------------------------
-// Volume passes
-// ---------------------------------------------------------------------------
 
 // One invocation per triangle. The triangle projects along its dominant axis.
 // Each covered cell writes one voxel key. The key holds the face normal, the
@@ -543,7 +701,8 @@ struct MipShader {
 };
 
 // ---------------------------------------------------------------------------
-// Shading
+// The geometry pass. It writes the world normal and the material. The depth
+// buffer of the same draw holds the surface point, so no pass repeats it.
 // ---------------------------------------------------------------------------
 
 inline ::gl::lane::vec3
@@ -554,9 +713,6 @@ pick(::gl::lane::f m, ::gl::lane::vec3 const& a, ::gl::lane::vec3 const& b) {
                           ::gl::lane::select(m, a.z, b.z));
 }
 
-
-
-
 template<typename T>
 class Fragment {
 public:
@@ -564,334 +720,245 @@ public:
   using f = ::gl::lane::f;
 
   UNIFORM(eye, vec3);
-  UNIFORM(lightCenter, vec3);
-  UNIFORM(lightRadiance, f);
-  UNIFORM(ambient, f);
-  UNIFORM(shadowOn, f);
-  UNIFORM(bounceOn, f);
-  UNIFORM(volume, ::gl::Texture3D);
-  UNIFORM(tracing, ::gl::Tracing);
-  UNIFORM(passMode, f);
-  UNIFORM(indirectMap, ::gl::Texture2D);
-  UNIFORM(glossyMap, ::gl::Texture2D);
-  UNIFORM(invTarget, vec2);
-  UNIFORM(voxelMin, ::gl::vec<3,T>);
-  UNIFORM(voxelInvSize, ::gl::vec<3,T>);
-  UNIFORM(giOn, T);
-  UNIFORM(glossyOn, T);
   VARYING(vPosition, vec3);
   VARYING(vNormal, vec3);
   VARYING(vMaterial, f);
 
   void
   main() {
-    vec3 p = vPosition;
-    vec3 i = normalize(p - eye);
     vec3 n = normalize(vNormal);
 
-    n = pick(gtf(dot(n, i), f(0.0f)), n * f(-1.0f), n);
+    // The normal turns toward the eye, as the reference turns it.
+    f away = gtf(dot(n, normalize(vPosition - eye)), f(0.0f));
+    n = pick(away, n * f(-1.0f), n);
 
-    f id = vMaterial;
-    f emitter = band(id, f(float(LIGHT) - 0.5f), f(float(LIGHT) + 0.5f));
+    gl_FragColor = vec4(n.x, n.y, n.z, vMaterial);
+  }
+};
 
-    // The reference shades one pixel at a time, so every cone runs for every
-    // lane. A trace that serves a whole 2 by 4 block would give the block one
-    // value, and on a nearly flat wall that value reads as a grid.
-    alignas(32) float px[::gl::lane::width], py[::gl::lane::width];
-    alignas(32) float pz[::gl::lane::width];
-    alignas(32) float nx[::gl::lane::width], ny[::gl::lane::width];
-    alignas(32) float nz[::gl::lane::width];
-    alignas(32) float ex[::gl::lane::width], ey[::gl::lane::width];
-    alignas(32) float ez[::gl::lane::width];
-    alignas(32) float cx[::gl::lane::width], cy[::gl::lane::width];
-    alignas(32) float cz[::gl::lane::width];
-    alignas(32) float mid[::gl::lane::width];
-    alignas(32) float blend[::gl::lane::width];
-    p.x.store(px);
-    p.y.store(py);
-    p.z.store(pz);
-    n.x.store(nx);
-    n.y.store(ny);
-    n.z.store(nz);
-    eye.x.store(ex);
-    eye.y.store(ey);
-    eye.z.store(ez);
-    lightCenter.x.store(cx);
-    lightCenter.y.store(cy);
-    lightCenter.z.store(cz);
-    id.store(mid);
+// ---------------------------------------------------------------------------
+// The cone passes. Each runs on a smaller grid. A pixel of that grid takes the
+// full size pixel under its centre from the g-buffer, so the surface point is
+// exact and the grid only coarsens the soft terms.
+// ---------------------------------------------------------------------------
 
-    // The indirect pass writes the shadow blend and the diffuse cones into a
-    // smaller target. The shade pass reads that target at full size, so the
-    // geometry, the direct light and their edges stay sharp.
-    if (passMode[0] > 0.5f && passMode[0] < 1.5f) {
-      for (int l=0; l<::gl::lane::width; ++l) {
-        blend[l] = 1.0f;
+template<typename T>
+struct IndirectShader {
+  COMPUTE_SHADER(IndirectShader, T, 64);
 
-        if (shadowOn[0] < 0.5f)
-          continue;
+  UNIFORM(camera, Camera);
+  UNIFORM(gridWidth, unsigned);
+  UNIFORM(gridHeight, unsigned);
+  UNIFORM(voxelMin, vec3);
+  UNIFORM(voxelInvSize, vec3);
+  UNIFORM(lightCenter, vec3);
+  UNIFORM(shadowOn, float);
+  UNIFORM(giOn, float);
+  UNIFORM(volume, ::gl::Texture3D);
+  BUFFER(gbuffer, float const*);
+  BUFFER(depth, float const*);
+  BUFFER(out, float*);
 
-        ::gl::vec3 gp(px[l], py[l], pz[l]);
-        ::gl::vec3 gn = ::gl::normalize(::gl::vec3(nx[l], ny[l], nz[l]));
-        ::gl::vec3 to_light = ::gl::vec3(cx[l], cy[l], cz[l]) - gp;
+  GROUP_MAIN() {
+    unsigned index = gl_GlobalInvocationID.x;
+
+    if (index >= gridWidth * gridHeight)
+      co_return;
+
+    unsigned i = index % gridWidth;
+    unsigned j = index / gridWidth;
+
+    Surface s = surface_at(gbuffer, depth, camera,
+                           upsample(i, gridWidth, camera.width),
+                           upsample(j, gridHeight, camera.height));
+
+    float blend = 1.0f;
+    vec3 gi(0.0f);
+
+    if (s.hit) {
+      if (shadowOn > 0.5f) {
+        vec3 to_light = lightCenter - s.p;
         float target = ::gl::length(to_light);
 
         if (target > 1e-6f)
-          blend[l] = trace_shadow(volume, gp, gn, to_light / target, target,
-                                  voxelMin, voxelInvSize);
+          blend = trace_shadow(volume, s.p, s.n, to_light / target, target,
+                               voxelMin, voxelInvSize);
       }
 
-      alignas(32) float gr[::gl::lane::width];
-      alignas(32) float gg[::gl::lane::width];
-      alignas(32) float gb[::gl::lane::width];
-
-      for (int l=0; l<::gl::lane::width; ++l) {
-        gr[l] = 0.0f;
-        gg[l] = 0.0f;
-        gb[l] = 0.0f;
-
-        if (giOn < 0.5f)
-          continue;
-
-        ::gl::vec3 q = trace_indirect(volume, ::gl::vec3(px[l], py[l], pz[l]),
-                                      ::gl::normalize(::gl::vec3(nx[l], ny[l], nz[l])),
-                                      voxelMin, voxelInvSize);
-        gr[l] = q.x;
-        gg[l] = q.y;
-        gb[l] = q.z;
-      }
-
-      gl_FragColor = vec4(::gl::lane::pack(gr), ::gl::lane::pack(gg),
-                          ::gl::lane::pack(gb), ::gl::lane::pack(blend));
-      return;
+      if (giOn > 0.5f)
+        gi = trace_indirect(volume, s.p, s.n, voxelMin, voxelInvSize);
     }
 
-    // The glossy pass writes the reflection and the refraction into a second
-    // small target. The dragon and the bunny reflect, the glass bends.
-    if (passMode[0] > 1.5f) {
-      alignas(32) float sr[::gl::lane::width], sg[::gl::lane::width];
-      alignas(32) float sb[::gl::lane::width];
+    float* dst = out + index * 4;
+    dst[0] = gi.x;
+    dst[1] = gi.y;
+    dst[2] = gi.z;
+    dst[3] = blend;
+  }
+};
 
-      for (int l=0; l<::gl::lane::width; ++l) {
-        sr[l] = 0.0f;
-        sg[l] = 0.0f;
-        sb[l] = 0.0f;
+template<typename T>
+struct GlossyShader {
+  COMPUTE_SHADER(GlossyShader, T, 64);
 
-        bool mirrored = mid[l] > float(DRAGON) - 0.5f
-                     && mid[l] < float(BUNNY) + 0.5f;
-        bool glass = mid[l] > float(GLASS_BUNNY) - 0.5f
-                  && mid[l] < float(GLASS_BUNNY) + 0.5f;
+  UNIFORM(camera, Camera);
+  UNIFORM(gridWidth, unsigned);
+  UNIFORM(gridHeight, unsigned);
+  UNIFORM(voxelMin, vec3);
+  UNIFORM(voxelInvSize, vec3);
+  UNIFORM(glossyOn, float);
+  UNIFORM(bounceOn, float);
+  UNIFORM(volume, ::gl::Texture3D);
+  UNIFORM(tracing, ::gl::Tracing);
+  BUFFER(gbuffer, float const*);
+  BUFFER(depth, float const*);
+  BUFFER(out, float*);
 
-        if (!(mirrored && glossyOn > 0.5f) && !(glass && bounceOn[0] > 0.5f))
-          continue;
+  GROUP_MAIN() {
+    unsigned index = gl_GlobalInvocationID.x;
 
-        ::gl::vec3 gp(px[l], py[l], pz[l]);
-        ::gl::vec3 gn = ::gl::normalize(::gl::vec3(nx[l], ny[l], nz[l]));
-        ::gl::vec3 wi = ::gl::normalize(gp - ::gl::vec3(ex[l], ey[l], ez[l]));
-        int material = int(mid[l] + 0.5f);
-        float diffusion = SPECULAR_DIFFUSION[material];
+    if (index >= gridWidth * gridHeight)
+      co_return;
 
-        ::gl::vec3 s;
+    unsigned i = index % gridWidth;
+    unsigned j = index / gridWidth;
 
-        if (glass) {
-          // The glass keeps the cone. A ray would skip the glass body, and the
-          // body carries the cyan that the reference picture shows.
-          s = trace_specular(volume, gp, gn, refract_dir(wi, gn), voxelMin,
-                             voxelInvSize, diffusion);
-        } else {
-          // The mirror direction of the surface, as the reference builds it
-          // from the mesh normal.
-          ::gl::vec3 refl = ::gl::normalize(wi - gn * (2.0f * ::gl::dot(wi, gn)));
+    Surface s = surface_at(gbuffer, depth, camera,
+                           upsample(i, gridWidth, camera.width),
+                           upsample(j, gridHeight, camera.height));
 
-          // The dragon is close to a mirror, so a ray gives a sharper
-          // reflection than the volume can. The bunny blurs its reflection,
-          // and only the cone reads that blur.
-          s = material == DRAGON
-            ? trace_reflection(tracing, volume, gp, refl, voxelMin,
-                               voxelInvSize, diffusion)
-            : trace_specular(volume, gp, gn, refl, voxelMin, voxelInvSize,
-                             diffusion);
-        }
+    bool mirrored = s.material >= unsigned(DRAGON)
+                 && s.material <= unsigned(BUNNY);
+    bool glass = s.material == unsigned(GLASS_BUNNY);
 
-        sr[l] = s.x;
-        sg[l] = s.y;
-        sb[l] = s.z;
+    vec3 result(0.0f);
+
+    if (s.hit && ((mirrored && glossyOn > 0.5f)
+               || (glass && bounceOn > 0.5f))) {
+      vec3 wi = ::gl::normalize(s.p - camera.eye);
+      float diffusion = SPECULAR_DIFFUSION[s.material];
+
+      if (glass) {
+        // The glass keeps the cone. A ray would skip the glass body, and the
+        // body carries the cyan that the reference picture shows.
+        result = trace_specular(volume, s.p, s.n, refract_dir(wi, s.n),
+                                voxelMin, voxelInvSize, diffusion);
+      } else {
+        // The mirror direction of the surface, as the reference builds it
+        // from the mesh normal.
+        vec3 refl = ::gl::normalize(wi - s.n * (2.0f * ::gl::dot(wi, s.n)));
+
+        // The dragon is close to a mirror, so a ray gives a sharper reflection
+        // than the volume can. The bunny blurs its reflection, and only the
+        // cone reads that blur.
+        result = s.material == unsigned(DRAGON)
+          ? trace_reflection(tracing, volume, s.p, refl, voxelMin,
+                             voxelInvSize, diffusion)
+          : trace_specular(volume, s.p, s.n, refl, voxelMin, voxelInvSize,
+                           diffusion);
       }
-
-      gl_FragColor = vec4(::gl::lane::pack(sr), ::gl::lane::pack(sg),
-                          ::gl::lane::pack(sb), f(1.0f));
-      return;
     }
 
-    // The shade pass runs at full size. It reads the two small targets with
-    // the pixel centre, so a neighbour pixel blends in and no block edge
-    // shows.
-    // The pixel centre over the full target size gives the place of the
-    // pixel in the picture. Both small targets share that place. The target
-    // stores the top row first, so the vertical coordinate flips.
-    vec2 uv = vec2(gl_FragCoord.x * invTarget.x,
-                   f(1.0f) - gl_FragCoord.y * invTarget.y);
-    vec4 indirect = ::gl::lane::texture_gl(indirectMap, uv);
-    vec4 glossy = ::gl::lane::texture_gl(glossyMap, uv);
+    float* dst = out + index * 4;
+    dst[0] = result.x;
+    dst[1] = result.y;
+    dst[2] = result.z;
+    dst[3] = 1.0f;
 
-    vec3 alb = albedo(id);
-    vec3 color = shade(indirect.w, p, n, id);
-    color = color + alb * vec3(indirect.x, indirect.y, indirect.z)
-                  * diffuse_reflectivity(id);
-
-    // The reflection takes the albedo as its specular colour. The glass tints
-    // its read half way from its own colour to white.
-    f one = f(1.0f);
-    vec3 tint = (alb + vec3(one, one, one)) * f(0.5f);
-    f glass = band(id, f(float(GLASS_BUNNY) - 0.5f),
-                   f(float(GLASS_BUNNY) + 0.5f));
-    vec3 spec = pick(glass, tint, alb * reflectivity(id));
-    color = color + spec * vec3(glossy.x, glossy.y, glossy.z);
-
-    color = pick(emitter, vec3(lightRadiance, lightRadiance, lightRadiance), color);
-
-    // Gamma only. The reference has no tone curve, so the walls keep their
-    // saturated colour.
-    f gamma = f(1.0f / 2.2f);
-    color = vec3(powf(max(color.x, f(0.0f)), gamma),
-                 powf(max(color.y, f(0.0f)), gamma),
-                 powf(max(color.z, f(0.0f)), gamma));
-
-    gl_FragColor = vec4(color, f(1.0f));
+    co_return;
   }
+};
 
-private:
-  static vec3
-  albedo(f id) {
-    vec3 c{ f(ALBEDO[WALL][0]), f(ALBEDO[WALL][1]), f(ALBEDO[WALL][2]) };
-    c = pick(band(id, f(float(RED_WALL) - 0.5f), f(float(RED_WALL) + 0.5f)),
-             vec3(f(ALBEDO[RED_WALL][0]), f(ALBEDO[RED_WALL][1]),
-                  f(ALBEDO[RED_WALL][2])), c);
-    c = pick(band(id, f(float(BLUE_WALL) - 0.5f), f(float(BLUE_WALL) + 0.5f)),
-             vec3(f(ALBEDO[BLUE_WALL][0]), f(ALBEDO[BLUE_WALL][1]),
-                  f(ALBEDO[BLUE_WALL][2])), c);
-    c = pick(band(id, f(float(DRAGON) - 0.5f), f(float(DRAGON) + 0.5f)),
-             vec3(f(ALBEDO[DRAGON][0]), f(ALBEDO[DRAGON][1]),
-                  f(ALBEDO[DRAGON][2])), c);
-    c = pick(band(id, f(float(BUNNY) - 0.5f), f(float(BUNNY) + 0.5f)),
-             vec3(f(ALBEDO[BUNNY][0]), f(ALBEDO[BUNNY][1]),
-                  f(ALBEDO[BUNNY][2])), c);
-    c = pick(band(id, f(float(GLASS_BUNNY) - 0.5f), f(float(GLASS_BUNNY) + 0.5f)),
-             vec3(f(ALBEDO[GLASS_BUNNY][0]), f(ALBEDO[GLASS_BUNNY][1]),
-                  f(ALBEDO[GLASS_BUNNY][2])), c);
-    c = pick(band(id, f(float(LIGHT) - 0.5f), f(float(LIGHT) + 0.5f)),
-             vec3(f(ALBEDO[LIGHT][0]), f(ALBEDO[LIGHT][1]),
-                  f(ALBEDO[LIGHT][2])), c);
-    return c;
+// ---------------------------------------------------------------------------
+// The last pass. It runs at full size. The geometry, the direct light and the
+// edges stay sharp; the two small grids only feed the soft terms.
+// ---------------------------------------------------------------------------
+
+template<typename T>
+struct ShadeShader {
+  COMPUTE_SHADER(ShadeShader, T, 64);
+
+  UNIFORM(camera, Camera);
+  UNIFORM(lightCenter, vec3);
+  UNIFORM(lightRadiance, float);
+  UNIFORM(ambient, float);
+  UNIFORM(indirectWidth, unsigned);
+  UNIFORM(indirectHeight, unsigned);
+  UNIFORM(glossyWidth, unsigned);
+  UNIFORM(glossyHeight, unsigned);
+  BUFFER(gbuffer, float const*);
+  BUFFER(depth, float const*);
+  BUFFER(indirectMap, float*);
+  BUFFER(glossyMap, float*);
+  BUFFER(color, unsigned char*);
+
+  GROUP_MAIN() {
+    // One invocation takes a run of pixels, so the dispatch of a full frame
+    // stays small.
+    const unsigned batch = 16u;
+    unsigned start = gl_GlobalInvocationID.x * batch;
+    unsigned end = ::std::min(start + batch, camera.width * camera.height);
+
+    for (unsigned index=start; index<end; ++index) {
+      unsigned i = index % camera.width;
+      unsigned j = index / camera.width;
+      unsigned char* dst = color + index * 4;
+
+      Surface s = surface_at(gbuffer, depth, camera, i, j);
+
+      if (!s.hit) {
+        dst[0] = CLEAR_B;
+        dst[1] = CLEAR_G;
+        dst[2] = CLEAR_R;
+        dst[3] = 0xFFu;
+        continue;
+      }
+
+      // The pixel centre over the full size gives the place of the pixel in
+      // both small grids. A neighbour then blends in, and no block edge shows.
+      float u = (float(i) + 0.5f) / float(camera.width);
+      float v = (float(j) + 0.5f) / float(camera.height);
+      vec4 indirect = sample(indirectMap, indirectWidth, indirectHeight, u, v);
+      vec4 glossy = sample(glossyMap, glossyWidth, glossyHeight, u, v);
+
+      unsigned id = s.material;
+      vec3 alb = albedo(id);
+      vec3 wi = ::gl::normalize(s.p - camera.eye);
+
+      float glint;
+      vec3 e = direct_light(s.p, s.n, wi, SPECULAR_DIFFUSION[id], indirect.w,
+                            refract_dir(wi, s.n), TRANSPARENCY[id],
+                            lightCenter, lightRadiance, glint);
+
+      float kd = DIFFUSE_REFLECTIVITY[id];
+      float sky = 0.65f + 0.35f * ::std::max(s.n.y, 0.0f);
+      vec3 color = alb * (e * kd + glint * REFLECTIVITY[id] + ambient * sky);
+      color = color + alb * (vec3(indirect.x, indirect.y, indirect.z) * kd);
+
+      // The reflection takes the albedo as its specular colour. The glass
+      // tints its read half way from its own colour to white.
+      vec3 tint = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
+      vec3 spec = id == unsigned(GLASS_BUNNY) ? tint : alb * REFLECTIVITY[id];
+      color = color + spec * vec3(glossy.x, glossy.y, glossy.z);
+
+      if (id == unsigned(LIGHT))
+        color = vec3(lightRadiance);
+
+      // Gamma only. The reference has no tone curve, so the walls keep their
+      // saturated colour.
+      float gamma = 1.0f / 2.2f;
+      float r = ::std::pow(::std::max(color.x, 0.0f), gamma);
+      float g = ::std::pow(::std::max(color.y, 0.0f), gamma);
+      float b = ::std::pow(::std::max(color.z, 0.0f), gamma);
+
+      dst[0] = ::gl::unorm8(b);
+      dst[1] = ::gl::unorm8(g);
+      dst[2] = ::gl::unorm8(r);
+      dst[3] = 0xFFu;
+    }
+
+    co_return;
   }
-
-  // How much of the specular cone replaces the diffuse shading.
-  static f
-  reflectivity(f id) {
-    f r = f(REFLECTIVITY[WALL]);
-    r = select(band(id, f(float(DRAGON) - 0.5f), f(float(DRAGON) + 0.5f)),
-               f(REFLECTIVITY[DRAGON]), r);
-    r = select(band(id, f(float(BUNNY) - 0.5f), f(float(BUNNY) + 0.5f)),
-               f(REFLECTIVITY[BUNNY]), r);
-    r = select(band(id, f(float(GLASS_BUNNY) - 0.5f),
-                   f(float(GLASS_BUNNY) + 0.5f)),
-               f(REFLECTIVITY[GLASS_BUNNY]), r);
-    return r;
-  }
-
-  // How much diffuse light the surface reflects. The metals reflect none.
-  static f
-  diffuse_reflectivity(f id) {
-    f k = f(DIFFUSE_REFLECTIVITY[WALL]);
-    k = select(band(id, f(float(DRAGON) - 0.5f), f(float(DRAGON) + 0.5f)),
-               f(DIFFUSE_REFLECTIVITY[DRAGON]), k);
-    k = select(band(id, f(float(BUNNY) - 0.5f), f(float(BUNNY) + 0.5f)),
-               f(DIFFUSE_REFLECTIVITY[BUNNY]), k);
-    k = select(band(id, f(float(GLASS_BUNNY) - 0.5f),
-                   f(float(GLASS_BUNNY) + 0.5f)),
-               f(DIFFUSE_REFLECTIVITY[GLASS_BUNNY]), k);
-    return k;
-  }
-
-  // Blur of the voxel specular reflection.
-  static f
-  diffusion(f id) {
-    f d = f(SPECULAR_DIFFUSION[WALL]);
-    d = select(band(id, f(float(DRAGON) - 0.5f), f(float(DRAGON) + 0.5f)),
-               f(SPECULAR_DIFFUSION[DRAGON]), d);
-    d = select(band(id, f(float(BUNNY) - 0.5f), f(float(BUNNY) + 0.5f)),
-               f(SPECULAR_DIFFUSION[BUNNY]), d);
-    d = select(band(id, f(float(GLASS_BUNNY) - 0.5f),
-                   f(float(GLASS_BUNNY) + 0.5f)),
-               f(SPECULAR_DIFFUSION[GLASS_BUNNY]), d);
-    return d;
-  }
-
-  static f
-  band(f id, f lo, f hi) {
-    return select(gtf(id, lo), ltf(id, hi), f(0.0f));
-  }
-
-  // Direct light from the lamp. `blend` is the soft shadow from the volume. A
-  // zero blend removes the light, a one blend keeps all of it. `refracted` is
-  // the direction that the light takes through a transparent surface, and
-  // `transparency` is its weight.
-  f
-  direct(vec3 p, vec3 n, vec3 v, f spread, f blend, vec3 refracted,
-         f transparency, f& glint) {
-    vec3 d = lightCenter - p;
-    f distance = sqrt(dot(d, d));
-    vec3 l = d / distance;
-
-    f cos_surface = max(dot(n, l), f(0.0f));
-    f falloff = distance * f(1.1f);
-    f attenuation = f(1.0f) / (f(1.0f) + falloff * falloff);
-
-    // The reference scales the whole direct sum by this factor.
-    f light = lightRadiance * attenuation * f(0.96f);
-
-    // Perfect reflection model, as in the reference. Transparent surfaces also
-    // carry the light that they bend, so a glass body lights up like a lens.
-    vec3 reflected = normalize(v - n * (f(2.0f) * dot(v, n)));
-    f phong = f(1.0f) / (f(1.0f) + f(0.25f) * spread);
-    f angle = max(dot(reflected, l), f(0.0f));
-    f bent = transparency * max(dot(refracted, l), f(0.0f));
-    glint = f(4.0f) * light * powf(min(blend, max(angle, bent)),
-                                    phong * f(65.0f));
-
-    return light * min(blend, cos_surface) * (f(1.0f) - transparency);
-  }
-
-  // The weight of the see-through path of a material.
-  static f
-  transparency(f id) {
-    f t = f(TRANSPARENCY[WALL]);
-    t = select(band(id, f(float(GLASS_BUNNY) - 0.5f),
-                   f(float(GLASS_BUNNY) + 0.5f)),
-               f(TRANSPARENCY[GLASS_BUNNY]), t);
-    return t;
-  }
-
-  // The direction that a view ray takes inside a transparent surface.
-  static vec3
-  refraction(vec3 v, vec3 n) {
-    f eta = f(1.0f / 1.4f);
-    f cos_i = max(-dot(v, n), f(0.0f));
-    f k = f(1.0f) - eta * eta * (f(1.0f) - cos_i * cos_i);
-    return normalize(v * eta + n * (eta * cos_i - sqrt(max(k, f(0.0f)))));
-  }
-
-  vec3
-  shade(f blend, vec3 p, vec3 n, f id) {
-    f glint;
-    vec3 v = normalize(p - eye);
-    f e = direct(p, n, v, diffusion(id), blend, refraction(v, n),
-                 transparency(id), glint);
-    f sky = f(0.65f) + f(0.35f) * max(n.y, f(0.0f));
-    return albedo(id) * (e * diffuse_reflectivity(id)
-                         + glint * reflectivity(id) + ambient * sky);
-  }
-
 };
 
 using Program = ::gl::RenderProgram<T, Task, Mesh, Fragment>;
@@ -926,6 +993,7 @@ struct Renderer::Impl {
   std::vector<float> materials;
   std::size_t triangles = 0;
 
+  // The geometry pass.
   ::std::unique_ptr<Program> program;
 
   // The BVH of the same triangles that the rasterizer draws. The reflection
@@ -939,6 +1007,10 @@ struct Renderer::Impl {
   ::gl::ComputeProgram<T, InjectShader> inject;
   ::gl::ComputeProgram<T, MipShader> mip;
 
+  ::gl::ComputeProgram<T, IndirectShader> indirect_pass;
+  ::gl::ComputeProgram<T, GlossyShader> glossy_pass;
+  ::gl::ComputeProgram<T, ShadeShader> shade_pass;
+
   unsigned triangle_count = 0;
   unsigned voxel_count = 0;
 
@@ -951,17 +1023,19 @@ struct Renderer::Impl {
 
   // Uniform storage. Pointers handed to the programs must stay valid.
   ::gl::lane::vec3 eye;
-  ::gl::lane::vec3 light_center;
-  ::gl::lane::f light_radiance;
-  ::gl::lane::f ambient;
   ::gl::lane::f shadow_on;
-  ::gl::lane::f bounce_on;
+  Camera camera;
   vec3 voxel_lo;
   vec3 voxel_inv;
-  float gi_on = 1.0f;
-  float glossy_on = 0.0f;
   vec3 light_center_plain;
   float light_radiance_plain = 1.0f;
+  float ambient_plain = 0.0f;
+  float shadow_on_plain = 1.0f;
+  float bounce_on_plain = 1.0f;
+  float gi_on_plain = 1.0f;
+  float glossy_on_plain = 1.0f;
+  unsigned indirect_w = 1, indirect_h = 1;
+  unsigned glossy_w = 1, glossy_h = 1;
 
   ::gl::Context context;
   ::gl::PipelineState state;
@@ -983,15 +1057,19 @@ struct Renderer::Impl {
   // A still camera and a still scene give the same frame again. The renderer
   // keeps the last result and copies it back, so a still view costs one copy
   // instead of a full trace. `cache_enabled` stays off for timing runs.
-  // A drag renders fewer pixels and scales the frame up. The window keeps the
-  // full size, so the camera stays easy to steer.
+  // A drag traces the two grids at a coarser size. The window keeps the full
+  // size, so the camera stays easy to steer.
   int indirect_scale = 1;
   int glossy_scale = 1;
-  ::std::vector<unsigned char> low_pixels;
+  ::std::vector<float> gbuffer;
   ::std::vector<float> indirect;
   ::std::vector<float> reflected;
-  ::gl::Texture2D indirect_map;
-  ::gl::Texture2D glossy_map;
+
+  float const *gbuffer_ptr = nullptr;
+  float const *depth_ptr = nullptr;
+  float *indirect_ptr = nullptr;
+  float *reflected_ptr = nullptr;
+  unsigned char *color_ptr = nullptr;
 
   bool cache_enabled = false;
   bool cache_valid = false;
@@ -1071,16 +1149,10 @@ Renderer::Impl::build() {
   ::gl::vec3 center = bounds_center(meshes[LIGHT]);
   // The reference point light hangs below the emissive quad.
   center.y -= 0.38f;
-  light_center = ::gl::lane::vec3(center.x, center.y, center.z);
   light_center_plain = center;
   // The light strength is one. The volume stores 8-bit channels, and the lamp
   // voxel is white. A larger value would clip the floor below the lamp.
-  light_radiance = ::gl::lane::f(1.0f);
   light_radiance_plain = 1.0f;
-
-  ambient = ::gl::lane::f(0.12f);
-  shadow_on = ::gl::lane::f(1.0f);
-  bounce_on = ::gl::lane::f(1.0f);
 
   voxel_lo = volume.lo;
   voxel_inv = volume.inv_size;
@@ -1099,23 +1171,43 @@ Renderer::Impl::build() {
   tracing = builder.tracing();
 
   program = ::std::make_unique<Program>(triangles, 1);
-  program->uniform.set("lightCenter", &light_center);
-  program->uniform.set("lightRadiance", &light_radiance);
-  program->uniform.set("ambient", &ambient);
-  program->uniform.set("shadowOn", &shadow_on);
-  program->uniform.set("bounceOn", &bounce_on);
   program->uniform.set("eye", &eye);
-  program->uniform.set("volume", &volume.texture);
-  program->uniform.set("tracing", &tracing);
-  program->uniform.set("voxelMin", &voxel_lo);
-  program->uniform.set("voxelInvSize", &voxel_inv);
-  program->uniform.set("giOn", &gi_on);
-  program->uniform.set("glossyOn", &glossy_on);
   program->mesh_attribute.set("position", positions.data());
   program->mesh_attribute.set("normal", normals.data());
   program->mesh_attribute.set("materialId", materials.data());
 
   state.cull = ::gl::Cull::None;
+
+  // The cone passes share the volume and the grid sizes. The pointers to the
+  // frame data join them in render().
+  indirect_pass.uniform.set("camera", &camera);
+  indirect_pass.uniform.set("gridWidth", &indirect_w);
+  indirect_pass.uniform.set("gridHeight", &indirect_h);
+  indirect_pass.uniform.set("voxelMin", &voxel_lo);
+  indirect_pass.uniform.set("voxelInvSize", &voxel_inv);
+  indirect_pass.uniform.set("lightCenter", &light_center_plain);
+  indirect_pass.uniform.set("shadowOn", &shadow_on_plain);
+  indirect_pass.uniform.set("giOn", &gi_on_plain);
+  indirect_pass.uniform.set("volume", &volume.texture);
+
+  glossy_pass.uniform.set("camera", &camera);
+  glossy_pass.uniform.set("gridWidth", &glossy_w);
+  glossy_pass.uniform.set("gridHeight", &glossy_h);
+  glossy_pass.uniform.set("voxelMin", &voxel_lo);
+  glossy_pass.uniform.set("voxelInvSize", &voxel_inv);
+  glossy_pass.uniform.set("glossyOn", &glossy_on_plain);
+  glossy_pass.uniform.set("bounceOn", &bounce_on_plain);
+  glossy_pass.uniform.set("tracing", &tracing);
+  glossy_pass.uniform.set("volume", &volume.texture);
+
+  shade_pass.uniform.set("camera", &camera);
+  shade_pass.uniform.set("lightCenter", &light_center_plain);
+  shade_pass.uniform.set("lightRadiance", &light_radiance_plain);
+  shade_pass.uniform.set("ambient", &ambient_plain);
+  shade_pass.uniform.set("indirectWidth", &indirect_w);
+  shade_pass.uniform.set("indirectHeight", &indirect_h);
+  shade_pass.uniform.set("glossyWidth", &glossy_w);
+  shade_pass.uniform.set("glossyHeight", &glossy_h);
 
   build_volume();
 }
@@ -1191,14 +1283,31 @@ Renderer::Impl::build_volume() {
 void
 Renderer::Impl::update_uniforms() {
   float const cp = ::std::cos(pitch);
-  eye = ::gl::lane::vec3(target.x + distance * cp * ::std::sin(yaw),
-                         target.y + distance * ::std::sin(pitch),
-                         target.z + distance * cp * ::std::cos(yaw));
+  ::gl::vec3 p(target.x + distance * cp * ::std::sin(yaw),
+               target.y + distance * ::std::sin(pitch),
+               target.z + distance * cp * ::std::cos(yaw));
+
+  ::gl::vec3 forward = ::gl::normalize(target - p);
+  ::gl::vec3 right = ::gl::normalize(
+    ::gl::cross(forward, ::gl::vec3(0.0f, 1.0f, 0.0f)));
+
+  eye = ::gl::lane::vec3(p.x, p.y, p.z);
+
+  camera.eye = p;
+  camera.right = right;
+  camera.up = ::gl::cross(right, forward);
+  camera.forward = forward;
+  camera.tan_half = ::std::tan(::gl::radians(T(70.0f)) * 0.5f);
+  camera.aspect = float(width) / float(height);
+  camera.width = unsigned(width);
+  camera.height = unsigned(height);
+
   shadow_on = ::gl::lane::f(shadows ? 1.0f : 0.0f);
-  bounce_on = ::gl::lane::f(bounce ? 1.0f : 0.0f);
-  gi_on = gi ? 1.0f : 0.0f;
-  glossy_on = glossy ? 1.0f : 0.0f;
-  ambient = ::gl::lane::f(gi ? 0.0f : 0.50f);
+  shadow_on_plain = shadows ? 1.0f : 0.0f;
+  bounce_on_plain = bounce ? 1.0f : 0.0f;
+  gi_on_plain = gi ? 1.0f : 0.0f;
+  glossy_on_plain = glossy ? 1.0f : 0.0f;
+  ambient_plain = gi ? 0.0f : 0.50f;
 }
 
 Renderer::Renderer(std::string asset_dir, int width, int height, unsigned voxel_dim)
@@ -1229,10 +1338,11 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
   auto const size = ::std::size_t(im.width) * im.height * 4;
   int const iscale = ::std::max(1, im.indirect_scale);
   int const gscale = ::std::max(1, im.glossy_scale);
-  int const ind_w = ::std::max(1, im.width / iscale);
-  int const ind_h = ::std::max(1, im.height / iscale);
-  int const glo_w = ::std::max(1, im.width / gscale);
-  int const glo_h = ::std::max(1, im.height / gscale);
+  im.indirect_w = unsigned(::std::max(1, im.width / iscale));
+  im.indirect_h = unsigned(::std::max(1, im.height / iscale));
+  im.glossy_w = unsigned(::std::max(1, im.width / gscale));
+  im.glossy_h = unsigned(::std::max(1, im.height / gscale));
+
   ::gl::vec3 eye_now(im.eye.x[0], im.eye.y[0], im.eye.z[0]);
 
   if (im.cache_enabled && im.cache_valid
@@ -1250,65 +1360,75 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
     return;
   }
 
-  // The two small targets have their own size. The shadow and the diffuse
-  // cones blur a lot, so they take the coarser grid. The reflection keeps
-  // more detail, so a mirror stays a mirror.
-  ::std::size_t const ind_count = ::std::size_t(ind_w) * ind_h;
-  ::std::size_t const glo_count = ::std::size_t(glo_w) * glo_h;
-  ::std::size_t const low_count = ::std::max(ind_count, glo_count);
+  std::size_t const pixels = ::std::size_t(im.width) * im.height;
+  std::size_t const ind_count = std::size_t(im.indirect_w) * im.indirect_h;
+  std::size_t const glo_count = std::size_t(im.glossy_w) * im.glossy_h;
 
-  im.low_pixels.resize(low_count * 4);
+  im.gbuffer.resize(pixels * 4);
   im.indirect.resize(ind_count * 4);
   im.reflected.resize(glo_count * 4);
 
-  auto low = reinterpret_cast<unsigned char (*)[4]>(im.low_pixels.data());
-  auto indirect = reinterpret_cast<float (*)[4]>(im.indirect.data());
-  auto reflect = reinterpret_cast<float (*)[4]>(im.reflected.data());
+  // The draw writes only the covered g-buffer texels, so clear it first. The
+  // coarse maps come from passes that write every texel.
+  ::std::fill_n(im.gbuffer.data(), pixels * 4, 0.0f);
 
-  ::std::fill_n(&low[0][0], low_count * 4, 0xFF141210u);
-  ::std::fill_n(&indirect[0][0], ind_count * 4, 0.0f);
-  ::std::fill_n(&reflect[0][0], glo_count * 4, 0.0f);
-
-  im.indirect_map = ::gl::Texture2D(im.indirect.data(), ::std::size_t(ind_w),
-                                    ::std::size_t(ind_h),
-                                    ::gl::TextureFormat::RGBA32F);
-  im.glossy_map = ::gl::Texture2D(im.reflected.data(), ::std::size_t(glo_w),
-                                  ::std::size_t(glo_h),
-                                  ::gl::TextureFormat::RGBA32F);
-
-  vec3 eye(im.eye.x[0], im.eye.y[0], im.eye.z[0]);
-  mat4 view = ::gl::lookAt(eye, im.target, vec3(0.0f, 1.0f, 0.0f));
+  mat4 view = ::gl::lookAt(im.camera.eye, im.target, vec3(0.0f, 1.0f, 0.0f));
   mat4 projection = ::gl::perspective(::gl::radians(T(70.0f)),
                                       T(im.width) / T(im.height), T(0.05f),
                                       T(100.0f));
   mat4 mvp = projection * view;
   im.program->uniform.set("mvp", &mvp);
 
-  ::gl::lane::vec2 inv_target(::gl::lane::f(1.0f / float(im.width)),
-                              ::gl::lane::f(1.0f / float(im.height)));
-  im.program->uniform.set("invTarget", &inv_target);
-  im.program->uniform.set("indirectMap", &im.indirect_map);
-  im.program->uniform.set("glossyMap", &im.glossy_map);
+  auto const gbuffer = reinterpret_cast<float (*)[4]>(im.gbuffer.data());
+  auto const indirect = reinterpret_cast<float (*)[4]>(im.indirect.data());
+  auto const reflected = reinterpret_cast<float (*)[4]>(im.reflected.data());
 
-  ::gl::lane::f pass(1.0f);
-  im.program->uniform.set("passMode", &pass);
+  im.gbuffer_ptr = im.gbuffer.data();
+  im.indirect_ptr = im.indirect.data();
+  im.reflected_ptr = im.reflected.data();
+  im.color_ptr = &bgra[0][0];
 
-  im.context.set_target(std::size_t(ind_w), std::size_t(ind_h), low, indirect);
+  // One raster of the scene. It writes the normal and the material, and the
+  // depth of the same draw holds the surface point of every pixel.
+  auto const raster_start = ::std::chrono::steady_clock::now();
+  im.context.set_target(std::size_t(im.width), std::size_t(im.height), nullptr,
+                        gbuffer);
+  im.depth_ptr = im.context.depth.data();
   im.context.clear_depth();
   im.context.draw(*im.program, im.triangles, im.state);
+  auto const raster_end = ::std::chrono::steady_clock::now();
 
-  pass = ::gl::lane::f(2.0f);
-  im.context.set_target(std::size_t(glo_w), std::size_t(glo_h), low, reflect);
-  im.context.clear_depth();
-  im.context.draw(*im.program, im.triangles, im.state);
+  im.indirect_pass.buffer.set("gbuffer", &im.gbuffer_ptr);
+  im.indirect_pass.buffer.set("depth", &im.depth_ptr);
+  im.indirect_pass.buffer.set("out", &im.indirect_ptr);
+  im.context.dispatch(im.indirect_pass,
+                      unsigned((ind_count + 63) / 64));
+  auto const indirect_end = ::std::chrono::steady_clock::now();
 
-  pass = ::gl::lane::f(0.0f);
-  im.context.set_target(std::size_t(im.width), std::size_t(im.height), bgra,
-                        nullptr);
-  ::std::fill_n(&bgra[0][0], ::std::size_t(im.width) * im.height * 4,
-                0xFF141210u);
-  im.context.clear_depth();
-  im.context.draw(*im.program, im.triangles, im.state);
+  im.glossy_pass.buffer.set("gbuffer", &im.gbuffer_ptr);
+  im.glossy_pass.buffer.set("depth", &im.depth_ptr);
+  im.glossy_pass.buffer.set("out", &im.reflected_ptr);
+  im.context.dispatch(im.glossy_pass,
+                      unsigned((glo_count + 63) / 64));
+  auto const glossy_end = ::std::chrono::steady_clock::now();
+
+  im.shade_pass.buffer.set("gbuffer", &im.gbuffer_ptr);
+  im.shade_pass.buffer.set("depth", &im.depth_ptr);
+  im.shade_pass.buffer.set("indirectMap", &im.indirect_ptr);
+  im.shade_pass.buffer.set("glossyMap", &im.reflected_ptr);
+  im.shade_pass.buffer.set("color", &im.color_ptr);
+  im.context.dispatch(im.shade_pass, unsigned((pixels / 16u + 63) / 64));
+  auto const end = ::std::chrono::steady_clock::now();
+
+  auto ms = [](::std::chrono::steady_clock::time_point a,
+               ::std::chrono::steady_clock::time_point b) {
+    return ::std::chrono::duration<double, ::std::milli>(b - a).count();
+  };
+
+  im.stats.raster_ms = ms(raster_start, raster_end);
+  im.stats.indirect_ms = ms(raster_end, indirect_end);
+  im.stats.glossy_ms = ms(indirect_end, glossy_end);
+  im.stats.shade_ms = ms(glossy_end, end);
 
   if (im.cache_enabled) {
     im.cache.assign(reinterpret_cast<unsigned char *>(bgra),
@@ -1324,9 +1444,8 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
     im.cache_valid = true;
   }
 
-  auto const end = ::std::chrono::steady_clock::now();
   im.stats.frame_ms =
-    ::std::chrono::duration<double, std::milli>(end - start).count();
+    ::std::chrono::duration<double, ::std::milli>(end - start).count();
   im.stats.cached = false;
 }
 
