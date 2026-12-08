@@ -15,17 +15,16 @@
 // ComputeProgram then validate the interfaces and expose typed bindings.
 // Shaders run with a struct of the same name; the task stage runs once per
 // task workgroup, the mesh stage once per mesh workgroup, the fragment stage
-// once per 2x2 quad and the compute stage once per invocation. Compute local
-// invocations share a thread team.
+// once per fragment block and the compute stage once per invocation.
 
 #include <new>
+#include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <coroutine>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
-#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -48,11 +47,8 @@ namespace gl {
       unsigned task;
     };
 
-    // Workgroup execution. One shader invocation is one coroutine. A large
-    // workgroup submits every invocation to the job system, and a small
-    // graphics workgroup runs its invocations on the calling worker. A barrier
-    // suspends the invocation. The last arrival releases the whole phase, and
-    // no worker blocks.
+    // Coroutine frames are private to their workgroup. Only the frame
+    // allocator uses thread-local state.
     struct CoroutineArena {
       // A block never moves once allocated. A coroutine frame stays valid
       // while the arena adds blocks for later frames.
@@ -92,20 +88,12 @@ namespace gl {
       (sizeof(FrameHeader) + alignof(::std::max_align_t) - 1) &
       ~(alignof(::std::max_align_t) - 1);
 
-    struct WorkgroupState;
-    struct Invocation;
     struct WorkgroupTask;
 
-    inline void resume_invocation(void *p);
-    inline void resume_later(Invocation *invocation);
-
     struct WorkgroupPromise {
-      WorkgroupState *workgroup = nullptr;
-      Invocation *invocation = nullptr;
-
       WorkgroupTask get_return_object();
       ::std::suspend_always initial_suspend() noexcept { return {}; }
-      ::std::suspend_always final_suspend() noexcept;
+      ::std::suspend_always final_suspend() noexcept { return {}; }
       void return_void() noexcept {}
       void unhandled_exception() noexcept { ::std::abort(); }
 
@@ -144,195 +132,7 @@ namespace gl {
       return { ::std::coroutine_handle<WorkgroupPromise>::from_promise(*this) };
     }
 
-    struct Invocation {
-      enum : int { created, running, suspended, finished };
-      enum : int { idle, resuming, pending };
-
-      WorkgroupState *workgroup = nullptr;
-      ::std::coroutine_handle<WorkgroupPromise> handle;
-      ::std::atomic<int> state {created};
-      ::std::atomic<int> gate {idle};
-    };
-
-    struct WorkgroupState {
-      JobSystem *scheduler;
-      ::std::size_t local_size;
-      ::std::atomic<::std::size_t> remaining;
-      ::std::atomic<::std::size_t> outstanding {0};
-      ::std::size_t arrived = 0;
-      bool serial = false;
-      ::std::mutex barrier_mutex;
-      ::std::vector<Invocation *> waiters;
-      ::std::vector<Invocation> invocations;
-      CoroutineArena arena;
-
-      WorkgroupState(JobSystem& system, ::std::size_t count)
-        : scheduler(&system), local_size(count), remaining(count),
-          invocations(count) {
-      }
-
-      void
-      finish() {
-        remaining.fetch_sub(1, ::std::memory_order_acq_rel);
-      }
-
-      // The invocation is already suspended when this call runs. The last
-      // waiter releases the whole phase, so no worker blocks.
-      void
-      suspend_waiter(Invocation *invocation) {
-        if (serial) {
-          waiters.push_back(invocation);
-
-          if (++arrived == local_size)
-            arrived = 0;
-
-          return;
-        }
-
-        ::std::unique_lock lock(barrier_mutex);
-        waiters.push_back(invocation);
-
-        if (++arrived < local_size)
-          return;
-
-        arrived = 0;
-
-        for (Invocation *ready_invocation : waiters)
-          resume_later(ready_invocation);
-
-        waiters.clear();
-      }
-    };
-
-    inline ::std::suspend_always
-    WorkgroupPromise::final_suspend() noexcept {
-      invocation->state.store(Invocation::finished, ::std::memory_order_release);
-      workgroup->finish();
-      return {};
-    }
-
-    inline void
-    submit_invocation(Invocation *invocation) {
-      invocation->workgroup->outstanding.fetch_add(
-        1, ::std::memory_order_relaxed);
-      invocation->workgroup->scheduler->submit(
-        { &resume_invocation, invocation });
-    }
-
-    // A barrier releases an invocation only when the previous resume call for
-    // it has returned. If a resume is in progress, record a pending resume and
-    // let that call submit it before it exits.
-    inline void
-    resume_later(Invocation *invocation) {
-      if (invocation->gate.exchange(Invocation::pending,
-                                    ::std::memory_order_acq_rel) ==
-          Invocation::idle)
-        submit_invocation(invocation);
-    }
-
-    inline void
-    resume_invocation(void *p) {
-      Invocation& invocation = *static_cast<Invocation *>(p);
-
-      int gate = invocation.gate.exchange(Invocation::resuming,
-                                          ::std::memory_order_acq_rel);
-
-      if (gate == Invocation::resuming) {
-        invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
-        return;
-      }
-
-      int state = invocation.state.load(::std::memory_order_acquire);
-
-      if (state == Invocation::finished ||
-          !invocation.state.compare_exchange_strong(
-            state, Invocation::running, ::std::memory_order_acq_rel,
-            ::std::memory_order_acquire)) {
-        invocation.gate.store(Invocation::idle, ::std::memory_order_release);
-        invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
-        return;
-      }
-
-      invocation.handle.resume();
-
-      if (invocation.gate.exchange(Invocation::idle,
-                                   ::std::memory_order_acq_rel) ==
-          Invocation::pending)
-        submit_invocation(&invocation);
-
-      invocation.workgroup->outstanding.fetch_sub(1, ::std::memory_order_acq_rel);
-    }
-
-    // A barrier suspends the invocation before it registers as a waiter. The
-    // handoff coroutine runs after that suspension, so the last registration
-    // never resumes a coroutine that is still inside await_suspend.
-    struct Handoff {
-      struct promise_type;
-      using handle_type = ::std::coroutine_handle<promise_type>;
-
-      struct promise_type {
-        Handoff get_return_object();
-        ::std::suspend_always initial_suspend() noexcept { return {}; }
-        ::std::suspend_always final_suspend() noexcept { return {}; }
-        void return_void() noexcept {}
-        void unhandled_exception() noexcept { ::std::abort(); }
-      };
-
-      handle_type handle;
-
-      Handoff(handle_type h) : handle(h) {}
-
-      ~Handoff() {
-        if (handle)
-          handle.destroy();
-      }
-
-      Handoff(Handoff const&) = delete;
-      Handoff& operator=(Handoff const&) = delete;
-      Handoff(Handoff&&) = delete;
-      Handoff& operator=(Handoff&&) = delete;
-    };
-
-    inline Handoff
-    Handoff::promise_type::get_return_object() {
-      return { handle_type::from_promise(*this) };
-    }
-
-    inline thread_local Invocation *pending_waiter = nullptr;
-
-    inline Handoff
-    handoff_coroutine() {
-      for (;;) {
-        if (Invocation *invocation = pending_waiter) {
-          pending_waiter = nullptr;
-          invocation->workgroup->suspend_waiter(invocation);
-        }
-
-        co_await ::std::suspend_always {};
-      }
-    }
-
-    inline ::std::coroutine_handle<>
-    handoff() {
-      thread_local Handoff coroutine = handoff_coroutine();
-      return coroutine.handle;
-    }
-
-    struct BarrierAwaiter {
-      bool await_ready() const noexcept { return false; }
-
-      ::std::coroutine_handle<>
-      await_suspend(::std::coroutine_handle<WorkgroupPromise> h) const noexcept {
-        Invocation *invocation = h.promise().invocation;
-        invocation->state.store(Invocation::suspended,
-                                ::std::memory_order_release);
-
-        pending_waiter = invocation;
-        return handoff();
-      }
-
-      void await_resume() const noexcept {}
-    };
+    using BarrierAwaiter = ::std::suspend_always;
   }
 
   template<typename T, typename U>
@@ -851,82 +651,50 @@ namespace gl {
       (f(M()),...);
     }
 
-    // Run one workgroup. A plain stage runs its body once. A workgroup stage
-    // runs one coroutine per local invocation. A barrier suspends the
-    // invocation. Small graphics workgroups finish on the calling worker, so
-    // thousands of workgroups keep every core busy without a task per
-    // invocation. Large workgroups submit each invocation to the pool.
+    // A phase ends once all invocations have finished or reached a barrier.
+    // Each resume returns before any invocation starts the next phase.
     template<bool Group, bool SmallSerial, typename Stage>
-    inline
-    void
-    run_workgroup(Stage *stages, size_t count) {
+    inline void
+    run_workgroup(Stage *stages, size_t count, bool prefer_serial = false) {
       if constexpr (!Group) {
         stages[0].main();
       } else {
-        JobSystem& system = job_system();
-        detail::WorkgroupState state(system, count);
-
-        detail::CoroutineArena *previous_arena = detail::active_arena;
-        detail::active_arena = &state.arena;
-
-        for (size_t j=0; j<count; ++j) {
-          auto task = stages[j].main();
-          auto handle = task.handle;
-
-          handle.promise().workgroup = &state;
-          handle.promise().invocation = &state.invocations[j];
-
-          state.invocations[j].workgroup = &state;
-          state.invocations[j].handle = handle;
-        }
-
-        detail::active_arena = previous_arena;
-
-        bool serial = false;
-        if constexpr (SmallSerial)
-          serial = count <= 8;
-
-        if (serial) {
-          state.serial = true;
-
-          ::std::vector<detail::Invocation *> ready;
-          ready.reserve(count);
-
-          for (auto &invocation : state.invocations)
-            ready.push_back(&invocation);
-
-          while (state.remaining.load(::std::memory_order_acquire) != 0) {
-            for (detail::Invocation *invocation : ready) {
-              invocation->state.store(detail::Invocation::running,
-                                      ::std::memory_order_relaxed);
-              invocation->handle.resume();
-            }
-
-            if (state.remaining.load(::std::memory_order_acquire) == 0)
-              break;
-
-            ready.clear();
-            ready.swap(state.waiters);
-
-            if (ready.empty())
-              break;
+        using Handle = ::std::coroutine_handle<detail::WorkgroupPromise>;
+        struct Frames {
+          detail::CoroutineArena arena;
+          ::std::vector<Handle> handles;
+          ~Frames() {
+            for (Handle h : handles)
+              h.destroy();
           }
-        } else {
-          for (size_t j=0; j<count; ++j)
-            detail::submit_invocation(&state.invocations[j]);
+        } frames;
+        frames.handles.reserve(count);
 
-          system.wait_until([&state] {
-            return state.remaining.load(::std::memory_order_acquire) == 0 &&
-                   state.outstanding.load(::std::memory_order_acquire) == 0;
-          });
+        auto *previous = detail::active_arena;
+        detail::active_arena = &frames.arena;
+        try {
+          for (size_t i=0; i<count; ++i)
+            frames.handles.push_back(stages[i].main().handle);
+        } catch (...) {
+          detail::active_arena = previous;
+          throw;
         }
+        detail::active_arena = previous;
 
-        for (auto &invocation : state.invocations) {
-          if (invocation.handle) {
-            invocation.handle.destroy();
-            invocation.handle = {};
+        bool serial = prefer_serial || (SmallSerial && count <= 8);
+        auto resume = [&](size_t i) {
+          Handle h = frames.handles[i];
+          if (!h.done())
+            h.resume();
+        };
+        do {
+          if (serial) {
+            for (size_t i=0; i<count; ++i)
+              resume(i);
+          } else {
+            job_system().parallel_for(count, resume, 1);
           }
-        }
+        } while (::std::ranges::any_of(frames.handles, [](Handle h) { return !h.done(); }));
       }
     }
 
@@ -1344,7 +1112,12 @@ namespace gl {
 
       void
       run(Shader *shaders, size_t count) const {
-        ::gl::shader::run_workgroup<true, false>(shaders, count);
+        run(shaders, count, false);
+      }
+
+      void
+      run(Shader *shaders, size_t count, bool prefer_serial) const {
+        ::gl::shader::run_workgroup<true, false>(shaders, count, prefer_serial);
       }
     };
   }

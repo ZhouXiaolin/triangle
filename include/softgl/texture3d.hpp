@@ -14,7 +14,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <vector>
 
 #include "lane.hpp"
 #include "math.hpp"
@@ -50,252 +53,233 @@ mip_level_count3d(::std::size_t width, ::std::size_t height,
   return levels;
 }
 
-namespace detail {
-namespace texture3d {
+namespace detail::texture3d {
 
-// Reads one texel into four floats. The format decides the conversion.
-inline
-void
-fetch_texel(TextureFormat format, void const *data, ::std::size_t width,
-            ::std::size_t height, ::std::size_t x, ::std::size_t y,
-            ::std::size_t z, float *dst) {
-  ::std::size_t index = (z * height + y) * width + x;
+struct Axis {
+  ::std::size_t lo, hi;
+  float weight;
+};
 
-  if (format == TextureFormat::RGBA32F) {
-    float const *p = static_cast<float const *>(data) + index * 4;
-    for (int k=0; k<4; ++k)
-      dst[k] = p[k];
-    return;
-  }
-
-  unsigned char const *p = static_cast<unsigned char const *>(data) + index * 4;
-
-  if (format == TextureFormat::RGBA8_sRGB) {
-    ::std::array<float, 256> const& lut = ::gl::detail::srgb_lut();
-    dst[0] = lut[p[0]];
-    dst[1] = lut[p[1]];
-    dst[2] = lut[p[2]];
-    dst[3] = float(p[3]) / 255.0f;
-  } else {
-    for (int k=0; k<4; ++k)
-      dst[k] = float(p[k]) / 255.0f;
-  }
+inline Axis
+sample_axis(float uv, ::std::size_t size) {
+  float pixel = uv * float(size) - 0.5f;
+  int base = int(::std::floor(pixel));
+  return {::std::size_t(::std::clamp(base, 0, int(size) - 1)),
+          ::std::size_t(::std::clamp(base + 1, 0, int(size) - 1)),
+          pixel - float(base)};
 }
 
-// Reads the coverage of one texel. The shadow cone needs this channel only.
-inline
-float
-fetch_alpha(TextureFormat format, void const *data, ::std::size_t width,
-            ::std::size_t height, ::std::size_t x, ::std::size_t y,
-            ::std::size_t z) {
-  ::std::size_t index = (z * height + y) * width + x;
-
-  if (format == TextureFormat::RGBA32F) {
-    float const *p = static_cast<float const *>(data) + index * 4;
-    return p[3];
-  }
-
-  unsigned char const *p = static_cast<unsigned char const *>(data) + index * 4;
-  return float(p[3]) / 255.0f;
-}
-
-// Trilinear sampling of the coverage channel only. A walk that needs the
-// opacity skips three quarters of the fetch work and all of the colour mix.
-inline
-float
-sample_level_alpha(Texture3D const& s, int level, ::gl::vec<3,float> const& uvw) {
-  ::std::size_t width = ::std::max(::std::size_t(1), s.width >> level);
-  ::std::size_t height = ::std::max(::std::size_t(1), s.height >> level);
-  ::std::size_t depth = ::std::max(::std::size_t(1), s.depth >> level);
+template<typename Read>
+inline auto
+sample_level(Texture3D const& s, int level, ::gl::vec3 const& uvw, Read read) {
+  using Value = decltype(read(nullptr, 0));
   void const *data = level > 0 ? s.mip[level] : s.data;
-
   if (!data)
-    return 0.0f;
+    return Value{};
 
-  float x = ::std::min(::std::max(uvw.x, 0.0f), 1.0f) * float(width) - 0.5f;
-  float y = ::std::min(::std::max(uvw.y, 0.0f), 1.0f) * float(height) - 0.5f;
-  float z = ::std::min(::std::max(uvw.z, 0.0f), 1.0f) * float(depth) - 0.5f;
+  auto width = ::std::max(::std::size_t(1), s.width >> level);
+  auto height = ::std::max(::std::size_t(1), s.height >> level);
+  auto depth = ::std::max(::std::size_t(1), s.depth >> level);
+  Axis x = sample_axis(uvw.x, width);
+  Axis y = sample_axis(uvw.y, height);
+  Axis z = sample_axis(uvw.z, depth);
 
-  int x0 = int(::std::floor(x)), y0 = int(::std::floor(y)), z0 = int(::std::floor(z));
-  float fx = x - float(x0), fy = y - float(y0), fz = z - float(z0);
-  int x1 = x0 + 1, y1 = y0 + 1, z1 = z0 + 1;
-
-  x0 = ::std::min(::std::max(x0, 0), int(width) - 1);
-  x1 = ::std::min(::std::max(x1, 0), int(width) - 1);
-  y0 = ::std::min(::std::max(y0, 0), int(height) - 1);
-  y1 = ::std::min(::std::max(y1, 0), int(height) - 1);
-  z0 = ::std::min(::std::max(z0, 0), int(depth) - 1);
-  z1 = ::std::min(::std::max(z1, 0), int(depth) - 1);
-
-  float c000 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x0), ::std::size_t(y0),
-               ::std::size_t(z0));
-  float c100 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x1), ::std::size_t(y0),
-               ::std::size_t(z0));
-  float c010 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x0), ::std::size_t(y1),
-               ::std::size_t(z0));
-  float c110 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x1), ::std::size_t(y1),
-               ::std::size_t(z0));
-  float c001 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x0), ::std::size_t(y0),
-               ::std::size_t(z1));
-  float c101 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x1), ::std::size_t(y0),
-               ::std::size_t(z1));
-  float c011 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x0), ::std::size_t(y1),
-               ::std::size_t(z1));
-  float c111 = fetch_alpha(s.format, data, width, height,
-               ::std::size_t(x1), ::std::size_t(y1),
-               ::std::size_t(z1));
-
-  float c00 = c000 + (c100 - c000) * fx;
-  float c10 = c010 + (c110 - c010) * fx;
-  float c01 = c001 + (c101 - c001) * fx;
-  float c11 = c011 + (c111 - c011) * fx;
-  float c0 = c00 + (c10 - c00) * fy;
-  float c1 = c01 + (c11 - c01) * fy;
-  return c0 + (c1 - c0) * fz;
+  auto row = [&](::std::size_t j, ::std::size_t k) {
+    auto offset = (k * height + j) * width;
+    auto lo = read(data, offset + x.lo);
+    auto hi = read(data, offset + x.hi);
+    return lo + (hi - lo) * x.weight;
+  };
+  auto slice = [&](::std::size_t k) {
+    auto lo = row(y.lo, k);
+    auto hi = row(y.hi, k);
+    return lo + (hi - lo) * y.weight;
+  };
+  auto lo = slice(z.lo);
+  auto hi = slice(z.hi);
+  return lo + (hi - lo) * z.weight;
 }
 
-// Trilinear sampling at one integer level. Coordinates use the GL convention:
-// texel centres at (i + 0.5) / size, clamped to the edge.
-inline ::gl::vec<4,float>
-sample_level(Texture3D const& s, int level, ::gl::vec<3,float> const& uvw) {
-  ::gl::vec<4,float> out(0.0f, 0.0f, 0.0f, 0.0f);
+struct MipBlend {
+  int level;
+  float weight;
+};
 
-  ::std::size_t width = ::std::max(::std::size_t(1), s.width >> level);
-  ::std::size_t height = ::std::max(::std::size_t(1), s.height >> level);
-  ::std::size_t depth = ::std::max(::std::size_t(1), s.depth >> level);
-  void const *data = level > 0 ? s.mip[level] : s.data;
-
-  if (!data)
-    return out;
-
-  float x = ::std::min(::std::max(uvw.x, 0.0f), 1.0f) * float(width) - 0.5f;
-  float y = ::std::min(::std::max(uvw.y, 0.0f), 1.0f) * float(height) - 0.5f;
-  float z = ::std::min(::std::max(uvw.z, 0.0f), 1.0f) * float(depth) - 0.5f;
-
-  int x0 = int(::std::floor(x)), y0 = int(::std::floor(y)), z0 = int(::std::floor(z));
-  float fx = x - float(x0), fy = y - float(y0), fz = z - float(z0);
-  int x1 = x0 + 1, y1 = y0 + 1, z1 = z0 + 1;
-
-  x0 = ::std::min(::std::max(x0, 0), int(width) - 1);
-  x1 = ::std::min(::std::max(x1, 0), int(width) - 1);
-  y0 = ::std::min(::std::max(y0, 0), int(height) - 1);
-  y1 = ::std::min(::std::max(y1, 0), int(height) - 1);
-  z0 = ::std::min(::std::max(z0, 0), int(depth) - 1);
-  z1 = ::std::min(::std::max(z1, 0), int(depth) - 1);
-
-  float c000[4], c100[4], c010[4], c110[4];
-  float c001[4], c101[4], c011[4], c111[4];
-
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x0), ::std::size_t(y0),
-                                 ::std::size_t(z0), c000);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x1), ::std::size_t(y0),
-                                 ::std::size_t(z0), c100);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x0), ::std::size_t(y1),
-                                 ::std::size_t(z0), c010);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x1), ::std::size_t(y1),
-                                 ::std::size_t(z0), c110);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x0), ::std::size_t(y0),
-                                 ::std::size_t(z1), c001);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x1), ::std::size_t(y0),
-                                 ::std::size_t(z1), c101);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x0), ::std::size_t(y1),
-                                 ::std::size_t(z1), c011);
-  detail::texture3d::fetch_texel(s.format, data, width, height,
-                                 ::std::size_t(x1), ::std::size_t(y1),
-                                 ::std::size_t(z1), c111);
-
-  float const *lo[4] = { c000, c100, c010, c110 };
-  float const *hi[4] = { c001, c101, c011, c111 };
-  float out4[4];
-
-  for (int k=0; k<4; ++k) {
-    float c00 = lo[0][k] + (lo[1][k] - lo[0][k]) * fx;
-    float c10 = lo[2][k] + (lo[3][k] - lo[2][k]) * fx;
-    float c01 = hi[0][k] + (hi[1][k] - hi[0][k]) * fx;
-    float c11 = hi[2][k] + (hi[3][k] - hi[2][k]) * fx;
-    float c0 = c00 + (c10 - c00) * fy;
-    float c1 = c01 + (c11 - c01) * fy;
-    out4[k] = c0 + (c1 - c0) * fz;
-  }
-
-  return ::gl::vec<4,float>(out4[0], out4[1], out4[2], out4[3]);
-}
-
-} // namespace texture3d
-} // namespace detail
-
-// Trilinear sampling with an explicit level of detail. A fractional level
-// blends the two nearest mip levels, the way textureLod does.
-inline ::gl::vec<4,float>
-texture3d(Texture3D const& s, ::gl::vec<3,float> const& uvw, float lod) {
-  if (!s.data || s.width == 0 || s.height == 0 || s.depth == 0)
-    return ::gl::vec<4,float>(0.0f, 0.0f, 0.0f, 0.0f);
-
-  int levels = s.levels > 0 ? s.levels : 1;
-
-  // A NaN level fails the test and selects level zero.
+inline MipBlend
+mip_blend(float lod, int last) {
   if (!(lod > 0.0f))
-    return detail::texture3d::sample_level(s, 0, uvw);
-
-  if (lod >= float(levels - 1))
-    return detail::texture3d::sample_level(s, levels - 1, uvw);
-
+    return {0, 0.0f};
+  if (lod >= float(last))
+    return {last, 0.0f};
   int level = int(lod);
-  float blend = lod - float(level);
-  ::gl::vec<4,float> lo = detail::texture3d::sample_level(s, level, uvw);
-
-  if (blend < 1e-4f)
-    return lo;
-
-  ::gl::vec<4,float> hi = detail::texture3d::sample_level(s, level + 1, uvw);
-  float out4[4] = { lo.x, lo.y, lo.z, lo.w };
-  float up4[4] = { hi.x, hi.y, hi.z, hi.w };
-
-  for (int k=0; k<4; ++k)
-    out4[k] += (up4[k] - out4[k]) * blend;
-
-  return ::gl::vec<4,float>(out4[0], out4[1], out4[2], out4[3]);
+  float weight = lod - float(level);
+  return {level, weight < 1e-4f ? 0.0f : weight};
 }
 
-// The same level blend for the coverage channel. The shadow cone walks many
-// steps and needs the opacity alone, so this path skips all colour work.
+template<typename Sample>
+inline auto
+sample_mips(Sample sample, MipBlend mip) {
+  auto lo = sample(mip.level);
+  return mip.weight > 0.0f
+    ? lo + (sample(mip.level + 1) - lo) * mip.weight : lo;
+}
+
+template<typename Read>
+inline auto
+sample(Texture3D const& s, ::gl::vec3 uvw, float lod, Read read) {
+  using Value = decltype(read(nullptr, 0));
+  if (!s.data || !s.width || !s.height || !s.depth)
+    return Value{};
+
+  uvw = min(max(uvw, 0.0f), 1.0f);
+  return sample_mips([&](int level) { return sample_level(s, level, uvw, read); },
+                     mip_blend(lod, ::std::max(1, s.levels) - 1));
+}
+
+template<typename Read>
+inline ::gl::vec2
+sample_alpha_pair(Texture3D const& s, ::gl::vec3 uvw, ::gl::vec2 lod, Read read) {
+  if (!s.data || !s.width || !s.height || !s.depth)
+    return {};
+
+  uvw = min(max(uvw, 0.0f), 1.0f);
+  int last = ::std::max(1, s.levels) - 1;
+  MipBlend first = mip_blend(lod.x, last);
+  MipBlend second = mip_blend(lod.y, last);
+  auto sample = [&](int level) { return sample_level(s, level, uvw, read); };
+  float lo = sample(first.level);
+  float hi = first.weight > 0.0f ? sample(first.level + 1) : lo;
+  auto shared = [&](int level) {
+    if (level == first.level)
+      return lo;
+    if (first.weight > 0.0f && level == first.level + 1)
+      return hi;
+    return sample(level);
+  };
+  return {first.weight > 0.0f ? lo + (hi - lo) * first.weight : lo,
+          sample_mips(shared, second)};
+}
+
+inline constexpr auto read_alpha8 = [](void const *data, ::std::size_t index) {
+  return float(static_cast<unsigned char const *>(data)[4 * index + 3]) / 255.0f;
+};
+
+inline constexpr auto read_alpha_float = [](void const *data, ::std::size_t index) {
+  return static_cast<float const *>(data)[4 * index + 3];
+};
+
+} // namespace detail::texture3d
+
+inline ::gl::vec4
+texture3d(Texture3D const& s, ::gl::vec3 const& uvw, float lod) {
+  return detail::sample_format(s.format, [&]<TextureFormat Format> {
+    return detail::texture3d::sample(s, uvw, lod, [](void const *data, ::std::size_t index) {
+      return detail::read_texel<Format>(data, index);
+    });
+  });
+}
+
 inline float
-texture3d_alpha(Texture3D const& s, ::gl::vec<3,float> const& uvw, float lod) {
-  if (!s.data || s.width == 0 || s.height == 0 || s.depth == 0)
-    return 0.0f;
-
-  int levels = s.levels > 0 ? s.levels : 1;
-
-  if (!(lod > 0.0f))
-    return detail::texture3d::sample_level_alpha(s, 0, uvw);
-
-  if (lod >= float(levels - 1))
-    return detail::texture3d::sample_level_alpha(s, levels - 1, uvw);
-
-  int level = int(lod);
-  float blend = lod - float(level);
-  float lo = detail::texture3d::sample_level_alpha(s, level, uvw);
-
-  if (blend < 1e-4f)
-    return lo;
-
-  float hi = detail::texture3d::sample_level_alpha(s, level + 1, uvw);
-  return lo + (hi - lo) * blend;
+texture3d_alpha(Texture3D const& s, ::gl::vec3 const& uvw, float lod) {
+  if (s.format == TextureFormat::RGBA32F)
+    return detail::texture3d::sample(s, uvw, lod, detail::texture3d::read_alpha_float);
+  return detail::texture3d::sample(s, uvw, lod, detail::texture3d::read_alpha8);
 }
+
+// Samples two alpha values at the same coordinate. Shared mip levels are read once.
+inline ::gl::vec2
+texture3d_alpha(Texture3D const& s, ::gl::vec3 const& uvw, ::gl::vec2 lod) {
+  if (s.format == TextureFormat::RGBA32F)
+    return detail::texture3d::sample_alpha_pair(s, uvw, lod, detail::texture3d::read_alpha_float);
+  return detail::texture3d::sample_alpha_pair(s, uvw, lod, detail::texture3d::read_alpha8);
+}
+
+// Read-only copy of the alpha channel of an RGBA8 or RGBA8_sRGB volume.
+// Store each cell's corners contiguously for repeated trilinear reads.
+class Texture3DAlpha8 {
+public:
+  void
+  build(Texture3D const& source) {
+    if (source.format == TextureFormat::RGBA32F)
+      throw ::std::invalid_argument("Texture3DAlpha8 needs an 8-bit source");
+    count_ = ::std::clamp(source.levels, 1, int(levels_.size()));
+    for (int l=0; l<count_; ++l) {
+      auto& level = levels_[l];
+      level.width = ::std::max(::std::size_t(1), source.width >> l);
+      level.height = ::std::max(::std::size_t(1), source.height >> l);
+      level.depth = ::std::max(::std::size_t(1), source.depth >> l);
+      auto data = static_cast<unsigned char const*>(l ? source.mip[l] : source.data);
+      level.cells.clear();
+      if (!source.data || !data || !source.width || !source.height || !source.depth)
+        continue;
+      // Adjacent x positions share their yz corners. Duplicate the row's
+      // last texel so every sample can read both x positions in one load.
+      auto row_width = level.width + 1;
+      level.cells.resize(4 * row_width * level.height * level.depth);
+      for (::std::size_t z=0; z<level.depth; ++z)
+        for (::std::size_t y=0; y<level.height; ++y) {
+          auto dy = y + 1 < level.height ? level.width : 0;
+          auto dz = z + 1 < level.depth ? level.width * level.height : 0;
+          auto row = z * level.height + y;
+          for (::std::size_t x=0; x<row_width; ++x) {
+            auto offset = row * level.width + ::std::min(x, level.width - 1);
+            auto* cell = level.cells.data() + 4 * (row * row_width + x);
+            for (int corner=0; corner<4; ++corner) {
+              auto index = offset + (corner & 1 ? dy : 0) + (corner & 2 ? dz : 0);
+              cell[corner] = data[4 * index + 3];
+            }
+          }
+        }
+    }
+  }
+
+  int levels() const { return count_; }
+
+  // uvw is in [0, 1] and the level is in [0, levels()).
+  float
+  sample(int l, ::gl::vec3 uvw) const {
+    auto const& level = levels_[l];
+    if (level.cells.empty())
+      return 0.0f;
+    auto pixel = max(uvw * ::gl::vec3(float(level.width), float(level.height), float(level.depth))
+                     - 0.5f, 0.0f);
+    auto x = ::std::min(::std::size_t(pixel.x), level.width - 1);
+    auto y = ::std::min(::std::size_t(pixel.y), level.height - 1);
+    auto z = ::std::min(::std::size_t(pixel.z), level.depth - 1);
+    auto row = z * level.height + y;
+    auto cell = level.cells.data() + 4 * (row * (level.width + 1) + x);
+    ::std::uint64_t bits;
+    ::std::memcpy(&bits, cell, sizeof(bits));
+    if (!bits)
+      return 0.0f;
+
+    float fx = pixel.x - float(x), fy = pixel.y - float(y), fz = pixel.z - float(z);
+    float rows[4];
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    auto bytes = _mm_loadl_epi64(reinterpret_cast<__m128i const*>(cell));
+    auto zero = _mm_setzero_si128();
+    auto words = _mm_unpacklo_epi8(bytes, zero);
+    auto lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(words, zero));
+    auto hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(words, zero));
+    _mm_storeu_ps(rows, _mm_add_ps(lo, _mm_mul_ps(_mm_sub_ps(hi, lo), _mm_set1_ps(fx))));
+#else
+    for (int row=0; row<4; ++row)
+      rows[row] = float(cell[row]) + (float(cell[row + 4]) - float(cell[row])) * fx;
+#endif
+    float a = rows[0] + (rows[1] - rows[0]) * fy;
+    float b = rows[2] + (rows[3] - rows[2]) * fy;
+    return (a + (b - a) * fz) * (1.0f / 255.0f);
+  }
+
+private:
+  struct Level {
+    ::std::size_t width = 0, height = 0, depth = 0;
+    ::std::vector<unsigned char> cells;
+  };
+
+  ::std::array<Level,8> levels_;
+  int count_ = 0;
+};
 
 namespace lane {
 

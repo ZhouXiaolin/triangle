@@ -151,7 +151,7 @@ a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
 light and `r` the glossy reflection. The example takes an optional asset
 directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
 takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
-[shadows] [cache] [indirect-scale] [glossy-scale].
+[shadows] [cache].
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -569,56 +569,22 @@ body and lose the cyan that the reference picture shows.
 
 The output is gamma 2.2 only. The reference has no tone curve.
 
-The scene holds 877k triangles. The object files load in about 1.4 s, and the
-BVH build adds about 1 s. The volume build takes about 80 ms.
+The scene holds 877k triangles. It builds the BVH and voxel volume at startup.
+The shadow pass uses a Texture3DAlpha8 copy of the opacity mips. Each lookup
+reads the eight interpolation corners from adjacent bytes. It skips the
+interpolation when all eight bytes are zero.
 
-A frame draws the scene once, then runs three compute passes:
+A frame draws the scene once. The draw writes a g-buffer that holds the world
+normal and material of each visible pixel. The depth buffer stores the
+reciprocal of clip-space `w`.
 
-- The draw writes a g-buffer of world normals and material ids. Its depth holds
-  `1/w` of each pixel, so the camera ray and that depth give the surface point.
-- The indirect pass runs on a coarse grid. It takes the full size pixel under
-  each grid pixel, rebuilds the surface point, and writes the shadow blend and
-  the nine diffuse cones.
-- The glossy pass runs on a finer grid. It writes the reflection and the
-  refraction, which keep more detail.
-- The shade pass runs at full size. It reads the g-buffer and the depth again,
-  adds the direct light, reads both coarse maps with a bilinear filter, and
-  writes the picture.
+One compute pass reconstructs each visible surface point. The pass evaluates
+the shadow, indirect light, reflection, refraction and direct light at output
+resolution. It writes the final color directly to the frame buffer.
 
-The geometry and the direct light stay at full size, so an edge stays sharp.
-The soft terms use a coarser grid, so the cone count drops without a block on
-a flat wall.
-
-`Renderer::set_scale(indirect, glossy)` sets the two grids. Measured at 660x660
-on 16 threads with every pass on:
-
-| indirect | glossy | frame | draw | indirect | glossy | shade |
-|---|---|---|---|---|---|---|
-| 1 | 1 | 615 ms | 69 ms | 486 ms | 42 ms | 8 ms |
-| 2 | 2 | 213 ms | 77 ms | 119 ms | 11 ms | 9 ms |
-| 3 | 2 | 147 ms | 63 ms | 53 ms | 11 ms | 8 ms |
-| 4 | 2 | 122 ms | 63 ms | 30 ms | 11 ms | 8 ms |
-| 6 | 3 | 91 ms | 63 ms | 13 ms | 5 ms | 7 ms |
-| 8 | 4 | 88 ms | 66 ms | 8 ms | 3 ms | 7 ms |
-
-The draw of 877k triangles takes about 65 ms at any grid, so it sets the floor
-of the frame. The coarse grids cost the picture little. At 4 and 2 against 1
-and 1, the mean difference is 1.6 of 255, on the shadows and the indirect light.
-The clock state of the machine moves these numbers by about 15 percent, so
-compare the rows and not the absolute values.
-
-`Renderer::set_cache` repeats the last frame while the camera, the passes and
-the grids stay the same. A still view then costs one copy, about 0.4 ms.
-
-`vct_view` uses both. A drag and the auto rotation render at 6 and 2, about
-0.10 s per frame, so the camera follows the mouse. The full frame returns 0.25 s
-after the camera rests. The cache holds it after that.
-
-A coarse grid is safe here, because the geometry, the normals and the direct
-light come from the full size draw. Two faults would show as a grid: an edge
-that comes from the coarse grid, and a hard read of a coarse texel. The design
-avoids both. The edges come from the depth of the draw, and a bilinear filter
-reads the maps.
+`Renderer::set_cache` reuses a full-resolution frame while the camera and
+lighting settings stay the same. The viewer enables the cache. The benchmark
+traces every frame by default.
 
 
 ## How it works
@@ -700,27 +666,18 @@ because it transforms each shared vertex once and enters binning once per
 cluster. The task emission cost is part of the measurement.
 
 **Workgroup execution.** A task, mesh or compute stage can declare a local size
-N. The stage runs N invocation objects. Each invocation is a coroutine. A
-barrier suspends the invocation and records its arrival. When the last
-invocation arrives, the scheduler releases every waiter together.
+N. Each invocation is a coroutine. A workgroup runs in phases. An invocation
+runs until it reaches a barrier or returns. The next phase starts after the
+current phase has ended for every invocation.
 
-Small graphics workgroups run cooperatively on the calling worker. Thousands of
-workgroups then keep every core busy without a task per invocation. Larger
-graphics workgroups and every compute workgroup submit each invocation to the
-same work-stealing pool. A suspended invocation returns its worker to the pool,
-so a barrier never blocks a worker. Each workgroup owns an arena for its
-coroutine frames.
+Small graphics workgroups run on the calling worker. A compute dispatch with
+enough workgroups to fill the pool also runs each group on one worker.
+Other groups use the work-stealing pool for their local invocations.
+Each group owns the storage for its coroutine frames.
 
-Every compute workgroup submits its local invocations to the work-stealing
-pool. A workgroup invocation can run on any worker and at any time. A barrier
-only guarantees convergence: no invocation passes it before every local
-invocation arrives. It does not guarantee that the invocations run at the same
-time. Vulkan uses the same contract.
-
-A barrier must be in uniform control flow. An invocation that returns before a
-barrier can deadlock the workgroup. A data race in the shader stays a data race.
-Storage-buffer atomics coordinate workgroups. The model does not provide
-subgroup operations.
+Place each barrier in uniform control flow. All local invocations must reach
+the same barriers in the same order. Use storage-buffer atomics to coordinate
+workgroups.
 
 **Indirect mesh tasks.** `draw_indirect` reads an array of
 `MeshTasksIndirect` records. A record supplies a task count and a base

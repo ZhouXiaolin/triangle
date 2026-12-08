@@ -131,7 +131,7 @@ namespace {
 
   inline vec3
   vselect(f m, vec3 const& a, vec3 const& b) {
-    return vec3(select(m, a.x, b.x), select(m, a.y, b.y), select(m, a.z, b.z));
+    return ::gl::lane::select(m, a, b);
   }
 
   inline vec3

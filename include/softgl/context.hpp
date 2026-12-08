@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "job_system.hpp"
@@ -41,23 +42,37 @@ namespace gl {
   }
 
   namespace detail {
-    // Per-thread storage for a plain stage. A workgroup stage owns its
-    // storage, because its invocations can resume on any worker.
-    inline void *
-    workgroup_registers(::std::size_t bytes) {
-      thread_local ::std::vector<unsigned char> buffer;
-      if (buffer.size() < bytes)
-        buffer.resize(bytes);
-      return buffer.data();
-    }
+    template<typename Stage, ::std::size_t Count, ::std::size_t Shared>
+    struct StageStorage {
+      struct Registers {
+        alignas(Stage) unsigned char stages[sizeof(Stage) * Count];
+        alignas(::std::max_align_t) unsigned char shared[Shared == 0 ? 1 : Shared];
+      };
 
-    inline void *
-    workgroup_shared(::std::size_t bytes) {
-      thread_local ::std::vector<unsigned char> buffer;
-      if (buffer.size() < bytes)
-        buffer.resize(bytes);
-      return buffer.data();
-    }
+      // Keep plain and smaller stages on the stack. Large workgroups use
+      // separate storage so nested jobs do not grow the worker stack as fast.
+      static constexpr bool on_stack = sizeof(Registers) <= 4096;
+      ::std::conditional_t<on_stack, Registers, ::std::unique_ptr<Registers>> storage;
+      Stage *stages;
+      unsigned char *shared;
+
+      StageStorage() {
+        Registers *raw;
+        if constexpr (on_stack) {
+          raw = &storage;
+        } else {
+          storage = ::std::make_unique_for_overwrite<Registers>();
+          raw = storage.get();
+        }
+        ::std::memset(raw->stages, 0, sizeof(raw->stages));
+        stages = reinterpret_cast<Stage *>(raw->stages);
+        shared = nullptr;
+        if constexpr (Shared != 0) {
+          ::std::memset(raw->shared, 0, Shared);
+          shared = raw->shared;
+        }
+      }
+    };
   }
 
   inline unsigned char
@@ -268,14 +283,9 @@ namespace gl {
     static constexpr ::std::size_t bin_tile_size = 16;
     static constexpr ::std::size_t fullscreen_tile_size = 32;
 
-    struct BinItem {
-      unsigned invocation;
-      unsigned triangle;
-    };
-
     struct Bin {
       unsigned generation = 0;
-      ::std::vector<BinItem> items;
+      ::std::vector<::std::size_t> items;
     };
 
     ::std::size_t width = 0, height = 0;
@@ -364,8 +374,7 @@ namespace gl {
       draw_impl(p, 0, tasks, state);
     }
 
-    // Compute dispatch. One workgroup runs at a time. Its local invocations use
-    // the same work-stealing pool as the graphics stages.
+    // Compute dispatch. Independent workgroups run on the graphics job pool.
     template<ComputePipeline P>
     void
     dispatch(P& p, unsigned groups_x, unsigned groups_y = 1, unsigned groups_z = 1) {
@@ -377,20 +386,11 @@ namespace gl {
 
       ::std::size_t groups = ::std::size_t(groups_x) * groups_y * groups_z;
 
-      parallel_for(groups, [&p,groups_x,groups_y,groups_z,local](::std::size_t group) {
-        ::std::size_t const bytes = sizeof(Shader) * local;
-        ::std::unique_ptr<unsigned char[]> storage(new unsigned char[bytes]);
-        ::std::memset(storage.get(), 0, bytes);
-        Shader *stages = reinterpret_cast<Shader *>(storage.get());
-
-        ::std::unique_ptr<unsigned char[]> shared_storage;
-        unsigned char *shared = nullptr;
-
-        if constexpr (P::shared_bytes > 0) {
-          shared_storage = ::std::make_unique<unsigned char[]>(P::shared_bytes);
-          ::std::memset(shared_storage.get(), 0, P::shared_bytes);
-          shared = shared_storage.get();
-        }
+      // Independent groups can fill the pool without queuing every invocation.
+      bool serial = groups >= 4 * (job_system().threads() + 1);
+      parallel_for(groups, [&p,groups_x,groups_y,groups_z,local,serial](::std::size_t group) {
+        detail::StageStorage<Shader, local, P::shared_bytes> storage;
+        auto stages = storage.stages;
 
         unsigned gx = unsigned(group % groups_x);
         unsigned gy = unsigned((group / groups_x) % groups_y);
@@ -411,10 +411,13 @@ namespace gl {
           p.buffer.bind(s);
 
           if constexpr (P::shared_bytes > 0)
-            p.bind_shared(s, shared);
+            p.bind_shared(s, storage.shared);
         }
 
-        p.run(stages, local);
+        if constexpr (requires { p.run(stages, local, serial); })
+          p.run(stages, local, serial);
+        else
+          p.run(stages, local);
       }, 1);
     }
 
@@ -432,20 +435,7 @@ namespace gl {
     void
     draw_impl(P& p, ::std::size_t triangles_per_task, ::std::size_t task_count,
               PipelineState const& state) {
-      if constexpr (P::dynamic)
-        p.reset_emissions();
-
-      constexpr ::std::size_t task_chunk = P::task_group ? 1 : 64;
-      constexpr ::std::size_t mesh_chunk = P::mesh_group ? 1 : 64;
-
-      parallel_for(task_count, [&p,this](::std::size_t i) {
-        run_task(p, i);
-      }, task_chunk);
-
-      parallel_for(p.invocations, [&p,this,triangles_per_task](::std::size_t i) {
-        if (p.active_group(i, triangles_per_task))
-          run_mesh(p, i);
-      }, mesh_chunk);
+      run_tasks(p, task_count);
 
       if (++bin_generation == 0) {
         for (auto& bin : local_bins)
@@ -466,6 +456,9 @@ namespace gl {
         for (::std::size_t i=begin; i<end; ++i) {
           if (!p.active_group(i, triangles_per_task))
             continue;
+
+          // Consume each mesh group's output while its vertices are hot.
+          run_mesh(p, i);
 
           ::std::size_t tri_base = p.gl_PrimitiveBase[i];
           ::std::size_t count = p.gl_TriangleCount[i];
@@ -492,8 +485,6 @@ namespace gl {
             int ty0 = miny / int(bin_tile_size);
             int ty1 = ::std::min(int(tiles_y) - 1, maxy / int(bin_tile_size));
 
-            BinItem const item { unsigned(i), unsigned(t) };
-
             for (int ty=ty0; ty<=ty1; ++ty)
               for (int tx=tx0; tx<=tx1; ++tx) {
                 Bin& bin = out[ty * tiles_x + tx];
@@ -501,7 +492,7 @@ namespace gl {
                   bin.items.clear();
                   bin.generation = this->bin_generation;
                 }
-                bin.items.push_back(item);
+                bin.items.push_back(tri_base + 3*t);
               }
           }
         }
@@ -521,10 +512,8 @@ namespace gl {
           if (bin.generation != this->bin_generation)
             continue;
 
-          for (BinItem const& item : bin.items) {
-            unsigned const *idx = p.gl_Triangles + p.gl_PrimitiveBase[item.invocation]
-                                     + 3 * item.triangle;
-
+          for (auto offset : bin.items) {
+            auto idx = p.gl_Triangles + offset;
             draw_triangle(*this, p, idx[0], idx[1], idx[2], x0, x1, y0, y1, state);
           }
         }
@@ -537,31 +526,17 @@ namespace gl {
     template<RenderPipeline P>
     void
     draw_fullscreen(P& p, PipelineState const& state = {}) {
-      if constexpr (P::dynamic) {
-        p.reset_emissions();
+      if constexpr (P::dynamic)
         p.reset_task_draws();
-      }
-
-      constexpr ::std::size_t task_chunk = P::task_group ? 1 : 64;
-      constexpr ::std::size_t mesh_chunk = P::mesh_group ? 1 : 64;
-
-      parallel_for(p.tasks, [&p,this](::std::size_t i) {
-        run_task(p, i);
-      }, task_chunk);
-
-      if constexpr (P::dynamic) {
-        parallel_for(p.invocations, [&p,this](::std::size_t i) {
-          if (p.emitted(i))
-            run_mesh(p, i);
-        }, mesh_chunk);
-      } else {
+      run_tasks(p, p.tasks);
+      if constexpr (!P::dynamic)
         if (!p.visible(0))
           return;
 
-        parallel_for(p.invocations, [&p,this](::std::size_t i) {
+      parallel_for(p.invocations, [&p,this](::std::size_t i) {
+        if (!P::dynamic || p.emitted(i))
           run_mesh(p, i);
-        }, mesh_chunk);
-      }
+      }, P::mesh_group ? 8 : 256);
 
       ::std::size_t const raster_x = (width + fullscreen_tile_size - 1) / fullscreen_tile_size;
       ::std::size_t const raster_y = (height + fullscreen_tile_size - 1) / fullscreen_tile_size;
@@ -593,38 +568,22 @@ namespace gl {
 
     template<RenderPipeline P>
     void
+    run_tasks(P& p, ::std::size_t task_count) {
+      if constexpr (P::dynamic)
+        p.reset_emissions();
+      parallel_for(task_count, [&p,this](::std::size_t i) {
+        run_task(p, i);
+      }, P::task_group ? 1 : 64);
+    }
+
+    template<RenderPipeline P>
+    void
     run_task(P& p, ::std::size_t i) {
       using Task = typename P::Task;
       constexpr ::std::size_t local = P::task_local_size;
 
-      ::std::size_t const task_bytes = sizeof(Task) * local;
-
-      ::std::unique_ptr<unsigned char[]> storage;
-      unsigned char *raw = nullptr;
-
-      if constexpr (P::task_group) {
-        storage = ::std::make_unique<unsigned char[]>(task_bytes);
-        raw = storage.get();
-      } else {
-        raw = static_cast<unsigned char *>(
-          detail::workgroup_registers(task_bytes));
-      }
-
-      ::std::memset(raw, 0, task_bytes);
-      auto tasks = reinterpret_cast<Task *>(raw);
-
-      ::std::unique_ptr<unsigned char[]> shared_storage;
-      unsigned char *shared = nullptr;
-      if constexpr (P::task_shared_bytes > 0) {
-        if constexpr (P::task_group) {
-          shared_storage = ::std::make_unique<unsigned char[]>(P::task_shared_bytes);
-          shared = shared_storage.get();
-        } else {
-          shared = static_cast<unsigned char *>(
-            detail::workgroup_shared(P::task_shared_bytes));
-        }
-        ::std::memset(shared, 0, P::task_shared_bytes);
-      }
+      detail::StageStorage<Task, local, P::task_shared_bytes> storage;
+      auto tasks = storage.stages;
 
       unsigned count = 0;
 
@@ -651,7 +610,7 @@ namespace gl {
 
         p.uniform.bind(t);
         p.task_attribute.bind(t, i);
-        p.bind_task_shared(t, shared);
+        p.bind_task_shared(t, storage.shared);
       }
 
       p.run_task_stage(tasks);
@@ -670,34 +629,8 @@ namespace gl {
       constexpr ::std::size_t slab_triangles = P::slab_triangles;
       constexpr ::std::size_t local = P::mesh_local_size;
 
-      ::std::size_t const mesh_bytes = sizeof(Mesh) * local;
-
-      ::std::unique_ptr<unsigned char[]> storage;
-      unsigned char *raw = nullptr;
-
-      if constexpr (P::mesh_group) {
-        storage = ::std::make_unique<unsigned char[]>(mesh_bytes);
-        raw = storage.get();
-      } else {
-        raw = static_cast<unsigned char *>(
-          detail::workgroup_registers(mesh_bytes));
-      }
-
-      ::std::memset(raw, 0, mesh_bytes);
-      auto meshes = reinterpret_cast<Mesh *>(raw);
-
-      ::std::unique_ptr<unsigned char[]> shared_storage;
-      unsigned char *shared = nullptr;
-      if constexpr (P::mesh_shared_bytes > 0) {
-        if constexpr (P::mesh_group) {
-          shared_storage = ::std::make_unique<unsigned char[]>(P::mesh_shared_bytes);
-          shared = shared_storage.get();
-        } else {
-          shared = static_cast<unsigned char *>(
-            detail::workgroup_shared(P::mesh_shared_bytes));
-        }
-        ::std::memset(shared, 0, P::mesh_shared_bytes);
-      }
+      detail::StageStorage<Mesh, local, P::mesh_shared_bytes> storage;
+      auto meshes = storage.stages;
 
       ::std::size_t const in = i * slab;
       ::std::size_t const tri_base = i * slab_triangles * 3;
@@ -741,7 +674,7 @@ namespace gl {
         p.uniform.bind(m);
         p.mesh_attribute.bind(m, i * 3);
         p.varying.bind(m, in);
-        p.bind_mesh_shared(m, shared);
+        p.bind_mesh_shared(m, storage.shared);
       }
 
       p.run_mesh_stage(meshes);
@@ -949,6 +882,7 @@ namespace gl {
 
     ::gl::lane::vec<4> color;
     ::gl::lane::f coverage;
+    ::gl::lane::vec4 frag_coord;
     alignas(32) float covered[lane::width] = {};
 
     alignas(Fragment) char buf[sizeof(Fragment)];
@@ -1012,7 +946,6 @@ namespace gl {
         return;
 
       coverage = ::gl::lane::pack(covered);
-      ::gl::lane::vec4 frag_coord;
 
       // Bounding-box quads that cover no pixel stop here, so the
       // perspective divide runs only for quads that shade.
@@ -1149,7 +1082,6 @@ namespace gl {
       if (lo0 > 0 && lo1 > 0 && lo2 > 0) {
         T b0 = a0, b1 = a1, b2 = a2;
         T sx0 = T(2) * e0x, sx1 = T(2) * e1x, sx2 = T(2) * e2x;
-        T sy0 = T(2) * e0y, sy1 = T(2) * e1y, sy2 = T(2) * e2y;
 
         T vy0 = T(rows) * e0y, vy1 = T(rows) * e1y, vy2 = T(rows) * e2y;
 

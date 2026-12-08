@@ -1,6 +1,6 @@
 // Interactive view of the reference voxel cone tracing scene.
 //
-// Drag orbits the camera, the wheel zooms. S toggles the ray traced shadows,
+// Drag orbits the camera, the wheel zooms. S toggles the voxel traced shadows,
 // B toggles the glass refraction cone, G toggles the voxel indirect light, R
 // toggles the voxel glossy reflection. Space toggles auto rotation. Escape
 // quits. The volume is built once; only the shading changes per frame.
@@ -51,14 +51,12 @@ main(int argc, char **argv) {
   bool g_was_down = false;
   bool r_was_down = false;
   unsigned frame = 0;
-  int scale = 1;
-  auto last_move = start;
 
   {
     vct::Renderer::Stats stats = renderer.stats();
     vct::Renderer::Info info = renderer.info();
     std::printf("load %.0f ms, volume %u^3, %zu voxels, build %.1f ms "
-                "(voxelize %.1f, inject %.1f, mip %.1f)\n",
+                "(voxelize %.1f, inject %.1f, mips and opacity %.1f)\n",
                 stats.load_ms, info.voxel_dim, info.voxels, stats.build_ms,
                 stats.voxelize_ms, stats.inject_ms, stats.mip_ms);
   }
@@ -101,7 +99,6 @@ main(int argc, char **argv) {
       last_x = mouse_x;
       last_y = mouse_y;
       dragging = true;
-      last_move = std::chrono::steady_clock::now();
     } else {
       dragging = false;
     }
@@ -109,7 +106,6 @@ main(int argc, char **argv) {
     float scroll = mfb_get_mouse_scroll_y(window);
     if (scroll != 0.0f) {
       renderer.zoom(scroll);
-      last_move = std::chrono::steady_clock::now();
     }
 
     auto const now = std::chrono::steady_clock::now();
@@ -117,18 +113,6 @@ main(int argc, char **argv) {
     if (dt > 0.1f)
       dt = 0.1f;
     previous = now;
-
-    // A drag renders the cones on a smaller grid, so the camera follows the
-    // mouse. The full frame returns a moment after the camera rests. The delay
-    // keeps a short drag from paying the full trace.
-    bool moving = dragging || renderer.auto_rotate();
-    float idle = std::chrono::duration<float>(
-      std::chrono::steady_clock::now() - last_move).count();
-    int wanted = (moving || idle < 0.25f) ? 6 : 1;
-    if (wanted != scale) {
-      renderer.set_scale(wanted, 2);
-      scale = wanted;
-    }
 
     renderer.render(pixels, dt);
 
@@ -142,12 +126,12 @@ main(int argc, char **argv) {
       char title[256];
       std::snprintf(title, sizeof(title),
                     "VCT | %zu tris | %u^3 | %s %.1f ms | %.0f fps | "
-                    "gi %s | glossy %s | bounce %s | ind 1/%d glo 1/2",
+                    "gi %s | glossy %s | bounce %s",
                     info.triangles, info.voxel_dim,
                     st.cached ? "cached" : "trace", st.frame_ms, fps,
                     renderer.gi() ? "on" : "off",
                     renderer.glossy() ? "on" : "off",
-                    renderer.bounce() ? "on" : "off", scale);
+                    renderer.bounce() ? "on" : "off");
       mfb_set_title(window, title);
     }
 

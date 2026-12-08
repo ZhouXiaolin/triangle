@@ -139,6 +139,12 @@ cross(vec<3,T> const& a, vec<3,T> const& b) {
 }
 
 template<int N, typename T>
+inline vec<N,T>
+reflect(vec<N,T> const& direction, vec<N,T> const& normal) {
+  return direction - normal * (T(2) * dot(direction, normal));
+}
+
+template<int N, typename T>
 inline T
 length(vec<N,T> const& a) { return ::std::sqrt(dot(a, a)); }
 

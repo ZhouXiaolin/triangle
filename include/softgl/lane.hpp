@@ -503,6 +503,12 @@ template<int L>
 inline vec<L>
 normalize(vec<L> const& a) { return a / sqrt(dot(a, a)); }
 
+template<int L>
+inline vec<L>
+reflect(vec<L> const& direction, vec<L> const& normal) {
+  return direction - normal * (f(2.0f) * dot(direction, normal));
+}
+
 inline f
 dFdx(f v) { return f(v[1] - v[0]); }
 
@@ -547,6 +553,15 @@ lef(f a, f b) { return f(backend::le(a.v, b.v)); }
 
 inline f
 select(f m, f a, f b) { return f(backend::select(m.v, a.v, b.v)); }
+
+template<int L>
+inline vec<L>
+select(f mask, vec<L> const& a, vec<L> const& b) {
+  vec<L> result;
+  for (int i=0; i<L; ++i)
+    result.comp(i) = select(mask, a.comp(i), b.comp(i));
+  return result;
+}
 
 inline f
 signf(f x) { return select(ltf(x, f(0.0f)), f(-1.0f), f(1.0f)); }

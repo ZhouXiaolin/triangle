@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "lane.hpp"
+#include "math.hpp"
 
 namespace gl {
 
@@ -52,120 +54,69 @@ mip_level_count(::std::size_t width, ::std::size_t height) {
   return levels;
 }
 
-// Builds a box-filtered mip chain for an 8-bit texture. The input pixels stay
-// owned by the caller; the mip levels are written to `storage`.
-inline
-void
-build_mipmaps(Texture2D& s, ::std::vector<unsigned char>& storage) {
-  if (!s.data || s.width == 0 || s.height == 0)
-    return;
-  if (s.format == TextureFormat::RGBA32F)
-    return;
-
-  int levels = mip_level_count(s.width, s.height);
-  ::std::size_t total = 0;
-
-  for (int l=1; l<levels; ++l)
-    total += ::std::max(::std::size_t(1), s.width >> l)
-           * ::std::max(::std::size_t(1), s.height >> l) * 4;
-
-  storage.assign(total, 0);
-
-  unsigned char *p = storage.data();
-  s.mip[0] = s.data;
-
-  for (int l=1; l<levels; ++l) {
-    ::std::size_t w = ::std::max(::std::size_t(1), s.width >> l);
-    ::std::size_t h = ::std::max(::std::size_t(1), s.height >> l);
-    ::std::size_t pw = ::std::max(::std::size_t(1), s.width >> (l-1));
-    ::std::size_t ph = ::std::max(::std::size_t(1), s.height >> (l-1));
-    unsigned char const *src = static_cast<unsigned char const *>(s.mip[l-1]);
-
-    s.mip[l] = p;
-
-    for (::std::size_t y=0; y<h; ++y) {
-      for (::std::size_t x=0; x<w; ++x) {
-        unsigned acc[4] = {};
-
-        for (::std::size_t dy=0; dy<2; ++dy) {
-          for (::std::size_t dx=0; dx<2; ++dx) {
-            ::std::size_t sx = ::std::min(x*2 + dx, pw - 1);
-            ::std::size_t sy = ::std::min(y*2 + dy, ph - 1);
-            unsigned char const *q = src + (sy*pw + sx) * 4;
-
-            for (int k=0; k<4; ++k)
-              acc[k] += q[k];
-          }
-        }
-
-        for (int k=0; k<4; ++k)
-          p[k] = (acc[k] + 2) / 4;
-
-        p += 4;
-      }
-    }
-  }
-
-  s.levels = levels;
-}
-
-// Builds a box-filtered mip chain for an RGBA32F texture.
-inline
-void
-build_mipmaps(Texture2D& s, ::std::vector<float>& storage) {
-  if (!s.data || s.width == 0 || s.height == 0)
-    return;
-  if (s.format != TextureFormat::RGBA32F)
-    return;
-
-  int levels = mip_level_count(s.width, s.height);
-  ::std::size_t total = 0;
-
-  for (int l=1; l<levels; ++l)
-    total += ::std::max(::std::size_t(1), s.width >> l)
-           * ::std::max(::std::size_t(1), s.height >> l) * 4;
-
-  storage.assign(total, 0.0f);
-
-  float *p = storage.data();
-  s.mip[0] = s.data;
-
-  for (int l=1; l<levels; ++l) {
-    ::std::size_t w = ::std::max(::std::size_t(1), s.width >> l);
-    ::std::size_t h = ::std::max(::std::size_t(1), s.height >> l);
-    ::std::size_t pw = ::std::max(::std::size_t(1), s.width >> (l-1));
-    ::std::size_t ph = ::std::max(::std::size_t(1), s.height >> (l-1));
-    float const *src = static_cast<float const *>(s.mip[l-1]);
-
-    s.mip[l] = p;
-
-    for (::std::size_t y=0; y<h; ++y) {
-      for (::std::size_t x=0; x<w; ++x) {
-        float acc[4] = {};
-
-        for (::std::size_t dy=0; dy<2; ++dy) {
-          for (::std::size_t dx=0; dx<2; ++dx) {
-            ::std::size_t sx = ::std::min(x*2 + dx, pw - 1);
-            ::std::size_t sy = ::std::min(y*2 + dy, ph - 1);
-            float const *q = src + (sy*pw + sx) * 4;
-
-            for (int k=0; k<4; ++k)
-              acc[k] += q[k];
-          }
-        }
-
-        for (int k=0; k<4; ++k)
-          p[k] = acc[k] * 0.25f;
-
-        p += 4;
-      }
-    }
-  }
-
-  s.levels = levels;
-}
-
 namespace detail {
+
+// Builds a box-filtered mip chain. The input pixels stay
+// owned by the caller; the mip levels are written to `storage`.
+template<typename T>
+  requires (::std::is_same_v<T, unsigned char> || ::std::is_same_v<T, float>)
+inline void
+build_mipmaps(Texture2D& s, ::std::vector<T>& storage) {
+  if (!s.data || s.width == 0 || s.height == 0)
+    return;
+  if ((s.format == TextureFormat::RGBA32F) != ::std::is_same_v<T, float>)
+    return;
+
+  int levels = mip_level_count(s.width, s.height);
+  ::std::size_t total = 0;
+
+  for (int l=1; l<levels; ++l)
+    total += ::std::max(::std::size_t(1), s.width >> l)
+           * ::std::max(::std::size_t(1), s.height >> l) * 4;
+
+  storage.resize(total);
+
+  T *p = storage.data();
+  s.mip[0] = s.data;
+
+  for (int l=1; l<levels; ++l) {
+    ::std::size_t w = ::std::max(::std::size_t(1), s.width >> l);
+    ::std::size_t h = ::std::max(::std::size_t(1), s.height >> l);
+    ::std::size_t pw = ::std::max(::std::size_t(1), s.width >> (l-1));
+    ::std::size_t ph = ::std::max(::std::size_t(1), s.height >> (l-1));
+    T const *src = static_cast<T const *>(s.mip[l-1]);
+
+    s.mip[l] = p;
+
+    for (::std::size_t y=0; y<h; ++y) {
+      for (::std::size_t x=0; x<w; ++x) {
+        ::std::conditional_t<::std::is_same_v<T, float>, float, unsigned> acc[4] = {};
+
+        for (::std::size_t dy=0; dy<2; ++dy) {
+          for (::std::size_t dx=0; dx<2; ++dx) {
+            ::std::size_t sx = ::std::min(x*2 + dx, pw - 1);
+            ::std::size_t sy = ::std::min(y*2 + dy, ph - 1);
+            T const *q = src + (sy*pw + sx) * 4;
+
+            for (int k=0; k<4; ++k)
+              acc[k] += q[k];
+          }
+        }
+
+        for (int k=0; k<4; ++k) {
+          if constexpr (::std::is_same_v<T, float>)
+            p[k] = acc[k] * 0.25f;
+          else
+            p[k] = (acc[k] + 2) / 4;
+        }
+
+        p += 4;
+      }
+    }
+  }
+
+  s.levels = levels;
+}
 
 inline float
 srgb_to_linear(unsigned char v) {
@@ -184,34 +135,105 @@ srgb_lut() {
   return lut;
 }
 
-// Reads one texel into four floats. The format decides the conversion.
-inline
-void
-fetch_texel(TextureFormat format, void const *data, ::std::size_t width,
-            ::std::size_t x, ::std::size_t y, float *dst) {
-  if (format == TextureFormat::RGBA32F) {
-    float const *p = static_cast<float const *>(data) + (y * width + x) * 4;
-    for (int k=0; k<4; ++k)
-      dst[k] = p[k];
-    return;
-  }
-
-  unsigned char const *p =
-    static_cast<unsigned char const *>(data) + (y * width + x) * 4;
-
-  if (format == TextureFormat::RGBA8_sRGB) {
-    ::std::array<float, 256> const& lut = srgb_lut();
-    dst[0] = lut[p[0]];
-    dst[1] = lut[p[1]];
-    dst[2] = lut[p[2]];
-    dst[3] = float(p[3]) / 255.0f;
+template<TextureFormat Format>
+inline ::gl::vec4
+read_texel(void const *data, ::std::size_t index) {
+  if constexpr (Format == TextureFormat::RGBA32F) {
+    auto p = static_cast<float const *>(data) + index * 4;
+    return {p[0], p[1], p[2], p[3]};
   } else {
-    for (int k=0; k<4; ++k)
-      dst[k] = float(p[k]) / 255.0f;
+    auto p = static_cast<unsigned char const *>(data) + index * 4;
+    if constexpr (Format == TextureFormat::RGBA8_sRGB) {
+      auto const& lut = srgb_lut();
+      return {lut[p[0]], lut[p[1]], lut[p[2]], float(p[3]) / 255.0f};
+    }
+    return ::gl::vec4(p[0], p[1], p[2], p[3]) / 255.0f;
   }
 }
 
+template<typename Sample>
+inline auto
+sample_format(TextureFormat format, Sample sample) {
+  switch (format) {
+    case TextureFormat::RGBA32F:
+      return sample.template operator()<TextureFormat::RGBA32F>();
+    case TextureFormat::RGBA8_sRGB:
+      return sample.template operator()<TextureFormat::RGBA8_sRGB>();
+    default:
+      return sample.template operator()<TextureFormat::RGBA8>();
+  }
+}
+
+enum class Sampling2D { Mip, Linear, Nearest };
+
+template<Sampling2D Mode, TextureFormat Format>
+inline lane::vec4
+sample_2d(void const *data, ::std::size_t width,
+          ::std::size_t height, float const *u, float const *v) {
+  float out[4][lane::width];
+  int w = int(width), h = int(height);
+
+  auto texel = [&](int x, int y) {
+    x = ::std::clamp(x, 0, w - 1);
+    y = ::std::clamp(y, 0, h - 1);
+    return read_texel<Format>(data, ::std::size_t(y) * width + x);
+  };
+
+  for (int i=0; i<lane::width; ++i) {
+    ::gl::vec4 color;
+    if constexpr (Mode == Sampling2D::Nearest) {
+      color = texel(int(::std::floor(u[i] * float(w))),
+                    int(::std::floor((1.0f - v[i]) * float(h))));
+    } else {
+      float x, y;
+      if constexpr (Mode == Sampling2D::Mip) {
+        x = ::std::clamp(u[i], 0.0f, 1.0f) * float(width - 1);
+        y = ::std::clamp(v[i], 0.0f, 1.0f) * float(height - 1);
+      } else {
+        x = u[i] * float(w) - 0.5f;
+        y = (1.0f - v[i]) * float(h) - 0.5f;
+      }
+
+      int x0 = int(x), y0 = int(y);
+      if constexpr (Mode == Sampling2D::Linear) {
+        x0 = int(::std::floor(x));
+        y0 = int(::std::floor(y));
+      }
+      float fx = x - float(x0), fy = y - float(y0);
+      auto a = texel(x0, y0), b = texel(x0 + 1, y0);
+      auto c = texel(x0, y0 + 1), d = texel(x0 + 1, y0 + 1);
+      auto top = a + (b - a) * fx;
+      auto bottom = c + (d - c) * fx;
+      color = top + (bottom - top) * fy;
+    }
+    for (int k=0; k<4; ++k)
+      out[k][i] = color[k];
+  }
+  return {lane::pack(out[0]), lane::pack(out[1]), lane::pack(out[2]), lane::pack(out[3])};
+}
+
+template<Sampling2D Mode>
+inline lane::vec4
+sample_2d(Texture2D const& s, lane::vec2 const& uv) {
+  float u[lane::width], v[lane::width];
+  uv.x.store(u);
+  uv.y.store(v);
+  return sample_format(s.format, [&]<TextureFormat Format> {
+    return sample_2d<Mode, Format>(s.data, s.width, s.height, u, v);
+  });
+}
+
 } // namespace detail
+
+inline void
+build_mipmaps(Texture2D& s, ::std::vector<unsigned char>& storage) {
+  detail::build_mipmaps(s, storage);
+}
+
+inline void
+build_mipmaps(Texture2D& s, ::std::vector<float>& storage) {
+  detail::build_mipmaps(s, storage);
+}
 
 namespace lane {
 
@@ -248,95 +270,20 @@ texture(Texture2D const& s, vec<2> const& uv) {
     }
   }
 
-  float out[4][lane::width];
-
-  for (int i=0; i<lane::width; ++i) {
-    float x = ::std::min(::std::max(u[i], 0.0f), 1.0f) * float(width - 1);
-    float y = ::std::min(::std::max(v[i], 0.0f), 1.0f) * float(height - 1);
-
-    int x0 = int(x), y0 = int(y);
-    int x1 = ::std::min(x0 + 1, int(width) - 1);
-    int y1 = ::std::min(y0 + 1, int(height) - 1);
-    float fx = x - float(x0), fy = y - float(y0);
-
-    auto texel = [&](int tx, int ty, float *dst) {
-      detail::fetch_texel(s.format, data, width,
-                          ::std::size_t(tx), ::std::size_t(ty), dst);
-    };
-
-    float a[4], b[4], c[4], d[4];
-    texel(x0, y0, a);
-    texel(x1, y0, b);
-    texel(x0, y1, c);
-    texel(x1, y1, d);
-
-    for (int k=0; k<4; ++k) {
-      float top = a[k] + (b[k] - a[k]) * fx;
-      float bottom = c[k] + (d[k] - c[k]) * fx;
-      out[k][i] = top + (bottom - top) * fy;
-    }
-  }
-
-  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
+  return detail::sample_format(s.format, [&]<TextureFormat Format> {
+    return detail::sample_2d<detail::Sampling2D::Mip, Format>(data, width, height, u, v);
+  });
 }
 
-// Bilinear sampling using GL conventions: texel centers at (i + 0.5) / size,
-// clamp to edge, and v = 0 is the bottom row.
+// GL coordinates use texel centers and put v = 0 on the bottom row.
 inline vec<4>
 texture_gl(Texture2D const& s, vec<2> const& uv) {
-  float u[lane::width], v[lane::width];
-  uv.x.store(u);
-  uv.y.store(v);
-  float out[4][lane::width];
-  int w = int(s.width), h = int(s.height);
-  for (int i=0; i<lane::width; ++i) {
-    float x = u[i] * float(w) - 0.5f;
-    float y = (1.0f - v[i]) * float(h) - 0.5f;
-    int x0 = int(::std::floor(x)), y0 = int(::std::floor(y));
-    float fx = x - float(x0), fy = y - float(y0);
-    int x1 = x0 + 1, y1 = y0 + 1;
-    x0 = ::std::min(::std::max(x0, 0), w - 1);
-    x1 = ::std::min(::std::max(x1, 0), w - 1);
-    y0 = ::std::min(::std::max(y0, 0), h - 1);
-    y1 = ::std::min(::std::max(y1, 0), h - 1);
-    float a[4], b[4], c[4], d[4];
-    detail::fetch_texel(s.format, s.data, s.width,
-                        ::std::size_t(x0), ::std::size_t(y0), a);
-    detail::fetch_texel(s.format, s.data, s.width,
-                        ::std::size_t(x1), ::std::size_t(y0), b);
-    detail::fetch_texel(s.format, s.data, s.width,
-                        ::std::size_t(x0), ::std::size_t(y1), c);
-    detail::fetch_texel(s.format, s.data, s.width,
-                        ::std::size_t(x1), ::std::size_t(y1), d);
-    for (int k=0; k<4; ++k) {
-      float top = a[k] + (b[k] - a[k]) * fx;
-      float bottom = c[k] + (d[k] - c[k]) * fx;
-      out[k][i] = top + (bottom - top) * fy;
-    }
-  }
-  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
+  return detail::sample_2d<detail::Sampling2D::Linear>(s, uv);
 }
 
-// Nearest-neighbor sampling, GL conventions.
 inline vec<4>
 texture_gl_nearest(Texture2D const& s, vec<2> const& uv) {
-  float u[lane::width], v[lane::width];
-  uv.x.store(u);
-  uv.y.store(v);
-  float out[4][lane::width];
-  int w = int(s.width), h = int(s.height);
-  for (int i=0; i<lane::width; ++i) {
-    int x = int(::std::floor(u[i] * float(w)));
-    int y = int(::std::floor((1.0f - v[i]) * float(h)));
-    x = ::std::min(::std::max(x, 0), w - 1);
-    y = ::std::min(::std::max(y, 0), h - 1);
-    float texel[4];
-    detail::fetch_texel(s.format, s.data, s.width,
-                        ::std::size_t(x), ::std::size_t(y), texel);
-    for (int k=0; k<4; ++k)
-      out[k][i] = texel[k];
-  }
-  return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
+  return detail::sample_2d<detail::Sampling2D::Nearest>(s, uv);
 }
 
 } // namespace lane

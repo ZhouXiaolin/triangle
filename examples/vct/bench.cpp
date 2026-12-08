@@ -2,7 +2,7 @@
 // and a glass monkey.
 //
 //   vct_bench [asset dir] [frames] [output.ppm] [voxel dim] [gi] [glossy]
-//             [bounce] [shadows] [cache] [indirect scale] [glossy scale]
+//             [bounce] [shadows] [cache]
 
 #include "vct_renderer.hpp"
 
@@ -56,15 +56,13 @@ main(int argc, char **argv) {
     renderer.set_shadows(std::atoi(argv[8]) != 0);
   if (argc > 9)
     renderer.set_cache(std::atoi(argv[9]) != 0);
-  if (argc > 10)
-    renderer.set_scale(std::atoi(argv[10]), argc > 11 ? std::atoi(argv[11]) : 1);
 
   vct::Renderer::Info info = renderer.info();
   vct::Renderer::Stats build = renderer.stats();
   std::printf("instances: %zu, triangles: %zu, volume: %u^3 (%zu voxels)\n",
               info.instances, info.triangles, info.voxel_dim, info.voxels);
   std::printf("load: %.0f ms\n", build.load_ms);
-  std::printf("volume build: %.1f ms (voxelize %.1f, inject %.1f, mip %.1f)\n",
+  std::printf("volume build: %.1f ms (voxelize %.1f, inject %.1f, mips and opacity %.1f)\n",
               build.build_ms, build.voxelize_ms, build.inject_ms, build.mip_ms);
 
   std::vector<unsigned char> buffer(
@@ -80,9 +78,7 @@ main(int argc, char **argv) {
 
   write_ppm(out, buffer, renderer.width(), renderer.height());
   vct::Renderer::Stats s = renderer.stats();
-  std::printf("render: %.2f ms per frame (raster %.1f, indirect %.1f, "
-              "glossy %.1f, shade %.1f), wrote %s\n",
-              average / frames, s.raster_ms, s.indirect_ms, s.glossy_ms,
-              s.shade_ms, out);
+  std::printf("render: %.2f ms per frame (raster %.1f, shade %.1f), wrote %s\n",
+              average / frames, s.raster_ms, s.shade_ms, out);
   return 0;
 }

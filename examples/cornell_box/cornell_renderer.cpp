@@ -76,13 +76,6 @@ public:
 
 // Per-lane colour select. The mask is a comparison result, so it stays a bit
 // mask and the select stays exact.
-inline ::gl::lane::vec3
-pick(::gl::lane::f m, ::gl::lane::vec3 const& a, ::gl::lane::vec3 const& b) {
-  return ::gl::lane::vec3(::gl::lane::select(m, a.x, b.x),
-                          ::gl::lane::select(m, a.y, b.y),
-                          ::gl::lane::select(m, a.z, b.z));
-}
-
 template<typename T>
 class Fragment {
 public:
@@ -110,7 +103,7 @@ public:
 
     // Two sided shading: the box is seen from the inside and the walls only
     // store one normal.
-    n = pick(gtf(dot(n, i), f(0.0f)), n * f(-1.0f), n);
+    n = ::gl::lane::select(gtf(dot(n, i), f(0.0f)), n * f(-1.0f), n);
 
     f id = vMaterial;
     // Lanes outside the triangle still run this shader with extrapolated
@@ -127,11 +120,11 @@ public:
     vec3 color = shade(query, p, n, alb, true);
 
     if (bounceOn[0] > 0.5f) {
-      vec3 r = normalize(i - n * (f(2.0f) * dot(i, n)));
+      vec3 r = normalize(::gl::lane::reflect(i, n));
 
       if (any_lane(metal)) {
         vec3 mirror = trace_color(query, p + n * f(0.003f), r, metal);
-        color = pick(metal, alb * mirror, color);
+        color = ::gl::lane::select(metal, alb * mirror, color);
       }
 
       if (any_lane(glass)) {
@@ -140,11 +133,11 @@ public:
         vec3 reflected = trace_color(query, p + n * f(0.003f), r, glass);
         vec3 refracted = refract_through(query, p, n, i, glass);
         vec3 glass_color = reflected * fresnel + refracted * (f(1.0f) - fresnel);
-        color = pick(glass, glass_color, color);
+        color = ::gl::lane::select(glass, glass_color, color);
       }
     }
 
-    color = pick(emitter, vec3(lightRadiance, lightRadiance, lightRadiance), color);
+    color = ::gl::lane::select(emitter, vec3(lightRadiance, lightRadiance, lightRadiance), color);
 
     // Reinhard-style shoulder, then a 2.2 gamma.
     f scale = exposure * f(1.442695f);
@@ -161,11 +154,11 @@ private:
   static vec3
   albedo(f id) {
     vec3 c(0.725f, 0.710f, 0.680f);
-    c = pick(band(id, f(0.5f), f(1.5f)), vec3(0.161f, 0.133f, 0.427f), c);
-    c = pick(band(id, f(1.5f), f(2.5f)), vec3(0.630f, 0.065f, 0.050f), c);
-    c = pick(band(id, f(2.5f), f(3.5f)), vec3(0.900f, 0.910f, 0.930f), c);
-    c = pick(band(id, f(3.5f), f(4.5f)), vec3(0.960f, 0.985f, 0.975f), c);
-    c = pick(band(id, f(4.5f), f(5.5f)), vec3(1.0f, 1.0f, 1.0f), c);
+    c = ::gl::lane::select(band(id, f(0.5f), f(1.5f)), vec3(0.161f, 0.133f, 0.427f), c);
+    c = ::gl::lane::select(band(id, f(1.5f), f(2.5f)), vec3(0.630f, 0.065f, 0.050f), c);
+    c = ::gl::lane::select(band(id, f(2.5f), f(3.5f)), vec3(0.900f, 0.910f, 0.930f), c);
+    c = ::gl::lane::select(band(id, f(3.5f), f(4.5f)), vec3(0.960f, 0.985f, 0.975f), c);
+    c = ::gl::lane::select(band(id, f(4.5f), f(5.5f)), vec3(1.0f, 1.0f, 1.0f), c);
     return c;
   }
 
@@ -251,14 +244,14 @@ private:
     f hit = gtf(query.committed(), f(0.5f));
     vec3 p = query.position();
     vec3 n = normalize(query.normal());
-    n = pick(gtf(dot(n, dir), f(0.0f)), n * f(-1.0f), n);
+    n = ::gl::lane::select(gtf(dot(n, dir), f(0.0f)), n * f(-1.0f), n);
 
     f id = pack_instance(query);
     vec3 alb = albedo(id);
     vec3 c = shade(query, p, n, alb, false);
-    c = pick(band(id, f(4.5f), f(5.5f)), vec3(lightRadiance, lightRadiance, lightRadiance), c);
+    c = ::gl::lane::select(band(id, f(4.5f), f(5.5f)), vec3(lightRadiance, lightRadiance, lightRadiance), c);
 
-    return pick(hit, c, vec3(0.02f, 0.02f, 0.02f));
+    return ::gl::lane::select(hit, c, vec3(0.02f, 0.02f, 0.02f));
   }
 
   // One refraction step into the glass, the march to the far surface, one
@@ -279,7 +272,7 @@ private:
     f hit = gtf(query.committed(), f(0.5f));
     vec3 exit_p = query.position();
     // A missed exit ray leaves a zero normal, which normalizes to NaN.
-    vec3 exit_n = pick(hit, normalize(query.normal()), vec3(0.0f, 1.0f, 0.0f));
+    vec3 exit_n = ::gl::lane::select(hit, normalize(query.normal()), vec3(0.0f, 1.0f, 0.0f));
     f cos_exit = max(dot(inside, exit_n), f(0.0f));
 
     f eta_out = f(1.5f);
@@ -291,7 +284,7 @@ private:
                          select(hit, active, f(0.0f)));
     c = c * vec3(0.930f, 0.970f, 0.950f);
 
-    return pick(hit, c, vec3(0.02f, 0.02f, 0.02f));
+    return ::gl::lane::select(hit, c, vec3(0.02f, 0.02f, 0.02f));
   }
 };
 

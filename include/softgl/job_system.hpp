@@ -8,11 +8,7 @@
 // task shapes use the same pool:
 //
 //   parallel_for()  independent index ranges
-//   Task            one resumable coroutine invocation
-//
-// A workgroup submits one invocation task per local invocation. A barrier
-// suspends the coroutine and returns the worker to the pool. The last arrival
-// submits every waiter again. Workers therefore never block at a barrier.
+//   Task            one callable with an opaque argument
 
 #include "detail/work_stealing_dequeue.hpp"
 

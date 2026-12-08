@@ -553,6 +553,7 @@ namespace gl {
       mask_ = mask;
       origin_ = origin;
       direction_ = direction;
+      inverse_direction_ = reciprocal(direction);
       tmin_ = tmin;
       best_t_ = tmax;
       stack_size_ = 0;
@@ -566,7 +567,7 @@ namespace gl {
 
       if (tracing.top_nodes && tracing.top_count > 0) {
         done_ = false;
-        push(0, -1);
+        push(0, -1, tmin);
       }
     }
 
@@ -581,11 +582,14 @@ namespace gl {
 
       while (stack_size_ > 0) {
         Entry entry = stack_[--stack_size_];
+        if (entry.t > best_t_)
+          continue;
 
         if (entry.instance < 0) {
           Tracing::Node const &node = tracing_->top_nodes[entry.node];
           float t;
-          if (!intersect(node.min, node.max, origin_, direction_, tmin_, best_t_, t))
+          if (entry.node == 0 &&
+              !intersect(node.min, node.max, origin_, inverse_direction_, t))
             continue;
 
           if (node.right <= 0) {
@@ -595,13 +599,11 @@ namespace gl {
               if ((object.mask & mask_) == 0)
                 continue;
               float object_t;
-              if (!intersect(object.bounds, object.bounds + 3, origin_, direction_,
-                             tmin_, best_t_, object_t))
-                continue;
-              push(0, std::int32_t(instance));
+              if (intersect(object.bounds, object.bounds + 3, origin_, inverse_direction_, object_t))
+                push(0, std::int32_t(instance), object_t);
             }
           } else {
-            push_children(node, entry.instance, origin_, direction_);
+            push_children(node, tracing_->top_nodes, entry.instance, origin_, inverse_direction_);
           }
           continue;
         }
@@ -611,42 +613,37 @@ namespace gl {
           Tracing::Instance const &object = tracing_->instances[instance_];
           object_origin_ = detail::tracing::point(object.world_to_object, origin_);
           object_direction_ = detail::tracing::direction(object.world_to_object, direction_);
+          object_inverse_direction_ = reciprocal(object_direction_);
         }
 
         Tracing::Geometry const &geometry = tracing_->geometries[
           tracing_->instances[instance_].geometry];
         Tracing::Node const &node = geometry.nodes[entry.node];
         float t;
-        if (!intersect(node.min, node.max, object_origin_, object_direction_,
-                       tmin_, best_t_, t))
+        if (entry.node == 0 &&
+            !intersect(node.min, node.max, object_origin_, object_inverse_direction_, t))
           continue;
 
         if (node.right > 0) {
-          push_children(node, entry.instance, object_origin_, object_direction_);
+          push_children(node, geometry.nodes, entry.instance, object_origin_, object_inverse_direction_);
           continue;
         }
 
         // A leaf can contain several triangles. Keep its nearest hit, so a
         // farther triangle in traversal order never hides a nearer one.
-        Hit nearest;
-        bool found = false;
+        Hit nearest {best_t_};
 
         for (std::int32_t k=0; k < -node.right; ++k) {
           std::uint32_t primitive = geometry.order[node.left + k];
           float hit_t;
           float u, v;
-          float limit = found ? nearest.t : best_t_;
           if (!intersect_triangle(geometry, primitive, object_origin_,
-                                  object_direction_, tmin_, limit, hit_t, u, v))
+                                  object_direction_, tmin_, nearest.t, hit_t, u, v))
             continue;
-
-          if (!found || hit_t < nearest.t) {
-            nearest = { hit_t, u, v, std::uint32_t(instance_), primitive, true };
-            found = true;
-          }
+          nearest = { hit_t, u, v, std::uint32_t(instance_), primitive, true };
         }
 
-        if (found) {
+        if (nearest.valid) {
           candidate_ = nearest;
           candidate_valid_ = true;
 
@@ -742,44 +739,36 @@ namespace gl {
     struct Entry {
       std::uint32_t node;
       std::int32_t instance;   // -1 for a top-level node
+      float t;                  // box entry distance
     };
 
     static constexpr int STACK_SIZE = 128;
 
     void
-    push(std::uint32_t node, std::int32_t instance) {
+    push(std::uint32_t node, std::int32_t instance, float t) {
       if (stack_size_ < STACK_SIZE)
-        stack_[stack_size_++] = { node, instance };
+        stack_[stack_size_++] = { node, instance, t };
     }
 
     // Visits the nearer child first. This keeps the current best t small
     // early, so farther subtrees fail the slab test sooner.
     void
-    push_children(Tracing::Node const &node, std::int32_t instance,
-                  vec3 const &origin, vec3 const &direction) {
-      Tracing::Node const *children = instance < 0
-        ? tracing_->top_nodes
-        : tracing_->geometries[tracing_->instances[instance].geometry].nodes;
+    push_children(Tracing::Node const &node, Tracing::Node const *children,
+                  std::int32_t instance, vec3 const &origin, vec3 const &inv) {
       Tracing::Node const &a = children[node.left];
       Tracing::Node const &b = children[node.right];
 
       float ta, tb;
-      bool ha = intersect(a.min, a.max, origin, direction, tmin_, best_t_, ta);
-      bool hb = intersect(b.min, b.max, origin, direction, tmin_, best_t_, tb);
-
-      if (ha && hb) {
-        if (ta < tb) {
-          push(std::uint32_t(node.right), instance);
-          push(std::uint32_t(node.left), instance);
-        } else {
-          push(std::uint32_t(node.left), instance);
-          push(std::uint32_t(node.right), instance);
-        }
-      } else if (ha) {
-        push(std::uint32_t(node.left), instance);
-      } else if (hb) {
-        push(std::uint32_t(node.right), instance);
+      bool ha = intersect(a.min, a.max, origin, inv, ta);
+      bool hb = intersect(b.min, b.max, origin, inv, tb);
+      if (ha && (!hb || ta >= tb)) {
+        push(node.left, instance, ta);
+        ha = false;
       }
+      if (hb)
+        push(node.right, instance, tb);
+      if (ha)
+        push(node.left, instance, ta);
     }
 
     static float
@@ -787,10 +776,14 @@ namespace gl {
       return ::std::fabs(d) < 1e-20f ? 1e30f : 1.0f / d;
     }
 
-    static bool
+    static vec3
+    reciprocal(vec3 const &direction) {
+      return vec3(inverse(direction.x), inverse(direction.y), inverse(direction.z));
+    }
+
+    bool
     intersect(float const lo[3], float const hi[3], vec3 const &origin,
-              vec3 const &direction, float tmin, float tmax, float &t_entry) {
-      vec3 inv(inverse(direction.x), inverse(direction.y), inverse(direction.z));
+              vec3 const &inv, float &t_entry) const {
       float a0 = (lo[0] - origin.x) * inv.x;
       float a1 = (hi[0] - origin.x) * inv.x;
       float b0 = (lo[1] - origin.y) * inv.y;
@@ -802,8 +795,8 @@ namespace gl {
                                ::std::min(c0, c1));
       float exit = ::std::min(::std::min(::std::max(a0, a1), ::std::max(b0, b1)),
                               ::std::max(c0, c1));
-      enter = ::std::max(enter, tmin);
-      exit = ::std::min(exit, tmax);
+      enter = ::std::max(enter, tmin_);
+      exit = ::std::min(exit, best_t_);
       t_entry = enter;
       return enter <= exit;
     }
@@ -854,8 +847,10 @@ namespace gl {
     Tracing const *tracing_ = nullptr;
     vec3 origin_;
     vec3 direction_;
+    vec3 inverse_direction_;
     vec3 object_origin_;
     vec3 object_direction_;
+    vec3 object_inverse_direction_;
     float tmin_ = 0.0f;
     float best_t_ = 0.0f;
     std::uint32_t flags_ = 0;
