@@ -533,6 +533,8 @@ The passes add five traces to the direct light:
 - Nine diffuse cones for the indirect light. They start a little apart along
   their own directions; a shared start point leaves bands that point away from
   the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
+  Outside the volume, the sample fades over one cone radius. This limits how
+  much a cone can gather from the edge voxels.
 - One reflection ray along the mirror direction for the dragon. The ray finds
   the exact surface, and one volume read gives the light that reaches it.
 - One specular cone along the mirror direction for the bunny. A rough surface

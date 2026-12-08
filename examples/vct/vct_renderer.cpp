@@ -51,35 +51,48 @@ orthogonal(::gl::vec3 u) {
   return ::gl::normalize(::gl::cross(u, v));
 }
 
-// One diffuse cone. The march, the cone spread and the weighting are the
-// reference implementation's. `cell` is the world size of one voxel, so the
-// constants stay in voxel units. The result is the accumulated radiance.
+// One diffuse cone accumulates radiance over the reference march.
 inline ::gl::vec3
 trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
            ::gl::vec3 const& direction, ::gl::vec3 const& lo,
            ::gl::vec3 const& inv) {
-  struct Step { float distance, lod, weight; };
+  struct Step { float distance, lod, weight, inverse_radius; };
   static auto const steps = [] {
+    constexpr float spread = 0.325f;
     std::vector<Step> result;
     float distance = VOXEL * 12.5f;
     for (int i=0; i<40 && distance<1.414213f; ++i) {
-      float level = ::std::log2(1.0f + 0.325f * distance / VOXEL);
+      float level = ::std::log2(1.0f + spread * distance / VOXEL);
       float step = (level + 1.0f) * (level + 1.0f);
-      result.push_back({distance, ::std::min(level, 5.4f), 0.075f * step});
+      result.push_back({distance, ::std::min(level, 5.4f), 0.075f * step,
+                        2.0f / (spread * distance)});
       distance += step * VOXEL * 2.0f;
     }
     return result;
   }();
 
   ::gl::vec4 acc(0.0f);
+  auto extent = 1.0f / inv;
   for (auto const& step : steps) {
     if (acc.w >= 1.0f)
       break;
 
     ::gl::vec3 uv = (from + direction * step.distance - lo) * inv;
+    // The cone footprint can still overlap the volume after its centre
+    // leaves it. Fade the clamped sample over that remaining radius.
+    float weight = 1.0f;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f ||
+        uv.z < 0.0f || uv.z > 1.0f) {
+      auto outside = ::gl::max(::gl::max(-uv, uv - 1.0f), 0.0f);
+      auto overlap = ::gl::max(1.0f - outside * extent * step.inverse_radius, 0.0f);
+      weight = overlap.x * overlap.y * overlap.z;
+      if (weight <= 0.0f)
+        continue;
+    }
+
     ::gl::vec4 s = ::gl::texture3d(volume, uv, step.lod);
     float occlusion = 1.0f - s.w;
-    acc += s * (step.weight * occlusion * occlusion);
+    acc += s * (step.weight * weight * occlusion * occlusion);
   }
 
   // `pow(x, 1.5)` is `x * sqrt(x)`, and the sum is never negative here.
@@ -732,7 +745,8 @@ struct ShadeShader {
       vec3 to_light = lightCenter - s.p;
       float distance = ::gl::length(to_light);
       vec3 light_dir = distance > 0.0f ? to_light / distance : vec3(0.0f);
-      vec3 indirect = giOn
+      float kd = DIFFUSE_REFLECTIVITY[id];
+      vec3 indirect = giOn && kd > 0.0f
         ? trace_indirect(volume, s.p, s.n, voxelMin, voxelInvSize) : vec3(0.0f);
 
       vec3 alb = albedo(id);
@@ -765,7 +779,6 @@ struct ShadeShader {
       float glint = 4.0f * light * ::std::pow(::std::min(shadow, specular_angle), phong * 65.0f);
       float direct = light * ::std::min(shadow, cos_surface) * (1.0f - transparency);
 
-      float kd = DIFFUSE_REFLECTIVITY[id];
       float sky = 0.65f + 0.35f * ::std::max(s.n.y, 0.0f);
       vec3 color = alb * (direct * kd + glint * REFLECTIVITY[id] + ambient * sky);
       color = color + alb * (indirect * kd);
