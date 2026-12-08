@@ -151,7 +151,7 @@ a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
 light and `r` the glossy reflection. The example takes an optional asset
 directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
 takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
-[shadows] [cache] [scale].
+[shadows] [cache] [indirect-scale] [glossy-scale].
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -572,21 +572,37 @@ The output is gamma 2.2 only. The reference has no tone curve.
 The scene holds 877k triangles. The object files load in about 1.4 s, and the
 BVH build adds about 1 s. The volume build takes about 80 ms.
 
-A 660x660 frame takes about 1.39 s with every pass on. The vertex and raster
-stages alone take about 72 ms at any render scale, so that is the floor of this
-scene. Three settings keep the view usable:
+A 660x660 frame takes about 1.39 s with every pass on. Three passes share the
+work:
 
-- The shadow cone reads the coverage channel only. The cone levels also use
-  `log2` and `sqrt` in place of `double log2` and `pow`. The frame drops from
-  1.47 s to 1.39 s, and the pixels stay the same.
-- `Renderer::set_scale(n)` renders every n-th pixel and scales the frame up.
-  A scale of 3 costs 224 ms and a scale of 4 costs 194 ms.
-- `Renderer::set_cache` repeats the last frame while the camera, the passes and
-  the scale stay the same. A still view then costs one copy, about 0.4 ms.
+- The indirect pass runs on a coarse grid. It writes the shadow blend and the
+  diffuse cones, the terms that blur most.
+- The glossy pass runs on a finer grid. It writes the reflection and the
+  refraction, which keep more detail.
+- The shade pass runs at full size. It rasterizes the geometry, adds the direct
+  light and reads both small targets with the pixel centre, so an edge stays
+  sharp and no block shows.
 
-`vct_view` uses all three. A drag and the auto rotation render at scale 3, so
-the camera follows the mouse at about four frames per second. The full frame
-returns 0.25 s after the camera rests. The cache holds it after that.
+`gl_FragCoord` gives the shade pass the pixel centre, and `texture_gl` samples
+the small targets at texel centres.
+
+`Renderer::set_scale(indirect, glossy)` sets the two grids. The vertex and
+raster stages take about 72 ms per draw at any grid, so the three draws set the
+floor. Measured at 660x660 with every pass on:
+
+| indirect | glossy | frame |
+|---|---|---|
+| 1 | 1 | 1.39 s |
+| 3 | 2 | 410 ms |
+| 4 | 2 | 364 ms |
+| 4 | 3 | 343 ms |
+
+`Renderer::set_cache` repeats the last frame while the camera, the passes and
+the grids stay the same. A still view then costs one copy, about 0.4 ms.
+
+`vct_view` uses both. A drag and the auto rotation render at 4 and 2, so the
+geometry stays sharp and the camera follows the mouse. The full frame returns
+0.25 s after the camera rests. The cache holds it after that.
 
 One trace per pixel is what the reference does. A trace shared by a 2 by 4
 block is about five times faster and shows a grid on a flat wall.

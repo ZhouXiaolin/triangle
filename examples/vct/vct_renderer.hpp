@@ -35,9 +35,10 @@ namespace vct {
     // A still view then costs one copy. Timing runs keep this off.
     void set_cache(bool on);
 
-    // Renders every scale-th pixel and scales the frame up. Two halves the
-    // work on each axis, so a drag stays responsive.
-    void set_scale(int scale);
+    // Renders the shadow, the diffuse cones, the reflection and the
+    // refraction on smaller targets. The geometry and the direct light stay
+    // at full size. A larger scale costs less and blurs more.
+    void set_scale(int indirect, int glossy);
 
     void orbit(float dx, float dy);
     void zoom(float amount);
@@ -74,6 +75,7 @@ namespace vct {
 
     struct Stats {
       double frame_ms = 0.0;
+      bool cached = false; // The last render repeated the cached frame.
       double load_ms = 0.0; // Object files and world space meshes.
       double build_ms = 0.0;
       double voxelize_ms = 0.0;

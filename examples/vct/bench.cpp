@@ -2,7 +2,7 @@
 // and a glass monkey.
 //
 //   vct_bench [asset dir] [frames] [output.ppm] [voxel dim] [gi] [glossy]
-//             [bounce] [shadows] [cache] [scale]
+//             [bounce] [shadows] [cache] [indirect scale] [glossy scale]
 
 #include "vct_renderer.hpp"
 
@@ -57,7 +57,7 @@ main(int argc, char **argv) {
   if (argc > 9)
     renderer.set_cache(std::atoi(argv[9]) != 0);
   if (argc > 10)
-    renderer.set_scale(std::atoi(argv[10]));
+    renderer.set_scale(std::atoi(argv[10]), argc > 11 ? std::atoi(argv[11]) : 1);
 
   vct::Renderer::Info info = renderer.info();
   vct::Renderer::Stats build = renderer.stats();

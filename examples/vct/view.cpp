@@ -124,9 +124,9 @@ main(int argc, char **argv) {
     bool moving = dragging || renderer.auto_rotate();
     float idle = std::chrono::duration<float>(
       std::chrono::steady_clock::now() - last_move).count();
-    int wanted = (moving || idle < 0.25f) ? 3 : 1;
+    int wanted = (moving || idle < 0.25f) ? 4 : 1;
     if (wanted != scale) {
-      renderer.set_scale(wanted);
+      renderer.set_scale(wanted, 2);
       scale = wanted;
     }
 
@@ -137,12 +137,15 @@ main(int argc, char **argv) {
       double seconds = std::chrono::duration<double>(now - start).count();
       double fps = seconds > 0.0 ? double(frame + 1) / seconds : 0.0;
 
+      vct::Renderer::Stats st = renderer.stats();
+
       char title[256];
       std::snprintf(title, sizeof(title),
-                    "VCT | %zu tris | %u^3 | %.1f ms | %.0f fps | "
+                    "VCT | %zu tris | %u^3 | %s %.1f ms | %.0f fps | "
                     "gi %s | glossy %s | bounce %s | 1/%d",
-                    info.triangles, info.voxel_dim, renderer.stats().frame_ms,
-                    fps, renderer.gi() ? "on" : "off",
+                    info.triangles, info.voxel_dim,
+                    st.cached ? "cached" : "trace", st.frame_ms, fps,
+                    renderer.gi() ? "on" : "off",
                     renderer.glossy() ? "on" : "off",
                     renderer.bounce() ? "on" : "off", scale);
       mfb_set_title(window, title);
