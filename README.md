@@ -518,18 +518,22 @@ the volume:
 - `mip` builds a 2x2x2 box filtered chain with rounded averages, so the
   premultiplied sum stays valid at every level.
 
+`gl::TracingBuilder` copies the same triangles into one BVH, and the fragment
+stage reads it as a uniform.
+
 The volume is 64^3, the resolution of the reference, so it takes about 1 MB.
 
-The fragment stage adds four traces to the direct light:
+The fragment stage adds five traces to the direct light:
 
 - A shadow cone toward the light. Two mip reads per step, widened by the
   distance squared, give the soft shadows and the dim floor of the reference.
 - Nine diffuse cones for the indirect light. They start a little apart along
   their own directions; a shared start point leaves bands that point away from
   the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
-- One specular cone along the mirror direction for the dragon and the bunny.
-  The material's specular diffusion picks the mip level, so a rough surface
-  reads a blurrier reflection.
+- One reflection ray along the mirror direction for the dragon. The ray finds
+  the exact surface, and one volume read gives the light that reaches it.
+- One specular cone along the mirror direction for the bunny. A rough surface
+  gathers light over a wide cone, and the march reads that spread.
 - One refraction cone for the glass monkey. The glass keeps part of its cyan
   body in the volume, so the cone reads that colour and the floor around it
   glows.
@@ -551,16 +555,23 @@ volume.levels = 7;
 gl::vec4 c = gl::texture3d(volume, uv, lod);
 ```
 
-A fractional level blends the two nearest mip levels. The example uses no ray
-queries. Every light path comes from the volume, as in the reference.
+A fractional level blends the two nearest mip levels.
+
+The dragon is a near mirror, so one ray replaces its cone. The ray reads the
+volume at the mip level that the march would reach, so the reflection keeps the
+blur of its distance. The weight matches the cone: `0.25 * (1 + diffusion) *
+pow(diffusion + 1, 0.8)`. Every other light path comes from the volume, as in
+the reference. The glass keeps its cone, because a ray would skip the glass
+body and lose the cyan that the reference picture shows.
 
 The output is gamma 2.2 only. The reference has no tone curve.
 
-The scene holds 877k triangles. The object files load in about 1.4 s. The
-volume build takes about 80 ms. A 660x660 frame takes about 1.5 s with the
-shadow, indirect, glossy and glass passes on. One trace per pixel is what the
-reference does; a trace shared by a 2 by 4 block is about five times faster and
-shows a grid on a flat wall.
+The scene holds 877k triangles. The object files load in about 1.4 s, and the
+BVH build adds about 1 s. The volume build takes about 80 ms. A 660x660 frame
+takes about 1.5 s with the shadow, indirect, glossy and glass passes on. The
+dragon's ray removes the longest specular march and saves about 10% of the
+frame. One trace per pixel is what the reference does. A trace shared by a 2 by
+4 block is about five times faster and shows a grid on a flat wall.
 
 
 ## How it works

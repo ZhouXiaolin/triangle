@@ -30,6 +30,10 @@ using mat4 = ::gl::mat<4,4,T>;
 
 constexpr float VOXEL = 1.0f / 64.0f;
 
+// The ray query takes a mask. Every instance carries this one, so the mask
+// keeps no surface out of the reflection.
+constexpr std::uint32_t MASK_SCENE = 0x01u;
+
 inline ::gl::vec3
 orthogonal(::gl::vec3 u) {
   u = ::gl::normalize(u);
@@ -199,6 +203,46 @@ refract_dir(::gl::vec3 v, ::gl::vec3 n) {
   float cos_i = ::std::max(-::gl::dot(v, n), 0.0f);
   float k = 1.0f - eta * eta * (1.0f - cos_i * cos_i);
   return ::gl::normalize(v * eta + n * (eta * cos_i - ::std::sqrt(k)));
+}
+
+// One ray for the specular term. The hit gives the exact surface, and the
+// volume gives the light that reaches it: the cone keeps the room's indirect
+// light and loses the voxel steps along the way. The read uses the level that
+// the march would reach at that distance, so a rough surface still blurs.
+inline ::gl::vec3
+trace_reflection(::gl::Tracing const& tracing, ::gl::Texture3D const& volume,
+                 ::gl::vec3 const& from, ::gl::vec3 const& direction,
+                 ::gl::vec3 const& lo, ::gl::vec3 const& inv,
+                 float diffusion) {
+  ::gl::RayQuery query;
+  query.initialize(tracing, ::gl::RayQuery::FlagOpaque, MASK_SCENE,
+                   from, 1e-3f, direction, 1e30f);
+  while (query.proceed())
+    query.confirm();
+
+  if (!query.committed())
+    return ::gl::vec3(0.0f);
+
+  // The volume stores premultiplied radiance, so the read of the hit surface
+  // already holds the light that the surface reflects. The ray needs no
+  // offset and no alpha weight: a single well placed read replaces the blur
+  // of the march.
+  ::gl::vec3 p = query.position();
+  float level = 0.1f * diffusion
+              * float(::std::log2(double(1.0f + query.t() / VOXEL)));
+  ::gl::vec4 s = ::gl::texture3d(volume, (p - lo) * inv,
+                                 ::std::min(level, 5.4f));
+
+  // The reference weights each step by `0.25 * (1 + diffusion)` and scales
+  // the sum by `pow(diffusion + 1, 0.8)`. One opaque read carries the same
+  // weight, so the ray and the cone agree on brightness. The stored radiance
+  // is premultiplied, so the read divides by the coverage first: a coarse
+  // level would otherwise fade to black where the surface is thin.
+  ::gl::vec3 radiance = s.w > 1e-3f
+    ? ::gl::vec3(s.x, s.y, s.z) / s.w
+    : ::gl::vec3(0.0f);
+  float gain = ::std::pow(diffusion + 1.0f, 0.8f);
+  return radiance * (0.25f * (1.0f + diffusion) * gain);
 }
 
 // Packs a unit normal into three 8-bit components.
@@ -523,6 +567,7 @@ public:
   UNIFORM(shadowOn, f);
   UNIFORM(bounceOn, f);
   UNIFORM(volume, ::gl::Texture3D);
+  UNIFORM(tracing, ::gl::Tracing);
   UNIFORM(voxelMin, ::gl::vec<3,T>);
   UNIFORM(voxelInvSize, ::gl::vec<3,T>);
   UNIFORM(giOn, T);
@@ -629,9 +674,17 @@ public:
         // The mirror direction of the surface, as the reference builds it from
         // the mesh normal.
         ::gl::vec3 refl = ::gl::normalize(wi - gn * (2.0f * ::gl::dot(wi, gn)));
-        ::gl::vec3 s = trace_specular(volume, gp, gn, refl, voxelMin,
-                                      voxelInvSize,
-                                      SPECULAR_DIFFUSION[int(mid[l] + 0.5f)]);
+        int material = int(mid[l] + 0.5f);
+        float diffusion = SPECULAR_DIFFUSION[material];
+
+        // The dragon is close to a mirror, so a ray gives a sharper reflection
+        // than the volume can. The bunny blurs its reflection, and only the
+        // cone reads that blur.
+        ::gl::vec3 s = material == DRAGON
+          ? trace_reflection(tracing, volume, gp, refl, voxelMin,
+                             voxelInvSize, diffusion)
+          : trace_specular(volume, gp, gn, refl, voxelMin, voxelInvSize,
+                           diffusion);
         sr[l] = s.x;
         sg[l] = s.y;
         sb[l] = s.z;
@@ -655,8 +708,8 @@ public:
         if (mid[l] < float(GLASS_BUNNY) - 0.5f || mid[l] > float(GLASS_BUNNY) + 0.5f)
           continue;
 
-        // The volume holds no glass, so a cone along the bent direction reads
-        // the room through it.
+        // The glass keeps the cone. A ray would skip the glass body, and the
+        // body carries the cyan that the reference picture shows.
         ::gl::vec3 gp(px[l], py[l], pz[l]);
         ::gl::vec3 gn = ::gl::normalize(::gl::vec3(nx[l], ny[l], nz[l]));
         ::gl::vec3 wi = ::gl::normalize(gp - ::gl::vec3(ex[l], ey[l], ez[l]));
@@ -856,6 +909,11 @@ struct Renderer::Impl {
 
   ::std::unique_ptr<Program> program;
 
+  // The BVH of the same triangles that the rasterizer draws. The reflection
+  // ray reads the first surface in front of the mirror direction.
+  ::gl::TracingBuilder builder;
+  ::gl::Tracing tracing;
+
   vct::Volume volume;
 
   ::gl::ComputeProgram<T, VoxelizeShader> voxelize;
@@ -986,6 +1044,19 @@ Renderer::Impl::build() {
   voxel_lo = volume.lo;
   voxel_inv = volume.inv_size;
 
+  // The reflection ray needs the geometry only, so every material joins one
+  // instance list. The vertex data already holds the world space transform.
+  for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m) {
+    std::uint32_t mesh = builder.add_mesh(
+      meshes[m].position.data(), std::uint32_t(meshes[m].position.size()),
+      meshes[m].index.data(), std::uint32_t(meshes[m].triangles()),
+      meshes[m].normal.data());
+    builder.add_instance(mesh, mat4(1.0f), MASK_SCENE);
+  }
+
+  builder.build();
+  tracing = builder.tracing();
+
   program = ::std::make_unique<Program>(triangles, 1);
   program->uniform.set("lightCenter", &light_center);
   program->uniform.set("lightRadiance", &light_radiance);
@@ -994,6 +1065,7 @@ Renderer::Impl::build() {
   program->uniform.set("bounceOn", &bounce_on);
   program->uniform.set("eye", &eye);
   program->uniform.set("volume", &volume.texture);
+  program->uniform.set("tracing", &tracing);
   program->uniform.set("voxelMin", &voxel_lo);
   program->uniform.set("voxelInvSize", &voxel_inv);
   program->uniform.set("giOn", &gi_on);
