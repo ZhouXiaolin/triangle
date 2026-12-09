@@ -652,13 +652,16 @@ namespace gl {
     }
 
     // A phase ends once all invocations have finished or reached a barrier.
-    // Each resume returns before any invocation starts the next phase.
+    // Completed invocations release their frames. Suspended invocations use
+    // the same job pool to continue after the group completes its phase.
     template<bool Group, bool SmallSerial, typename Stage>
     inline void
     run_workgroup(Stage *stages, size_t count, bool prefer_serial = false) {
-      if constexpr (!Group) {
-        stages[0].main();
+      if constexpr (!Group || ::std::is_void_v<decltype(stages[0].main())>) {
+        for (size_t i = 0; i < count; ++i)
+          stages[i].main();
       } else {
+        bool serial = prefer_serial || (SmallSerial && count <= 8);
         using Handle = ::std::coroutine_handle<detail::WorkgroupPromise>;
         struct Frames {
           detail::CoroutineArena arena;
@@ -673,28 +676,39 @@ namespace gl {
         auto *previous = detail::active_arena;
         detail::active_arena = &frames.arena;
         try {
-          for (size_t i=0; i<count; ++i)
-            frames.handles.push_back(stages[i].main().handle);
+          for (size_t i=0; i<count; ++i) {
+            Handle h = stages[i].main().handle;
+            if (serial)
+              h.resume();
+            if (h.done())
+              h.destroy();
+            else
+              frames.handles.push_back(h);
+          }
         } catch (...) {
           detail::active_arena = previous;
           throw;
         }
         detail::active_arena = previous;
 
-        bool serial = prefer_serial || (SmallSerial && count <= 8);
         auto resume = [&](size_t i) {
           Handle h = frames.handles[i];
           if (!h.done())
             h.resume();
         };
-        do {
+        while (!frames.handles.empty()) {
           if (serial) {
-            for (size_t i=0; i<count; ++i)
+            for (size_t i=0; i<frames.handles.size(); ++i)
               resume(i);
           } else {
-            job_system().parallel_for(count, resume, 1);
+            job_system().parallel_for(frames.handles.size(), resume, 1);
           }
-        } while (::std::ranges::any_of(frames.handles, [](Handle h) { return !h.done(); }));
+          ::std::erase_if(frames.handles, [](Handle h) {
+            if (!h.done()) return false;
+            h.destroy();
+            return true;
+          });
+        }
       }
     }
 
@@ -1100,10 +1114,10 @@ namespace gl {
 
       static_assert(local_size >= 1 && local_size <= 1024,
                     "compute local size is outside 1..1024");
-      static_assert(requires (Shader &s) {
-                      { s.main() } -> ::std::same_as<::gl::detail::WorkgroupTask>;
-                    },
-                    "COMPUTE_SHADER body must use GROUP_MAIN()");
+      static_assert(::std::is_void_v<decltype(::std::declval<Shader&>().main())>
+                    || ::std::is_same_v<decltype(::std::declval<Shader&>().main()),
+                                         ::gl::detail::WorkgroupTask>,
+                    "COMPUTE_SHADER body must use void main() or GROUP_MAIN()");
 
       void
       bind_shared(Shader *s, void *base) const {
@@ -1145,9 +1159,10 @@ namespace gl {
     return old;
   }
 
-  template<::std::integral T>
+  template<typename T>
+    requires (::std::integral<T> || ::std::is_same_v<T, float>)
   inline T
-  atomicMin(T *p, T v) {
+  atomicMin(T *p, ::std::type_identity_t<T> v) {
     ::std::atomic_ref<T> a(*p);
     T old = a.load(::std::memory_order_relaxed);
 
@@ -1157,33 +1172,12 @@ namespace gl {
     return old;
   }
 
-  inline float
-  atomicMin(float *p, float v) {
-    ::std::atomic_ref<float> a(*p);
-    float old = a.load(::std::memory_order_relaxed);
-
-    while (v < old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
-    }
-
-    return old;
-  }
-
-  template<::std::integral T>
+  template<typename T>
+    requires (::std::integral<T> || ::std::is_same_v<T, float>)
   inline T
-  atomicMax(T *p, T v) {
+  atomicMax(T *p, ::std::type_identity_t<T> v) {
     ::std::atomic_ref<T> a(*p);
     T old = a.load(::std::memory_order_relaxed);
-
-    while (v > old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
-    }
-
-    return old;
-  }
-
-  inline float
-  atomicMax(float *p, float v) {
-    ::std::atomic_ref<float> a(*p);
-    float old = a.load(::std::memory_order_relaxed);
 
     while (v > old && !a.compare_exchange_weak(old, v, ::std::memory_order_relaxed)) {
     }
@@ -1382,10 +1376,8 @@ namespace gl {
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
-// A compute shader. The body is a coroutine, like the task and mesh workgroup
-// stages. Use GROUP_MAIN and co_await barrier(). SHARED and barrier() are
-// always available. Each local invocation is one coroutine on the shared
-// work-stealing pool.
+// Every compute shader uses GROUP_MAIN(). co_return completes an invocation.
+// co_await barrier() suspends it until the workgroup completes the phase.
 #define COMPUTE_SHADER(T,F,N)                                           \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \

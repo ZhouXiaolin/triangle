@@ -1,6 +1,6 @@
 #pragma once
 
-// Scene loading for the voxel cone tracing example.
+// Scene loading shared by the VCT and DDGI examples.
 //
 // The reference scene keeps its models in object files and applies a transform
 // and a material to each one. This loader splits an object file at its `o` and
@@ -42,6 +42,19 @@ struct Placement {
   ::gl::vec3 position = ::gl::vec3(0.0f);
   ::gl::vec3 rotation = ::gl::vec3(0.0f);
   ::gl::vec3 scale = ::gl::vec3(1.0f);
+};
+
+// Shared by the VCT and DDGI examples. The boxes in cornell.obj are omitted.
+inline Placement const REFERENCE_PLACEMENTS[] = {
+  { "cornell.obj", 0, RED_WALL,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
+  { "cornell.obj", 1, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
+  { "cornell.obj", 2, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
+  { "cornell.obj", 3, BLUE_WALL,  { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
+  { "cornell.obj", 4, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
+  { "susanne.obj", -1, GLASS_BUNNY, { 0.07f, -0.49f, 0.36f }, { 0.0f, 0.30f, 0.0f }, { 0.23f, 0.23f, 0.23f } },
+  { "dragon.obj", -1, DRAGON,     { -0.28f, -0.52f, 0.0f }, { 0.0f, 2.1f, 0.0f }, { 1.3f, 1.3f, 1.3f } },
+  { "bunny.obj", -1, BUNNY,       { 0.44f, -0.52f, 0.0f }, { 0.0f, 0.4f, 0.0f }, { 0.31f, 0.31f, 0.31f } },
+  { "quad.obj", -1, LIGHT,        { 0.0f, 0.975f, 0.0f }, { -1.57079632679f, 1.57079632679f, 0.0f }, { 0.14f, 0.34f, 1.0f } }
 };
 
 namespace scene {

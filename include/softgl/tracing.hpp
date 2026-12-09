@@ -570,8 +570,8 @@ namespace gl {
     }
 
     // Continues the traversal. Returns true when an uncommitted candidate
-    // waits for confirm(). With FlagTerminateOnFirstHit the first hit is
-    // committed and the traversal stops.
+    // waits for confirm(). FlagOpaque commits hits internally and returns
+    // after finding the nearest hit. FlagTerminateOnFirstHit stops at any hit.
     bool
     proceed() {
       candidate_valid_ = false;
@@ -639,16 +639,21 @@ namespace gl {
                                   object_direction_, tmin_, nearest.t, hit_t, u, v))
             continue;
           nearest = { hit_t, u, v, std::uint32_t(instance_), primitive, true };
+          if (flags_ & FlagTerminateOnFirstHit)
+            break;
         }
 
         if (nearest.valid) {
           candidate_ = nearest;
           candidate_valid_ = true;
 
-          if (flags_ & FlagTerminateOnFirstHit) {
+          if (flags_ & (FlagOpaque | FlagTerminateOnFirstHit)) {
             confirm();
-            done_ = true;
-            return false;
+            if (flags_ & FlagTerminateOnFirstHit) {
+              done_ = true;
+              return false;
+            }
+            continue;
           }
           return true;
         }
@@ -848,19 +853,26 @@ namespace gl {
       if (det == 0.0f)
         return false;
 
-      float inv = 1.0f / det;
       vec3 s = origin - v0;
-      u = dot(s, p) * inv;
-      if (u < 0.0f || u > 1.0f)
+      float orientation = det < 0.0f ? -1.0f : 1.0f;
+      float denominator = det * orientation;
+      float numerator_u = dot(s, p) * orientation;
+      if (numerator_u < 0.0f || numerator_u > denominator)
         return false;
 
       vec3 q = cross(s, e1);
-      v = dot(direction, q) * inv;
-      if (v < 0.0f || u + v > 1.0f)
+      float numerator_v = dot(direction, q) * orientation;
+      if (numerator_v < 0.0f || numerator_u + numerator_v > denominator)
         return false;
 
-      t = dot(e2, q) * inv;
-      return t > tmin && t < tmax;
+      float numerator_t = dot(e2, q) * orientation;
+      if (numerator_t <= tmin * denominator || numerator_t >= tmax * denominator)
+        return false;
+      float inverse = 1.0f / denominator;
+      t = numerator_t * inverse;
+      u = numerator_u * inverse;
+      v = numerator_v * inverse;
+      return true;
     }
 
     Tracing const *tracing_ = nullptr;

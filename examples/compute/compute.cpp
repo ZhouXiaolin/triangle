@@ -6,7 +6,7 @@
 
 namespace {
 
-constexpr unsigned kCount = 1024;
+constexpr unsigned kCount = 1003;
 constexpr unsigned kLocal = 64;
 
 constexpr unsigned kGroupsX = 3;
@@ -48,6 +48,17 @@ struct ScaleShader {
         s += tile[j];
       ::gl::atomicAdd(sum, s);
     }
+
+    // Read the next invocation before any invocation overwrites shared data.
+    float next = tile[(gl_LocalInvocationIndex + 1) % kLocal];
+    co_await barrier();
+    tile[gl_LocalInvocationIndex] = next;
+    co_await barrier();
+    if (i < count)
+      output[i] = tile[(gl_LocalInvocationIndex + kLocal - 1) % kLocal];
+    if (i >= count)
+      co_return;
+    co_await barrier();
   }
 };
 
@@ -63,7 +74,6 @@ struct CoordShader {
     unsigned index = ((id.z * gl_NumWorkGroups.y + id.y) * stride) + id.x;
 
     ids[index] = uvec4(id, gl_LocalInvocationIndex);
-
     co_return;
   }
 };
@@ -94,7 +104,7 @@ main() {
   program.buffer.set("peak", &peak_ptr);
 
   ::gl::Context context;
-  context.dispatch(program, kCount / kLocal);
+  context.dispatch(program, (kCount + kLocal - 1) / kLocal);
 
   bool ok = true;
   float expected_sum = 0.0f;
@@ -117,6 +127,14 @@ main() {
 
   if (counter != kCount || peak != kCount - 1) {
     ::std::printf("atomic mismatch: counter %u, peak %u\n", counter, peak);
+    ok = false;
+  }
+
+  float low = 2.0f, high = -2.0f;
+  ::gl::atomicMin(&low, 1);
+  ::gl::atomicMax(&high, 1.5);
+  if (low != 1.0f || high != 1.5f) {
+    ::std::printf("float atomic min/max mismatch\n");
     ok = false;
   }
 

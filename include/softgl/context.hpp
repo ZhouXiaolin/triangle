@@ -848,9 +848,6 @@ namespace gl {
     T c1 = T(0.5) * (e1x + e1y) - (e1x * v2.x + e1y * v2.y);
     T c2 = T(0.5) * (e2x + e2y) - (e2x * v0.x + e2y * v0.y);
 
-    T mn0x = ::std::min(e0x, T(0)), mn0y = ::std::min(e0y, T(0));
-    T mn1x = ::std::min(e1x, T(0)), mn1y = ::std::min(e1y, T(0));
-    T mn2x = ::std::min(e2x, T(0)), mn2y = ::std::min(e2y, T(0));
     T mx0x = ::std::max(e0x, T(0)), mx0y = ::std::max(e0y, T(0));
     T mx1x = ::std::max(e1x, T(0)), mx1y = ::std::max(e1y, T(0));
     T mx2x = ::std::max(e2x, T(0)), mx2y = ::std::max(e2y, T(0));
@@ -892,12 +889,10 @@ namespace gl {
     struct Rect { int x0, y0, x1, y1; };
 
     // Evaluates one 2-wide, `rows`-tall block of pixels: one fragment call.
-    // `whole` means the traversal already proved that every pixel is inside,
-    // so no edge test is needed.
-    auto quad = [&](Rect const& r, int x, int y, T r0, T r1, T r2, bool whole) {
-      if (!whole && (r0 + mx0x + T(rows - 1) * mx0y < 0
+    auto quad = [&](Rect const& r, int x, int y, T r0, T r1, T r2) {
+      if (r0 + mx0x + T(rows - 1) * mx0y < 0
                   || r1 + mx1x + T(rows - 1) * mx1y < 0
-                  || r2 + mx2x + T(rows - 1) * mx2y < 0))
+                  || r2 + mx2x + T(rows - 1) * mx2y < 0)
         return;
 
       T rd = r0 * v0.w + r1 * v1.w + r2 * v2.w;
@@ -912,10 +907,9 @@ namespace gl {
         T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
         T wd = rd + T(dx) * dax + T(dy) * day;
 
-        bool inside = whole
-          || ((w0 > 0 || (w0 == 0 && tl0))
+        bool inside = (w0 > 0 || (w0 == 0 && tl0))
            && (w1 > 0 || (w1 == 0 && tl1))
-           && (w2 > 0 || (w2 == 0 && tl2)));
+           && (w2 > 0 || (w2 == 0 && tl2));
 
         int x1p = x + dx, y1p = y + dy;
 
@@ -1053,74 +1047,18 @@ namespace gl {
       }
     };
 
-    // Hierarchical tile traversal. A tile is rejected when one edge is
-    // outside at all four corners, and accepted when every edge is inside
-    // at all four corners. Only partial tiles are subdivided.
-    Rect stack[64];
-    int sp = 0;
-    stack[sp++] = { minx, miny, maxx, maxy };
-
-    while (sp > 0) {
-      Rect r = stack[--sp];
-
-      int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
-
-      T a0 = e0x * T(r.x0) + e0y * T(r.y0) + c0;
-      T a1 = e1x * T(r.x0) + e1y * T(r.y0) + c1;
-      T a2 = e2x * T(r.x0) + e2y * T(r.y0) + c2;
-
-      T lo0 = a0 + mn0x * T(rw) + mn0y * T(rh);
-      T lo1 = a1 + mn1x * T(rw) + mn1y * T(rh);
-      T lo2 = a2 + mn2x * T(rw) + mn2y * T(rh);
-      T hi0 = a0 + mx0x * T(rw) + mx0y * T(rh);
-      T hi1 = a1 + mx1x * T(rw) + mx1y * T(rh);
-      T hi2 = a2 + mx2x * T(rw) + mx2y * T(rh);
-
-      if (hi0 < 0 || hi1 < 0 || hi2 < 0)
-        continue;
-
-      if (lo0 > 0 && lo1 > 0 && lo2 > 0) {
-        T b0 = a0, b1 = a1, b2 = a2;
-        T sx0 = T(2) * e0x, sx1 = T(2) * e1x, sx2 = T(2) * e2x;
-
-        T vy0 = T(rows) * e0y, vy1 = T(rows) * e1y, vy2 = T(rows) * e2y;
-
-        for (int y=r.y0; y<=r.y1; y+=rows) {
-          T q0 = b0, q1 = b1, q2 = b2;
-
-          for (int x=r.x0; x<=r.x1; x+=2) {
-            quad(r, x, y, q0, q1, q2, true);
-            q0 += sx0;
-            q1 += sx1;
-            q2 += sx2;
-          }
-
-          b0 += vy0;
-          b1 += vy1;
-          b2 += vy2;
-        }
-      } else if (rw <= 1 && rh <= rows - 1) {
-        quad(r, r.x0, r.y0, a0, a1, a2, false);
-      } else {
-        int w = rw + 1, h = rh + 1;
-
-        if (w >= h) {
-          int mx = r.x0 + ((w / 2) & ~1);
-
-          if (mx <= r.x0)
-            mx = r.x0 + 2;
-
-          stack[sp++] = { mx, r.y0, r.x1, r.y1 };
-          stack[sp++] = { r.x0, r.y0, mx - 1, r.y1 };
-        } else {
-          int my = r.y0 + ((h / 2) & ~1);
-
-          if (my <= r.y0)
-            my = r.y0 + 2;
-
-          stack[sp++] = { r.x0, my, r.x1, r.y1 };
-          stack[sp++] = { r.x0, r.y0, r.x1, my - 1 };
-        }
+    // Binning already bounds this rectangle to a small tile. Walk fragment
+    // blocks directly instead of constructing another subdivision tree.
+    Rect r {minx, miny, maxx, maxy};
+    for (int y = miny; y <= maxy; y += rows) {
+      T q0 = e0x * T(minx) + e0y * T(y) + c0;
+      T q1 = e1x * T(minx) + e1y * T(y) + c1;
+      T q2 = e2x * T(minx) + e2y * T(y) + c2;
+      for (int x = minx; x <= maxx; x += 2) {
+        quad(r, x, y, q0, q1, q2);
+        q0 += T(2) * e0x;
+        q1 += T(2) * e1x;
+        q2 += T(2) * e2x;
       }
     }
   }

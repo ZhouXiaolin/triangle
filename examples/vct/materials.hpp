@@ -28,13 +28,10 @@ constexpr float ALBEDO[MATERIAL_COUNT][3] = {
   { 1.000f, 1.000f, 1.000f }  // light
 };
 
-// Fraction of a ray that a surface voxel blocks. The reference derives this
-// from the transparency, and the glass then leaves an empty voxel, which the
-// refraction cone reads as black. The glass keeps part of its cyan body here
-// instead, so the cone and the floor around it pick the colour up as the
-// reference screenshot shows.
+// Shared surface-layer weight for DDGI and VCT.
+// The VCT injector derives the same value from TRANSPARENCY.
 constexpr float OPACITY[MATERIAL_COUNT] = {
-  1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 1.0f
+  1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.1296f, 1.0f
 };
 
 // Blur of the voxel specular reflection. A larger value reads a coarser mip.
@@ -47,8 +44,9 @@ constexpr float DIFFUSE_REFLECTIVITY[MATERIAL_COUNT] = {
   1.0f, 1.0f, 1.0f, 0.0f, 0.4f, 0.0f, 1.0f
 };
 
-// How much of the light passes through instead of reflecting. The glass
-// diffuses its cyan colour and bends the rest of the light.
+// How much of the light passes through instead of reflecting. The source scene
+// exposes this as a tweakable value. The screenshot needs a nonzero glass
+// voxel, so the example keeps 0.4 and applies the reference alpha conversion.
 constexpr float TRANSPARENCY[MATERIAL_COUNT] = {
   0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.4f, 0.0f
 };

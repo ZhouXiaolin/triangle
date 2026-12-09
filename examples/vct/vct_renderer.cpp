@@ -25,15 +25,9 @@ using mat4 = ::gl::mat<4,4,T>;
 
 // ---------------------------------------------------------------------------
 // Shading helpers. The cone tracer is the reference implementation's march.
-// Its constants are in world units: the room is two units wide, so one
-// reference voxel is 1/64 of a unit.
+// Its constants are in world units, and the voxel size follows the requested
+// volume resolution.
 // ---------------------------------------------------------------------------
-
-constexpr float VOXEL = 1.0f / 64.0f;
-
-// The ray query takes a mask. Every instance carries this one, so the mask
-// keeps no surface out of the reflection.
-constexpr std::uint32_t MASK_SCENE = 0x01u;
 
 // A pixel with no geometry keeps the colour of the window.
 constexpr unsigned char CLEAR_B = 0x10u;
@@ -51,32 +45,48 @@ orthogonal(::gl::vec3 u) {
   return ::gl::normalize(::gl::cross(u, v));
 }
 
+struct ConeStep {
+  float distance;
+  float level;
+  float weight;
+  float inverse_radius;
+};
+
+struct ConeSchedule {
+  ::std::array<ConeStep,40> steps{};
+  unsigned count = 0;
+};
+
+ConeSchedule
+make_cone_schedule(float voxel) {
+  constexpr float spread = 0.325f;
+  ConeSchedule result;
+  float distance = voxel * 12.5f;
+  while (result.count < result.steps.size() && distance < 1.414213f) {
+    float level = ::std::log2(1.0f + spread * distance / voxel);
+    float advance = (level + 1.0f) * (level + 1.0f);
+    result.steps[result.count++] = {
+      distance, ::std::min(level, 5.4f),
+      0.075f * advance,
+      2.0f / (spread * distance)
+    };
+    distance += advance * voxel * 2.0f;
+  }
+  return result;
+}
+
 // One diffuse cone accumulates radiance over the reference march.
 inline ::gl::vec3
 trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
            ::gl::vec3 const& direction, ::gl::vec3 const& lo,
-           ::gl::vec3 const& inv) {
-  struct Step { float distance, lod, weight, inverse_radius; };
-  static auto const steps = [] {
-    constexpr float spread = 0.325f;
-    std::vector<Step> result;
-    float distance = VOXEL * 12.5f;
-    for (int i=0; i<40 && distance<1.414213f; ++i) {
-      float level = ::std::log2(1.0f + spread * distance / VOXEL);
-      float step = (level + 1.0f) * (level + 1.0f);
-      result.push_back({distance, ::std::min(level, 5.4f), 0.075f * step,
-                        2.0f / (spread * distance)});
-      distance += step * VOXEL * 2.0f;
-    }
-    return result;
-  }();
-
+           ::gl::vec3 const& inv, ConeSchedule const& schedule) {
   ::gl::vec4 acc(0.0f);
   auto extent = 1.0f / inv;
-  for (auto const& step : steps) {
+  for (unsigned i=0; i<schedule.count; ++i) {
     if (acc.w >= 1.0f)
       break;
 
+    ConeStep const& step = schedule.steps[i];
     ::gl::vec3 uv = (from + direction * step.distance - lo) * inv;
     // The cone footprint can still overlap the volume after its centre
     // leaves it. Fade the clamped sample over that remaining radius.
@@ -84,15 +94,16 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f ||
         uv.z < 0.0f || uv.z > 1.0f) {
       auto outside = ::gl::max(::gl::max(-uv, uv - 1.0f), 0.0f);
-      auto overlap = ::gl::max(1.0f - outside * extent * step.inverse_radius, 0.0f);
+      auto overlap = ::gl::max(
+        1.0f - outside * extent * step.inverse_radius, 0.0f);
       weight = overlap.x * overlap.y * overlap.z;
-      if (weight <= 0.0f)
-        continue;
     }
 
-    ::gl::vec4 s = ::gl::texture3d(volume, uv, step.lod);
-    float occlusion = 1.0f - s.w;
-    acc += s * (step.weight * weight * occlusion * occlusion);
+    if (weight > 0.0f) {
+      ::gl::vec4 s = ::gl::texture3d(volume, uv, step.level);
+      float occlusion = 1.0f - s.w;
+      acc += s * (step.weight * weight * occlusion * occlusion);
+    }
   }
 
   // `pow(x, 1.5)` is `x * sqrt(x)`, and the sum is never negative here.
@@ -108,10 +119,11 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
 inline ::gl::vec3
 trace_indirect(::gl::Texture3D const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& lo,
-               ::gl::vec3 const& inv) {
+               ::gl::vec3 const& inv, float voxel,
+               ConeSchedule const& schedule) {
   // The cones start a few voxels off the surface. The offset removes artifacts
   // from the dark voxels that hold the surface itself.
-  ::gl::vec3 from = p + n * (VOXEL * 3.828427f);
+  ::gl::vec3 from = p + n * (voxel * 3.828427f);
   ::gl::vec3 o = orthogonal(n);
   ::gl::vec3 o2 = ::gl::normalize(::gl::cross(o, n));
 
@@ -124,14 +136,37 @@ trace_indirect(::gl::Texture3D const& volume, ::gl::vec3 const& p,
 
   ::gl::vec3 const axis[8] = { o, -o, o2, -o2, corner, -corner, corner2, -corner2 };
 
-  ::gl::vec3 acc = trace_cone(volume, from + n * offset, n, lo, inv);
+  ::gl::vec3 acc = trace_cone(volume, from + n * offset, n, lo, inv, schedule);
 
   for (int i=0; i<8; ++i) {
     ::gl::vec3 direction = ::gl::normalize(n + axis[i] * mix);
-    acc += trace_cone(volume, from + axis[i] * offset, direction, lo, inv);
+    acc += trace_cone(volume, from + axis[i] * offset, direction, lo, inv,
+                      schedule);
   }
 
   return acc * 0.52f;
+}
+
+struct SpecularStep {
+  float distance;
+  float level;
+};
+
+struct SpecularSchedule {
+  ::std::array<SpecularStep,160> steps{};
+  unsigned count = 0;
+};
+
+SpecularSchedule
+make_specular_schedule(float diffusion, float voxel) {
+  SpecularSchedule result;
+  float distance = voxel * 8.0f;
+  while (result.count < result.steps.size() && distance < 2.5f) {
+    float level = 0.1f * diffusion * ::std::log2(1.0f + distance / voxel);
+    result.steps[result.count++] = {distance, ::std::min(level, 5.4f)};
+    distance += voxel * (1.0f + 0.125f * level);
+  }
+  return result;
 }
 
 // One specular cone. The reflection blurs with the material's specular
@@ -140,30 +175,29 @@ inline ::gl::vec3
 trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& direction,
                ::gl::vec3 const& lo, ::gl::vec3 const& inv,
-               float diffusion) {
-  ::gl::vec3 from = p + n * (VOXEL * 8.0f);
+               float diffusion, float voxel,
+               SpecularSchedule const& schedule) {
+  ::gl::vec3 from = p + n * (voxel * 8.0f);
   ::gl::vec4 acc(0.0f);
-  float distance = VOXEL * 8.0f;
 
-  for (int i=0; i<160; ++i) {
-    if (distance >= 2.5f || acc.w >= 1.0f)
+  for (unsigned i=0; i<schedule.count; ++i) {
+    if (acc.w >= 1.0f)
       break;
 
-    ::gl::vec3 uv = (from + direction * distance - lo) * inv;
+    SpecularStep const& step = schedule.steps[i];
+    ::gl::vec3 uv = (from + direction * step.distance - lo) * inv;
 
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f ||
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
-    float level = 0.1f * diffusion * ::std::log2(1.0f + distance / VOXEL);
-    ::gl::vec4 s = ::gl::texture3d(volume, uv, ::std::min(level, 5.4f));
+    ::gl::vec4 s = ::gl::texture3d(volume, uv, step.level);
 
     float weight = 0.25f * (1.0f + diffusion) * (1.0f - acc.w);
     acc.x += s.x * s.w * weight;
     acc.y += s.y * s.w * weight;
     acc.z += s.z * s.w * weight;
     acc.w += 0.25f * s.w * (1.0f - acc.w);
-    distance += VOXEL * (1.0f + 0.125f * level);
   }
 
   float gain = ::std::pow(diffusion + 1.0f, 0.8f);
@@ -195,38 +229,39 @@ struct ShadowStep {
   }
 };
 
-using ShadowSteps = ::std::array<ShadowStep,192>;
+using ShadowSteps = ::std::array<ShadowStep,512>;
 
 ShadowSteps
-shadow_steps(int levels) {
+shadow_steps(int levels, float voxel) {
   ShadowSteps result{};
-  float distance = 3.0f * VOXEL;
+  float distance = 3.0f * voxel;
   for (auto& step : result) {
+    if (distance >= 2.5f)
+      break;
     float sq = distance * distance;
     step.distance = distance;
     step.add_lod(1.0f + 0.75f * sq, levels - 1, 0.062f);
     step.add_lod(4.5f * sq, levels - 1, 0.135f);
-    distance += 0.9f * VOXEL * (1.0f + 0.05f * sq);
+    distance += 0.9f * voxel * (1.0f + 0.05f * sq);
   }
   return result;
 }
 
 // One shadow cone, as in the reference. It marches from the surface toward the
-// light. Each step reads two mip levels of the cone along the axis, so the
-// result is a smooth blend of the occluders near the light path. The march
-// covers one voxel per step at the start and widens with the distance squared.
+// light. Each step reads two mip levels along the cone, so translucent voxels
+// blend into a soft shadow.
 inline float
 trace_shadow(::gl::Texture3DAlpha8 const& volume,
              ShadowSteps const& steps, ::gl::vec3 const& p,
              ::gl::vec3 const& n, ::gl::vec3 const& direction, float target,
-             ::gl::vec3 const& lo, ::gl::vec3 const& inv) {
+             ::gl::vec3 const& lo, ::gl::vec3 const& inv, float voxel) {
   // The offset removes the dark voxels that hold the surface itself.
   ::gl::vec3 from = p + n * 0.05f;
-  const float stop = target - 16.0f * VOXEL;
+  const float stop = target - 16.0f * voxel;
 
   float acc = 0.0f;
   for (auto const& step : steps) {
-    if (step.distance >= stop)
+    if (step.distance <= 0.0f || step.distance >= stop)
       break;
 
     ::gl::vec3 uv = (from + direction * step.distance - lo) * inv;
@@ -257,45 +292,6 @@ refract_dir(::gl::vec3 v, ::gl::vec3 n) {
   float cos_i = ::std::max(-::gl::dot(v, n), 0.0f);
   float k = 1.0f - eta * eta * (1.0f - cos_i * cos_i);
   return ::gl::normalize(v * eta + n * (eta * cos_i - ::std::sqrt(k)));
-}
-
-// One ray for the specular term. The hit gives the exact surface, and the
-// volume gives the light that reaches it: the cone keeps the room's indirect
-// light and loses the voxel steps along the way. The read uses the level that
-// the march would reach at that distance, so a rough surface still blurs.
-inline ::gl::vec3
-trace_reflection(::gl::Tracing const& tracing, ::gl::Texture3D const& volume,
-                 ::gl::vec3 const& from, ::gl::vec3 const& direction,
-                 ::gl::vec3 const& lo, ::gl::vec3 const& inv,
-                 float diffusion) {
-  ::gl::RayQuery query;
-  query.initialize(tracing, ::gl::RayQuery::FlagOpaque, MASK_SCENE,
-                   from, 1e-3f, direction, 1e30f);
-  while (query.proceed())
-    query.confirm();
-
-  if (!query.committed())
-    return ::gl::vec3(0.0f);
-
-  // The volume stores premultiplied radiance, so the read of the hit surface
-  // already holds the light that the surface reflects. The ray needs no
-  // offset and no alpha weight: a single well placed read replaces the blur
-  // of the march.
-  ::gl::vec3 p = query.position();
-  float level = 0.1f * diffusion * ::std::log2(1.0f + query.t() / VOXEL);
-  ::gl::vec4 s = ::gl::texture3d(volume, (p - lo) * inv,
-                                 ::std::min(level, 5.4f));
-
-  // The reference weights each step by `0.25 * (1 + diffusion)` and scales
-  // the sum by `pow(diffusion + 1, 0.8)`. One opaque read carries the same
-  // weight, so the ray and the cone agree on brightness. The stored radiance
-  // is premultiplied, so the read divides by the coverage first: a coarse
-  // level would otherwise fade to black where the surface is thin.
-  ::gl::vec3 radiance = s.w > 1e-3f
-    ? ::gl::vec3(s.x, s.y, s.z) / s.w
-    : ::gl::vec3(0.0f);
-  float gain = ::std::pow(diffusion + 1.0f, 0.8f);
-  return radiance * (0.25f * (1.0f + diffusion) * gain);
 }
 
 // Packs a unit normal into three 8-bit components.
@@ -575,7 +571,7 @@ struct InjectShader {
 
       vec3 albedo(ALBEDO[mat][0], ALBEDO[mat][1], ALBEDO[mat][2]);
 
-      float opacity = OPACITY[mat];
+      float opacity = ::std::pow(1.0f - TRANSPARENCY[mat], 4.0f);
       vec3 radiance_value(0.0f);
 
       if (mat == LIGHT) {
@@ -692,9 +688,9 @@ struct ShadeShader {
   UNIFORM(camera, Camera);
   UNIFORM(lightCenter, vec3);
   UNIFORM(lightRadiance, float);
-  UNIFORM(ambient, float);
   UNIFORM(voxelMin, vec3);
   UNIFORM(voxelInvSize, vec3);
+  UNIFORM(voxelSize, float);
   UNIFORM(shadowOn, bool);
   UNIFORM(giOn, bool);
   UNIFORM(glossyOn, bool);
@@ -702,7 +698,8 @@ struct ShadeShader {
   UNIFORM(volume, ::gl::Texture3D);
   UNIFORM(opacity, ::gl::Texture3DAlpha8 const*);
   UNIFORM(shadowSteps, ShadowSteps const*);
-  UNIFORM(tracing, ::gl::Tracing);
+  UNIFORM(coneSteps, ConeSchedule const*);
+  UNIFORM(specularSteps, SpecularSchedule const*);
   BUFFER(gbuffer, float const*);
   BUFFER(depth, float const*);
   BUFFER(color, unsigned char*);
@@ -746,48 +743,58 @@ struct ShadeShader {
       float distance = ::gl::length(to_light);
       vec3 light_dir = distance > 0.0f ? to_light / distance : vec3(0.0f);
       float kd = DIFFUSE_REFLECTIVITY[id];
-      vec3 indirect = giOn && kd > 0.0f
-        ? trace_indirect(volume, s.p, s.n, voxelMin, voxelInvSize) : vec3(0.0f);
-
       vec3 alb = albedo(id);
-      vec3 reflected = ::gl::normalize(::gl::reflect(wi, s.n));
-      bool glass = id == unsigned(GLASS_BUNNY);
-      vec3 refracted = glass ? refract_dir(wi, s.n) : vec3(0.0f);
+      float reflectivity = REFLECTIVITY[id];
       float diffusion = SPECULAR_DIFFUSION[id];
-      vec3 glossy(0.0f);
-      if (glass && bounceOn)
-        glossy = trace_specular(volume, s.p, s.n, refracted, voxelMin, voxelInvSize, diffusion);
-      if (glossyOn && id == unsigned(DRAGON))
-        glossy = trace_reflection(tracing, volume, s.p, reflected, voxelMin, voxelInvSize, diffusion);
-      if (glossyOn && id == unsigned(BUNNY))
-        glossy = trace_specular(volume, s.p, s.n, reflected, voxelMin, voxelInvSize, diffusion);
-
       float transparency = TRANSPARENCY[id];
-      float cos_surface = ::std::max(::gl::dot(s.n, light_dir), 0.0f);
-      float angle = ::std::max(::gl::dot(reflected, light_dir), 0.0f);
-      float bent = transparency * ::std::max(::gl::dot(refracted, light_dir), 0.0f);
-      float specular_angle = ::std::max(angle, bent);
-      float shadow = 1.0f;
-      if (shadowOn && distance > 1e-6f && (cos_surface > 0.0f || specular_angle > 0.0f))
-        shadow = trace_shadow(*opacity, *shadowSteps, s.p, s.n, light_dir,
-                              distance, voxelMin, voxelInvSize);
 
+      vec3 color(0.0f);
+      if (giOn && kd * (1.0f - transparency) > 0.01f)
+        color += trace_indirect(volume, s.p, s.n, voxelMin, voxelInvSize,
+                                voxelSize, *coneSteps)
+               * (alb + vec3(0.001f)) * kd;
+
+      vec3 reflected = ::gl::normalize(::gl::reflect(wi, s.n));
+      if (glossyOn && reflectivity * (1.0f - transparency) > 0.01f)
+        color += trace_specular(volume, s.p, s.n, reflected, voxelMin,
+                                voxelInvSize, diffusion, voxelSize,
+                                specularSteps[id])
+               * alb * reflectivity;
+
+      vec3 refracted(0.0f);
+      if (transparency > 0.01f) {
+        refracted = refract_dir(wi, s.n);
+        if (bounceOn) {
+          vec3 middle = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
+          vec3 glass_tint = alb + (middle - alb) * transparency;
+          vec3 transmitted = trace_specular(
+            volume, s.p, s.n, refracted, voxelMin, voxelInvSize, diffusion,
+            voxelSize, specularSteps[id]) * glass_tint;
+          color = color + (transmitted - color) * transparency;
+        }
+      }
+
+      float diffuse_angle = ::std::max(::gl::dot(s.n, light_dir), 0.0f);
+      float reflection_angle = ::std::max(::gl::dot(reflected, light_dir), 0.0f);
+      float refractive_angle = transparency > 0.01f
+        ? transparency * ::std::max(::gl::dot(refracted, light_dir), 0.0f)
+        : 0.0f;
+      float specular_angle = ::std::max(reflection_angle, refractive_angle);
+      float shadow = 1.0f;
+      if (shadowOn && distance > 1e-6f &&
+          diffuse_angle * (1.0f - transparency) > 0.0f)
+        shadow = trace_shadow(*opacity, *shadowSteps, s.p, s.n, light_dir,
+                              distance, voxelMin, voxelInvSize, voxelSize);
+
+      diffuse_angle = ::std::min(shadow, diffuse_angle);
+      specular_angle = ::std::min(shadow, specular_angle);
       float falloff = distance * 1.1f;
       float attenuation = 1.0f / (1.0f + falloff * falloff);
       float light = lightRadiance * attenuation * 0.96f;
       float phong = 1.0f / (1.0f + 0.25f * diffusion);
-      float glint = 4.0f * light * ::std::pow(::std::min(shadow, specular_angle), phong * 65.0f);
-      float direct = light * ::std::min(shadow, cos_surface) * (1.0f - transparency);
-
-      float sky = 0.65f + 0.35f * ::std::max(s.n.y, 0.0f);
-      vec3 color = alb * (direct * kd + glint * REFLECTIVITY[id] + ambient * sky);
-      color = color + alb * (indirect * kd);
-
-      // The reflection takes the albedo as its specular colour. The glass
-      // tints its read half way from its own colour to white.
-      vec3 tint = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
-      vec3 spec = glass ? tint : alb * REFLECTIVITY[id];
-      color = color + spec * glossy;
+      float glint = 4.0f * ::std::pow(specular_angle, phong * 65.0f);
+      float direct_diffuse = diffuse_angle * (1.0f - transparency);
+      color += light * alb * (kd * direct_diffuse + reflectivity * glint);
 
       // Gamma only. The reference has no tone curve, so the walls keep their
       // saturated colour.
@@ -841,15 +848,14 @@ struct Renderer::Impl {
   // The geometry pass.
   ::std::unique_ptr<Program> program;
 
-  // The BVH of the same triangles that the rasterizer draws. The reflection
-  // ray reads the first surface in front of the mirror direction.
-  ::gl::TracingBuilder builder;
-  ::gl::Tracing tracing;
-
   vct::Volume volume;
   ::gl::Texture3DAlpha8 opacity;
+  ConeSchedule cone_schedule;
+  SpecularSchedule specular_schedule[MATERIAL_COUNT];
   ShadowSteps shadow_schedule;
   ::gl::Texture3DAlpha8 const* opacity_ptr = &opacity;
+  ConeSchedule const* cone_schedule_ptr = &cone_schedule;
+  SpecularSchedule const* specular_schedule_ptr = specular_schedule;
   ShadowSteps const* shadow_steps_ptr = &shadow_schedule;
 
   ::gl::ComputeProgram<T, VoxelizeShader> voxelize;
@@ -873,9 +879,9 @@ struct Renderer::Impl {
   Camera camera;
   vec3 voxel_lo;
   vec3 voxel_inv;
+  float voxel_size_plain = 1.0f / 64.0f;
   vec3 light_center_plain;
   float light_radiance_plain = 1.0f;
-  float ambient_plain = 0.0f;
 
   ::gl::Context context;
   ::gl::PipelineState state;
@@ -920,18 +926,6 @@ Renderer::Impl::build() {
   // The reference scene: five walls of the Cornell box, the dragon, the bunny,
   // the glass bunny and the light quad. The two boxes of the object file stay
   // out of the scene.
-  static Placement const PLACEMENTS[] = {
-    { "cornell.obj", 0, RED_WALL,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
-    { "cornell.obj", 1, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
-    { "cornell.obj", 2, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
-    { "cornell.obj", 3, BLUE_WALL,  { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
-    { "cornell.obj", 4, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
-    { "susanne.obj", -1, GLASS_BUNNY, { 0.07f, -0.49f, 0.36f }, { 0.0f, 0.30f, 0.0f }, { 0.23f, 0.23f, 0.23f } },
-    { "dragon.obj", -1, DRAGON,     { -0.28f, -0.52f, 0.0f }, { 0.0f, 2.1f, 0.0f }, { 1.3f, 1.3f, 1.3f } },
-    { "bunny.obj", -1, BUNNY,       { 0.44f, -0.52f, 0.0f }, { 0.0f, 0.4f, 0.0f }, { 0.31f, 0.31f, 0.31f } },
-    { "quad.obj", -1, LIGHT,        { 0.0f, 0.975f, 0.0f }, { -1.57079632679f, 1.57079632679f, 0.0f }, { 0.14f, 0.34f, 1.0f } }
-  };
-
   std::string dir = asset_dir;
 
   if (!dir.empty() && dir.back() != '/')
@@ -939,7 +933,7 @@ Renderer::Impl::build() {
 
   ::gl::vec3 scene_lo(1e30f), scene_hi(-1e30f);
 
-  if (!load_scene(dir, PLACEMENTS, sizeof(PLACEMENTS) / sizeof(PLACEMENTS[0]),
+  if (!load_scene(dir, REFERENCE_PLACEMENTS, std::size(REFERENCE_PLACEMENTS),
                   meshes))
     throw std::runtime_error("cannot load scene from " + dir);
 
@@ -986,19 +980,11 @@ Renderer::Impl::build() {
 
   voxel_lo = volume.lo;
   voxel_inv = volume.inv_size;
-
-  // The reflection ray needs the geometry only, so every material joins one
-  // instance list. The vertex data already holds the world space transform.
-  for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m) {
-    std::uint32_t mesh = builder.add_mesh(
-      meshes[m].position.data(), std::uint32_t(meshes[m].position.size()),
-      meshes[m].index.data(), std::uint32_t(meshes[m].triangles()),
-      meshes[m].normal.data());
-    builder.add_instance(mesh, mat4(1.0f), MASK_SCENE);
-  }
-
-  builder.build();
-  tracing = builder.tracing();
+  voxel_size_plain = 1.0f / float(voxel_dim);
+  cone_schedule = make_cone_schedule(voxel_size_plain);
+  for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m)
+    specular_schedule[m] = make_specular_schedule(
+      SPECULAR_DIFFUSION[m], voxel_size_plain);
 
   constexpr auto batch = Mesh<T>::triangles_per_group;
   auto groups = (triangles + batch - 1) / batch;
@@ -1016,9 +1002,9 @@ Renderer::Impl::build() {
   shade_pass.uniform.set("camera", &camera);
   shade_pass.uniform.set("lightCenter", &light_center_plain);
   shade_pass.uniform.set("lightRadiance", &light_radiance_plain);
-  shade_pass.uniform.set("ambient", &ambient_plain);
   shade_pass.uniform.set("voxelMin", &voxel_lo);
   shade_pass.uniform.set("voxelInvSize", &voxel_inv);
+  shade_pass.uniform.set("voxelSize", &voxel_size_plain);
   shade_pass.uniform.set("shadowOn", &shadows);
   shade_pass.uniform.set("giOn", &gi);
   shade_pass.uniform.set("glossyOn", &glossy);
@@ -1026,7 +1012,8 @@ Renderer::Impl::build() {
   shade_pass.uniform.set("volume", &volume.texture);
   shade_pass.uniform.set("opacity", &opacity_ptr);
   shade_pass.uniform.set("shadowSteps", &shadow_steps_ptr);
-  shade_pass.uniform.set("tracing", &tracing);
+  shade_pass.uniform.set("coneSteps", &cone_schedule_ptr);
+  shade_pass.uniform.set("specularSteps", &specular_schedule_ptr);
   shade_pass.buffer.set("gbuffer", &gbuffer_ptr);
   shade_pass.buffer.set("depth", &depth_ptr);
   shade_pass.buffer.set("color", &color_ptr);
@@ -1090,7 +1077,7 @@ Renderer::Impl::build_volume() {
   }
 
   opacity.build(volume.texture);
-  shadow_schedule = shadow_steps(opacity.levels());
+  shadow_schedule = shadow_steps(opacity.levels(), voxel_size_plain);
 
   auto const end = clock::now();
   stats.build_ms = ::std::chrono::duration<double, std::milli>(end - start).count();
@@ -1123,7 +1110,6 @@ Renderer::Impl::update_uniforms() {
   camera.width = unsigned(width);
   camera.height = unsigned(height);
 
-  ambient_plain = gi ? 0.0f : 0.50f;
 }
 
 Renderer::Renderer(std::string asset_dir, int width, int height, unsigned voxel_dim)

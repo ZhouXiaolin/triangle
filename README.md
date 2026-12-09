@@ -22,9 +22,10 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   size. Each local invocation is a coroutine. `SHARED` memory belongs to one
   workgroup. `co_await barrier()` suspends the invocation until every local
   invocation arrives, then releases the whole phase together.
-- **Compute.** `COMPUTE_SHADER` runs one workgroup of coroutine invocations on
-  the same work-stealing pool as the graphics stages, so a barrier never blocks
-  a worker. `SHARED` and `co_await barrier()` are always available. `BUFFER`
+- **Compute.** `COMPUTE_SHADER` runs workgroups on the graphics work-stealing
+  pool. Every shader uses `GROUP_MAIN()`. `co_return` completes an invocation.
+  `co_await barrier()` suspends it until its workgroup completes the phase.
+  `SHARED` declares workgroup memory. `BUFFER`
   exposes read-only or read-write storage buffers, and `atomicAdd`, `atomicMin`,
   `atomicMax` and the other atomics operate on them.
   `context.dispatch(program, x, y, z)` maps global invocations to workgroups.
@@ -69,6 +70,7 @@ examples/
   rayquery/              rasterized spheres with ray queried shadows (view and bench)
   cornell_box/           Cornell box with glass and metal spheres, view and bench
   vct/                   voxel cone traced reference scene, view and bench
+  ddgi/                  ray queried irradiance probes using the VCT scene
 
 third_party/stb/         stb_image.h
 glm/                     external math library, not used by softgl
@@ -126,6 +128,9 @@ structs.
 ./build/examples/cornell_box/cornell_bench 3 frame_cornell.ppm
 ./build/examples/vct/vct_view                  # voxel cone traced indirect light
 ./build/examples/vct/vct_bench 3 frame_vct.ppm
+./build/examples/ddgi/ddgi_view                # dynamic diffuse GI, same VCT assets
+./build/examples/ddgi/ddgi_bench assets/vct 3 frame_ddgi.ppm
+./build/examples/ddgi/ddgi_check assets/vct     # numeric and rendering checks
 ```
 
 `meshlet_view` orbits with the left mouse button, zooms with the wheel, switches
@@ -147,7 +152,7 @@ asset directory (`assets/cbox` by default). `cornell_bench` takes
 
 `vct_view` renders the reference voxel cone tracing scene: the Cornell box with
 a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
-`s` toggles the soft shadows, `b` the mirror and glass rays, `g` the indirect
+`s` toggles the voxel traced shadows, `b` the mirror and glass cones, `g` the indirect
 light and `r` the glossy reflection. The example takes an optional asset
 directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
 takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
@@ -155,6 +160,50 @@ takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
+
+`ddgi_view` shares the VCT models, materials, placements and camera. Drag to
+orbit, use the wheel to zoom, and press space to rotate. `g` toggles indirect
+diffuse light, `s` toggles ray queried shadows, `b` toggles reflection and
+refraction, `p` shows depth-tested probes, `t` toggles temporal sampling,
+`l` switches the light between
+bright and dim, and `r` clears probe history. Light changes converge over
+subsequent frames. The view takes [asset-dir] [probe-dim] [rays-per-probe],
+defaulting to `assets/vct`, `8` and `128`.
+
+`ddgi_bench` takes [asset-dir] [frames] [output.ppm] [probe-dim] [rays]
+[warmup] [gi] [specular] [shadows] [light] [show-probes] [temporal]. Defaults are
+`assets/vct 3 frame_ddgi.ppm 8 128 16 1 1 1 1 0 1`. Warmup updates only the
+probe field. Every measured frame updates it again; no frame cache is used.
+`ddgi_check` runs numeric checks without assets, and adds rendering checks
+when an asset directory is supplied.
+
+The DDGI example stores 6x6 directional irradiance and 12x12 distance moments
+per probe in octahedral maps. Rotated sphere samples, temporal blending,
+visibility-weighted trilinear interpolation and normal/view bias follow
+[Ray-Traced Irradiance Fields](https://jcgt.org/published/0008/02/01/).
+Probe rays read the previous field for diffuse multi-bounce lighting. Separate
+trace and blend compute passes avoid feedback races. All geometry queries,
+including probe classification, shadows and specular paths, use `gl::RayQuery`.
+Primary visibility uses the rasterizer. The scene geometry stays static;
+probes inside surfaces are disabled at startup. There is no probe relocation
+or scrolling. Direct lighting uses 32 samples on the shared lamp mesh. Each
+sample uses the emitter cosine, inverse square distance, surface response, and
+ray transmittance. The lamp emits into the room. Gamma output and the glossy
+lobe follow the VCT example. A stationary view uses eight lamp samples and
+four glossy samples per pixel per frame. It averages four frames in linear
+light. Camera motion and `temporal=0` use all 32 lamp and 16 glossy samples
+per frame. Setting changes clear the pixel history. The temporal history
+uses about 20 MiB at 660x660. Probe updates run on every frame.
+Shadow rays exclude the emissive lamp. Each hit on the translucent head
+attenuates the ray by the shared opacity and material tint.
+Glossy secondary hits use lit surface colour plus DDGI to retain the VCT
+material approximation. Probe hits apply the shared diffuse reflectivity,
+so a pure metal contributes no diffuse bounce.
+Glass bends the ray at its first interface and composites up to four surface
+layers with the shared opacity. This deliberately retains the reference's
+translucent material model; it is not a physical dielectric path tracer.
+The visibility and filtering methods differ, so the images need not match
+pixel for pixel. Use `b` to inspect the diffuse GI separately.
 
 ### Flight Helmet assets
 
@@ -176,7 +225,7 @@ decoded `mesh.json` into the compact `helmet.bin` layout used by the renderer.
 
 ### VCT assets
 
-The voxel cone tracing example expects this directory:
+The VCT and DDGI examples share this directory:
 
 ```
 assets/vct/
@@ -343,8 +392,8 @@ writes `gl_Position`, `gl_PrimitiveTriangleIndicesEXT`, `gl_VertexCount` and
 `gl_PrimitiveCount`. A mesh shader without `gl_MaxPrimitives` writes a
 triangle list and keeps the older interface.
 
-A compute shader always declares a workgroup. The body is a coroutine. A body
-that does not use shared memory needs no barrier:
+A compute shader declares a workgroup. Every compute shader uses the same
+`GROUP_MAIN()` entry. An invocation without a barrier runs to completion:
 
 ```cpp
 template<typename T>
@@ -519,33 +568,38 @@ the volume:
 - `mip` builds a 2x2x2 box filtered chain with rounded averages, so the
   premultiplied sum stays valid at every level.
 
-`gl::TracingBuilder` copies the same triangles into one BVH, and the glossy
-pass reads it as a uniform.
+The volume is 64^3 by default, the resolution of the reference, so it takes
+about 1 MB. Other power-of-two resolutions scale the cone step with the voxel
+size.
 
-The volume is 64^3, the resolution of the reference, so it takes about 1 MB.
+The shading pass adds these traces:
 
-The passes add five traces to the direct light:
-
-- A shadow cone toward the light. Two mip reads per step, widened by the
-  distance squared, give the soft shadows and the dim floor of the reference.
-  The cone needs the coverage only, so it reads `texture3d_alpha` and skips
-  the colour mix.
+- One shadow cone marches from each shaded point toward the point light. Two
+  mip reads per step widen with distance. The reference weights and response
+  keep the soft penumbra and the layered translucent shadow. The injector maps
+  material transparency to voxel alpha with `pow(1 - transparency, 4)`.
 - Nine diffuse cones for the indirect light. They start a little apart along
   their own directions; a shared start point leaves bands that point away from
   the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
   Outside the volume, the sample fades over one cone radius. This limits how
   much a cone can gather from the edge voxels.
-- One reflection ray along the mirror direction for the dragon. The ray finds
-  the exact surface, and one volume read gives the light that reaches it.
+- One specular cone along the mirror direction for the dragon.
 - One specular cone along the mirror direction for the bunny. A rough surface
   gathers light over a wide cone, and the march reads that spread.
-- One refraction cone for the glass monkey. The glass keeps part of its cyan
-  body in the volume, so the cone reads that colour and the floor around it
-  glows.
+- One refraction cone for the glass monkey. The injector uses the reference
+  `pow(1 - transparency, 4)` alpha conversion. The example keeps the screenshot
+  glass value, so the cyan injected surface remains visible.
 
 A cone step that leaves the room reads the room's edge voxels, as the reference
 does. A march that stopped there would lose the step in one go, and the place
 where it loses the step moves across a flat wall as a line.
+
+VCT uses the point light below the ceiling quad and a voxel shadow cone for
+visibility. DDGI samples the rectangular emitter mesh with ray queries.
+These images show each method with its intended light model. At high volume
+resolutions, VCT mip taps can form layered penumbrae and focus-like bands.
+The DDGI penumbra follows the emitter and occluder geometry. Finite lamp
+sampling can leave faint bands in the transition.
 
 The reference shades one pixel at a time, with one surface point for each
 pixel. A cone pass does the same for each pixel of its grid. Each cone picks
@@ -562,19 +616,13 @@ gl::vec4 c = gl::texture3d(volume, uv, lod);
 
 A fractional level blends the two nearest mip levels.
 
-The dragon is a near mirror, so one ray replaces its cone. The ray reads the
-volume at the mip level that the march would reach, so the reflection keeps the
-blur of its distance. The weight matches the cone: `0.25 * (1 + diffusion) *
-pow(diffusion + 1, 0.8)`. Every other light path comes from the volume, as in
-the reference. The glass keeps its cone, because a ray would skip the glass
-body and lose the cyan that the reference picture shows.
+Every indirect path reads the volume. The dragon and bunny use the same
+specular cone with their own diffusion values. The glass uses a cone along the
+refracted view direction. VCT does not build or traverse the triangle BVH.
 
 The output is gamma 2.2 only. The reference has no tone curve.
 
-The scene holds 877k triangles. It builds the BVH and voxel volume at startup.
-The shadow pass uses a Texture3DAlpha8 copy of the opacity mips. Each lookup
-reads the eight interpolation corners from adjacent bytes. It skips the
-interpolation when all eight bytes are zero.
+The scene holds 877k triangles. It builds the voxel volume at startup.
 
 A frame draws the scene once. The draw writes a g-buffer that holds the world
 normal and material of each visible pixel. The depth buffer stores the
@@ -625,15 +673,11 @@ to per-slice bins for every 16x16 tile it touches. Binning is parallel over
 workgroup ranges. The bins store triangle indices, so a vertex shared by
 several primitives is projected and interpolated once.
 
-**Rasterization.** One 16x16 bin is one job. Inside the job, a triangle is
-tested against a tile with its edge functions sampled at the four tile corners.
-If one edge is outside at all corners, the tile is rejected. If every edge is
-inside at all corners, the tile is rasterized without per-pixel edge tests.
-Otherwise the tile is split in half and the test repeats, down to 2x2 quads.
-This is the hierarchical traversal used by Larrabee. A triangle is tested in
-2x2 quads: one coverage mask drives a single fragment-shader invocation per
-quad, and the four colors are spilled to the four covered pixels. Depth is
-perspective-correct and strictly greater-wins.
+**Rasterization.** One 16x16 bin is one job. Each triangle visits fragment
+blocks within its clipped tile bounds. Edge tests reject empty blocks before
+perspective interpolation. The top-left fill rule assigns shared edges to
+one triangle. One coverage mask controls the fragment output for a block.
+Depth is perspective-correct and strictly greater-wins.
 
 **Ray queries.** The builder bins each axis into 16 buckets and keeps the split
 with the lowest surface area cost. The primitives are partitioned in place, so a
@@ -642,7 +686,9 @@ hit, so traversal order cannot hide a nearer triangle. Instances store both
 affine transforms and the inverse transpose for normals. The top-level and
 bottom-level traversals share one stack; entries carry the instance index, so a
 ray switches object space only when it pops a different instance. A ray tests a
-triangle with Moller-Trumbore. Only an exactly parallel ray is rejected.
+triangle with Moller-Trumbore. Misses reject using signed numerators before
+division. Opaque queries commit candidates internally. Any-hit queries stop
+after the first triangle intersection. Only an exactly parallel ray is rejected.
 
 **Meshlets.** The meshlet example builds clusters on the CPU. Triangles grow
 over shared-edge adjacency until a cluster holds 64 vertices or 126 triangles.
@@ -675,7 +721,10 @@ current phase has ended for every invocation.
 Small graphics workgroups run on the calling worker. A compute dispatch with
 enough workgroups to fill the pool also runs each group on one worker.
 Other groups use the work-stealing pool for their local invocations.
-Each group owns the storage for its coroutine frames.
+Each coroutine group owns its frame storage. A completed invocation releases
+its frame. A suspended invocation continues after the workgroup completes
+the phase. Workgroups with sufficient parallel work run each invocation
+immediately on the current worker until it completes or reaches a barrier.
 
 Place each barrier in uniform control flow. All local invocations must reach
 the same barriers in the same order. Use storage-buffer atomics to coordinate

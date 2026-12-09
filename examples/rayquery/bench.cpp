@@ -79,6 +79,22 @@ check_bvh(::gl::Tracing const &tracing,
     while (query.proceed())
       query.confirm();
 
+    ::gl::RayQuery opaque;
+    opaque.initialize(tracing, ::gl::RayQuery::FlagOpaque, 0xFFu,
+                      origin, 0.0f, direction, 1e30f);
+    if (opaque.proceed() || opaque.committed() != query.committed()
+        || (query.committed() && std::fabs(opaque.t() - query.t()) > 1e-4f)) {
+      std::printf("opaque traversal differs at ray %d\n", i);
+      return false;
+    }
+    ::gl::RayQuery any;
+    any.initialize(tracing, ::gl::RayQuery::FlagTerminateOnFirstHit, 0xFFu,
+                   origin, 0.0f, direction, 1e30f);
+    if (any.proceed() || any.committed() != query.committed()) {
+      std::printf("any-hit traversal differs at ray %d\n", i);
+      return false;
+    }
+
     float first = 1e30f;
     float second = 1e30f;
     std::uint32_t instance = 0;
