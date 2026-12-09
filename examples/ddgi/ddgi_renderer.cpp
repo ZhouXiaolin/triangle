@@ -1,6 +1,6 @@
 #include "ddgi_renderer.hpp"
 #include "probes.hpp"
-#include "../vct/scene.hpp"
+#include "../vct/scene_query.hpp"
 
 #include <softgl/softgl.hpp>
 #include <chrono>
@@ -11,12 +11,9 @@ namespace {
 
 using ::gl::vec4;
 using ::gl::mat4;
+using vct::Camera;
+using vct::trace_closest;
 using Clock = std::chrono::steady_clock;
-constexpr unsigned MASK_SOLID = 1;
-constexpr unsigned MASK_GLASS = 2;
-constexpr unsigned MASK_LIGHT = 4;
-constexpr unsigned MASK_OCCLUDER = MASK_SOLID | MASK_GLASS;
-constexpr unsigned MASK_ALL = MASK_OCCLUDER | MASK_LIGHT;
 constexpr float EPSILON = 0.0001f;
 
 double milliseconds(Clock::time_point a, Clock::time_point b) {
@@ -37,15 +34,6 @@ vec3 refract(vec3 direction, vec3 normal, float eta) {
 vec3 offset_origin(vec3 p, vec3 geometric_normal, vec3 outgoing) {
   float side = ::gl::dot(geometric_normal, outgoing) < 0.0f ? -1.0f : 1.0f;
   return p + geometric_normal * (side * 4.0f * EPSILON);
-}
-
-bool trace(::gl::RayQuery& query, ::gl::Tracing const& scene,
-           vec3 origin, vec3 direction, unsigned mask = MASK_ALL,
-           float distance = MAX_DISTANCE) {
-  query.initialize(scene, ::gl::RayQuery::FlagOpaque, mask, origin,
-                   EPSILON, direction, distance);
-  query.proceed();
-  return query.committed();
 }
 
 constexpr unsigned LIGHT_SAMPLES = 32;
@@ -70,7 +58,7 @@ auto const GLOSSY_DIRECTIONS = [] {
 }();
 
 struct Lighting {
-  ::gl::Tracing scene;
+  ::gl::Tracing scene{};
   ProbeGrid grid;
   std::array<vec3, LIGHT_SAMPLES> light_points;
   vec3 light_normal;
@@ -92,10 +80,8 @@ struct Lighting {
     ::gl::RayQuery query;
     float start = 4.0f * EPSILON;
     while (start < distance - EPSILON) {
-      query.initialize(scene, ::gl::RayQuery::FlagOpaque, MASK_OCCLUDER, p,
-                       start, direction, distance - EPSILON);
-      query.proceed();
-      if (!query.committed()) break;
+      if (!trace_closest(query, scene, p, direction, start, distance - EPSILON,
+                         vct::MASK_OCCLUDER)) break;
       if (query.instance() != glass) return vec3(0.0f);
       transmission *= glass_layer;
       start = query.t() + 4.0f * EPSILON;
@@ -149,7 +135,7 @@ struct Lighting {
     float transmission = 1.0f;
     for (unsigned layer = 0; layer < 4; ++layer) {
       ::gl::RayQuery query;
-      if (!trace(query, scene, origin, direction)) break;
+      if (!trace_closest(query, scene, origin, direction, EPSILON, MAX_DISTANCE)) break;
       vec3 geometric = query.normal();
       bool backface = ::gl::dot(geometric, direction) > 0.0f;
       if (layer == 0 && probe_distance) {
@@ -173,20 +159,12 @@ struct Lighting {
     return result;
   }
 
-  vec3 surface(Probe const* probes, vec3 eye, vec3 p, vec3 n, vec3 wi,
-                unsigned id) const {
+  vec3 surface(Probe const* probes, ::gl::RayQuery const& hit, vec3 wi) const {
+    unsigned id = hit.instance();
     if (id == vct::LIGHT)
       return ::gl::dot(light_normal, wi) < 0.0f ? vec3(intensity * LAMP_RADIANCE) : vec3(0.0f);
-    vec3 geometric = n;
-    if (specular && vct::REFLECTIVITY[id] > 0.0f) {
-      ::gl::RayQuery query;
-      if (trace(query, scene, eye, wi, MASK_ALL, 10.0f)) {
-        p = query.position();
-        geometric = query.normal();
-        n = query.shading_normal();
-      }
-    }
-    if (::gl::dot(geometric, wi) > 0.0f) geometric = -geometric;
+    vec3 p = hit.position();
+    vec3 n = hit.shading_normal();
     if (::gl::dot(n, wi) > 0.0f) n = -n;
     float diffusion = vct::SPECULAR_DIFFUSION[id];
     float kd = vct::DIFFUSE_REFLECTIVITY[id];
@@ -202,6 +180,8 @@ struct Lighting {
       color += albedo(id) * grid.sample(probes, p, n, -wi) * (kd / PI);
     if (!specular || vct::REFLECTIVITY[id] <= 0.0f) return color;
 
+    vec3 geometric = hit.normal();
+    if (::gl::dot(geometric, wi) > 0.0f) geometric = -geometric;
     bool glass = id == vct::GLASS_BUNNY;
     vec3 axis = glass ? ::gl::normalize(refracted) : reflected;
     vec3 origin = offset_origin(p, geometric, axis);
@@ -295,59 +275,6 @@ struct BlendProbes {
   }
 };
 
-struct Camera {
-  vec3 eye, right, up, forward;
-  float tan_half = std::tan(70.0f * PI / 360.0f);
-  float aspect = 1.0f;
-  unsigned width = 660, height = 660;
-
-  vec3 ray(unsigned i, unsigned j) const {
-    float x = (2.0f * (float(i) + 0.5f) / width - 1.0f) * tan_half * aspect;
-    float y = (1.0f - 2.0f * (float(j) + 0.5f) / height) * tan_half;
-    return right * x + up * y + forward;
-  }
-};
-
-template<typename T>
-struct Task {
-  TASK_SHADER(Task, T);
-  void main() { gl_TaskCount = 1; }
-};
-
-template<typename T>
-struct Mesh {
-  MESH_SHADER(Mesh, T);
-  static constexpr unsigned triangles_per_group = 32;
-  static constexpr unsigned gl_MaxVertices = 3 * triangles_per_group;
-  UNIFORM(mvp, mat4);
-  UNIFORM(positions, vec3*);
-  UNIFORM(normals, vec3*);
-  UNIFORM(materials, float*);
-  UNIFORM(triangleCount, unsigned);
-  VARYING_OUT(vNormal, vec3);
-  VARYING_OUT(vMaterial, T);
-
-  void main() {
-    unsigned start = gl_WorkGroupID.x * triangles_per_group;
-    unsigned count = std::min(triangles_per_group, triangleCount - start);
-    gl_VertexCount = count * 3;
-    for (unsigned i = 0; i < count * 3; ++i) {
-      unsigned v = start * 3 + i;
-      gl_Position[i] = mvp * vec4(positions[v], T(1.0));
-      vNormal[i] = normals[v];
-      vMaterial[i] = materials[v];
-    }
-  }
-};
-
-template<typename T>
-struct Fragment {
-  FRAGMENT_SHADER(Fragment, T);
-  VARYING(vNormal, vec3);
-  VARYING(vMaterial, ::gl::lane::f);
-  void main() { gl_FragColor = vec4(vNormal, vMaterial); }
-};
-
 void write_color(unsigned char* dst, vec3 color) {
   // Match the reference VCT display transform: gamma only.
   for (int c = 0; c < 3; ++c) {
@@ -363,8 +290,7 @@ struct Shade {
   UNIFORM(camera, Camera);
   UNIFORM(lighting, Lighting);
   BUFFER(probes, Probe const*);
-  BUFFER(gbuffer, float const*);
-  BUFFER(depth, float const*);
+  BUFFER(depth, float*);
   BUFFER(color, unsigned char*);
   BUFFER(history, vec3*);
   UNIFORM(historyAge, unsigned);
@@ -375,17 +301,17 @@ struct Shade {
     unsigned end = std::min(start + pixels_per_invocation, camera.width * camera.height);
     for (unsigned i = start; i < end; ++i) {
       unsigned x = i % camera.width, y = i / camera.width;
-      float inv = depth[(camera.height - 1 - y) * camera.width + x];
-      if (inv <= 0.0f) {
+      vec3 ray = camera.ray(x, y);
+      ::gl::RayQuery hit;
+      bool visible = vct::trace_primary(hit, lighting.scene, camera.eye, ray);
+      if (depth)
+        depth[i] = visible ? hit.t() : Camera::far_depth;
+      if (!visible) {
         color[i * 4] = 16; color[i * 4 + 1] = 18;
         color[i * 4 + 2] = 20; color[i * 4 + 3] = 255;
         continue;
       }
-      vec3 ray = camera.ray(x, y);
-      vec3 p = camera.eye + ray / inv;
-      vec3 n = ::gl::normalize(vec3(gbuffer[i * 4], gbuffer[i * 4 + 1], gbuffer[i * 4 + 2]));
-      unsigned id = unsigned(std::clamp(gbuffer[i * 4 + 3], 0.0f, float(vct::MATERIAL_COUNT - 1)) + 0.5f);
-      vec3 value = lighting.surface(probes, camera.eye, p, n, ::gl::normalize(ray), id);
+      vec3 value = lighting.surface(probes, hit, ::gl::normalize(ray));
       if (lighting.frame_count > 1) {
         unsigned slot = historyAge % HISTORY_FRAMES;
         history[slot * camera.width * camera.height + i] = value;
@@ -401,15 +327,13 @@ struct Shade {
   }
 };
 
-using Program = ::gl::RenderProgram<float, Task, Mesh, Fragment>;
-
 } // namespace
 
 struct Renderer::Impl {
   unsigned width, height, ray_count, triangle_count = 0, probe_count = 0;
   unsigned updates = 0, active_probes = 0;
-  std::vector<vec3> positions, normals, directions;
-  std::vector<float> materials, gbuffer, weights;
+  std::vector<vec3> directions;
+  std::vector<float> depth, weights;
   std::vector<Probe> history[2];
   std::vector<RaySample> samples;
   std::vector<vec3> shade_history;
@@ -421,22 +345,16 @@ struct Renderer::Impl {
   Lighting lighting;
   Camera camera;
   ::gl::Context context;
-  ::gl::PipelineState state;
-  std::unique_ptr<Program> geometry;
   ::gl::ComputeProgram<float, TraceProbes> trace_pass;
   ::gl::ComputeProgram<float, BlendProbes> blend_pass;
   ::gl::ComputeProgram<float, Shade> shade_pass;
-  vec3* positions_ptr = nullptr;
-  vec3* normals_ptr = nullptr;
-  float* materials_ptr = nullptr;
   Probe const* previous_ptr = nullptr;
   Probe* next_ptr = nullptr;
   RaySample* samples_ptr = nullptr;
   RaySample const* samples_read = nullptr;
   vec3 const* directions_ptr = nullptr;
   float const* weights_ptr = nullptr;
-  float const* gbuffer_ptr = nullptr;
-  float const* depth_ptr = nullptr;
+  float* depth_ptr = nullptr;
   unsigned char* color_ptr = nullptr;
   float hysteresis = 0.0f;
   float yaw = 0.0f, pitch = 0.0f, distance = 2.4f;
@@ -455,22 +373,9 @@ void Renderer::Impl::build(std::string const& assets) {
   if (!vct::load_scene(assets, vct::REFERENCE_PLACEMENTS,
                        std::size(vct::REFERENCE_PLACEMENTS), meshes))
     throw std::runtime_error("ddgi: cannot load VCT assets from " + assets);
-  for (unsigned m = 0; m < vct::MATERIAL_COUNT; ++m) {
-    auto const& mesh = meshes[m];
-    if (mesh.triangles() == 0)
-      throw std::runtime_error("ddgi: empty scene material " + std::to_string(m));
-    unsigned id = builder.add_mesh(mesh.position.data(), unsigned(mesh.position.size()),
-                                  mesh.index.data(), unsigned(mesh.triangles()), mesh.normal.data());
-    unsigned mask = m == vct::LIGHT ? MASK_LIGHT
-                  : m == vct::GLASS_BUNNY ? MASK_GLASS : MASK_SOLID;
-    builder.add_instance(id, mat4(1.0f), mask);
-    for (unsigned index : mesh.index) {
-      positions.push_back(mesh.position[index]);
-      normals.push_back(mesh.normal[index]);
-      materials.push_back(float(m));
-    }
-  }
   auto const& lamp = meshes[vct::LIGHT];
+  if (lamp.triangles() == 0)
+    throw std::runtime_error("ddgi: empty lamp mesh");
   // The shared lamp mesh is a rectangle split across its diagonal.
   vec3 const corners[] = {lamp.position[lamp.index[0]], lamp.position[lamp.index[1]],
                           lamp.position[lamp.index[2]]};
@@ -498,18 +403,10 @@ void Renderer::Impl::build(std::string const& assets) {
     lighting.light_points[i] = corners[corner] + edge_u * u + edge_v * v;
   }
   auto loaded = Clock::now();
-  builder.build();
-  lighting.scene = builder.tracing();
+  lighting.scene = vct::build_tracing(builder, meshes);
   stats.load_ms = milliseconds(start, loaded);
-  triangle_count = unsigned(positions.size() / 3);
-  unsigned groups = (triangle_count + Mesh<float>::triangles_per_group - 1) / Mesh<float>::triangles_per_group;
-  geometry = std::make_unique<Program>(groups, 1);
-  positions_ptr = positions.data(); normals_ptr = normals.data(); materials_ptr = materials.data();
-  geometry->uniform.set("positions", &positions_ptr);
-  geometry->uniform.set("normals", &normals_ptr);
-  geometry->uniform.set("materials", &materials_ptr);
-  geometry->uniform.set("triangleCount", &triangle_count);
-  state.cull = ::gl::Cull::None;
+  for (auto const& mesh : meshes)
+    triangle_count += unsigned(mesh.triangles());
 
   probe_count = lighting.grid.count();
   for (auto& h : history)
@@ -521,7 +418,7 @@ void Renderer::Impl::build(std::string const& assets) {
     for (unsigned r = 0; r < 32; ++r) {
       vec3 dir = fibonacci_direction(r, 32);
       ::gl::RayQuery query;
-      if (trace(query, lighting.scene, lighting.grid.position(p), dir)
+      if (trace_closest(query, lighting.scene, lighting.grid.position(p), dir, EPSILON, MAX_DISTANCE)
           && ::gl::dot(query.normal(), dir) > 0.0f)
         ++backfaces;
     }
@@ -549,14 +446,12 @@ void Renderer::Impl::build(std::string const& assets) {
   shade_pass.uniform.set("camera", &camera);
   shade_pass.uniform.set("lighting", &lighting);
   shade_pass.buffer.set("probes", &previous_ptr);
-  shade_pass.buffer.set("gbuffer", &gbuffer_ptr);
   shade_pass.buffer.set("depth", &depth_ptr);
   shade_pass.buffer.set("color", &color_ptr);
   shade_history.resize(std::size_t(width) * height * HISTORY_FRAMES);
   shade_history_ptr = shade_history.data();
   shade_pass.buffer.set("history", &shade_history_ptr);
   shade_pass.uniform.set("historyAge", &shade_age);
-  gbuffer.resize(std::size_t(width) * height * 4);
   stats.build_ms = milliseconds(loaded, Clock::now());
 }
 
@@ -615,7 +510,7 @@ void Renderer::Impl::overlay() {
   for (unsigned p = 0; p < probe_count; ++p) {
     vec3 relative = lighting.grid.position(p) - camera.eye;
     float z = ::gl::dot(relative, camera.forward);
-    if (z <= 0.05f)
+    if (z <= Camera::near_depth || z >= Camera::far_depth)
       continue;
     int cx = int((::gl::dot(relative, camera.right) / (z * camera.tan_half * camera.aspect) + 1.0f) * width * 0.5f);
     int cy = int((1.0f - ::gl::dot(relative, camera.up) / (z * camera.tan_half)) * height * 0.5f);
@@ -623,7 +518,7 @@ void Renderer::Impl::overlay() {
       for (int x = std::max(cx - 3, 0); x <= std::min(cx + 3, int(width) - 1); ++x) {
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > 9)
           continue;
-        if (depth_ptr[(height - 1 - y) * width + x] > 1.0f / (z - 0.02f))
+        if (depth[std::size_t(y) * width + x] < z - 0.02f)
           continue;
         vec3 c = previous_ptr[p].active
           ? previous_ptr[p].irradiance.sample(::gl::normalize(-relative)) / PI + vec3(0.08f)
@@ -664,19 +559,14 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   im.camera.up = ::gl::cross(im.camera.right, im.camera.forward);
   im.camera.aspect = float(im.width) / im.height;
   im.camera.width = im.width; im.camera.height = im.height;
-  mat4 mvp = ::gl::perspective(70.0f * PI / 180.0f, im.camera.aspect, 0.05f, 100.0f)
-           * ::gl::lookAt(im.camera.eye, target, vec3(0.0f, 1.0f, 0.0f));
-  im.geometry->uniform.set("mvp", &mvp);
-  im.color_ptr = &bgra[0][0]; im.gbuffer_ptr = im.gbuffer.data();
-  auto raster_start = Clock::now();
-  im.context.set_target(im.width, im.height, nullptr, reinterpret_cast<float (*)[4]>(im.gbuffer.data()));
-  im.depth_ptr = im.context.depth.data();
-  im.context.clear_depth();
-  im.context.draw(*im.geometry, im.geometry->mesh_groups, im.state);
-  auto raster_end = Clock::now();
+  im.color_ptr = &bgra[0][0];
+  if (im.show_probes)
+    im.depth.resize(std::size_t(im.width) * im.height);
+  im.depth_ptr = im.show_probes ? im.depth.data() : nullptr;
   im.lighting.frame_count = im.temporal && !im.camera_dirty && !im.auto_rotate ? HISTORY_FRAMES : 1;
   im.lighting.frame_slot = im.shade_age % im.lighting.frame_count;
   constexpr unsigned group_pixels = Shade<float>::gl_LocalSize * Shade<float>::pixels_per_invocation;
+  auto shade_start = Clock::now();
   im.context.dispatch(im.shade_pass, (im.width * im.height + group_pixels - 1) / group_pixels);
   // Keep four valid slots after warmup while cycling through the sample sets.
   if (im.lighting.frame_count == 1)
@@ -689,8 +579,7 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   if (im.show_probes)
     im.overlay();
   auto end = Clock::now();
-  im.stats.raster_ms = milliseconds(raster_start, raster_end);
-  im.stats.shade_ms = milliseconds(raster_end, end);
+  im.stats.shade_ms = milliseconds(shade_start, end);
   im.stats.frame_ms = milliseconds(start, end);
 }
 

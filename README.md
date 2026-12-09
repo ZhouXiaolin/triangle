@@ -184,8 +184,9 @@ visibility-weighted trilinear interpolation and normal/view bias follow
 Probe rays read the previous field for diffuse multi-bounce lighting. Separate
 trace and blend compute passes avoid feedback races. All geometry queries,
 including probe classification, shadows and specular paths, use `gl::RayQuery`.
-Primary visibility uses the rasterizer. The scene geometry stays static;
-probes inside surfaces are disabled at startup. There is no probe relocation
+Each pixel uses one closest-hit camera query. Its hit supplies the position,
+material and normals for lighting and glossy rays. The scene geometry stays
+static. Probes inside surfaces are disabled at startup. There is no probe relocation
 or scrolling. Direct lighting uses 32 samples on the shared lamp mesh. Each
 sample uses the emitter cosine, inverse square distance, surface response, and
 ray transmittance. The lamp emits into the room. Gamma output and the glossy
@@ -551,8 +552,8 @@ compares 1024 random queries with a linear scan before the first frame.
 
 ### Voxel cone tracing
 
-`examples/vct` combines the rasterizer and the compute passes into a voxel cone
-traced scene. The scene matches the reference project: a Cornell box
+`examples/vct` uses ray queries for camera visibility and compute passes for
+voxel cone tracing. It uses the reference project's Cornell box
 with a dragon, a bunny, a glass monkey and a ceiling light. The object files
 keep their object transforms and material colours. Three compute passes build
 the volume:
@@ -618,19 +619,14 @@ A fractional level blends the two nearest mip levels.
 
 Every indirect path reads the volume. The dragon and bunny use the same
 specular cone with their own diffusion values. The glass uses a cone along the
-refracted view direction. VCT does not build or traverse the triangle BVH.
+refracted view direction.
 
 The output is gamma 2.2 only. The reference has no tone curve.
 
-The scene holds 877k triangles. It builds the voxel volume at startup.
-
-A frame draws the scene once. The draw writes a g-buffer that holds the world
-normal and material of each visible pixel. The depth buffer stores the
-reciprocal of clip-space `w`.
-
-One compute pass reconstructs each visible surface point. The pass evaluates
-the shadow, indirect light, reflection, refraction and direct light at output
-resolution. It writes the final color directly to the frame buffer.
+The scene holds 877k triangles. It uses the same material meshes to build
+the voxel volume and triangle BVH at startup. One compute pass queries the
+closest camera hit at each pixel. The pass uses the hit to evaluate lighting
+and writes the final color directly to the frame buffer.
 
 `Renderer::set_cache` reuses a full-resolution frame while the camera and
 lighting settings stay the same. The viewer enables the cache. The benchmark

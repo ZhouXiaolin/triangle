@@ -4,10 +4,8 @@
 //
 // The volume is built by compute passes: a triangle splat writes one packed
 // key per surface voxel, a second pass injects direct light, and a third pass
-// builds the mip chain. A frame then draws the scene once. That draw writes a
-// g-buffer of world normals and material ids, and its depth holds the surface
-// point of every pixel. One compute pass shades every visible pixel with the
-// diffuse cones, the shadow cone, reflection, refraction and direct light.
+// builds the mip chain. Each pixel queries the nearest triangle and shades
+// the hit with the diffuse cones, shadow cone, reflection and refraction.
 
 #include <cstddef>
 #include <cstdint>
@@ -71,9 +69,9 @@ namespace vct {
     struct Stats {
       double frame_ms = 0.0;
       bool cached = false; // The last render repeated the cached frame.
-      double raster_ms = 0.0;   // The g-buffer draw.
-      double shade_ms = 0.0;    // Full-resolution lighting.
+      double shade_ms = 0.0;    // Camera rays and lighting.
       double load_ms = 0.0; // Object files and world space meshes.
+      double bvh_ms = 0.0;
       double build_ms = 0.0;
       double voxelize_ms = 0.0;
       double inject_ms = 0.0;

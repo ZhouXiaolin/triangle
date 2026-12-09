@@ -50,9 +50,9 @@ int main(int argc, char** argv) {
     ok = std::fclose(file) == 0 && ok;
     if (!ok) throw std::runtime_error("failed to write image");
     auto s = renderer.stats();
-    std::printf("render: %.2f ms/frame; last: probes %.1f, raster %.1f, shade %.1f ms\n"
+    std::printf("render: %.2f ms/frame; last: probes %.1f, trace and shade %.1f ms\n"
                 "updates: %u, wrote %s\n", average / frames, s.probe_ms,
-                s.raster_ms, s.shade_ms, renderer.info().updates, output);
+                s.shade_ms, renderer.info().updates, output);
   } catch (std::exception const& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

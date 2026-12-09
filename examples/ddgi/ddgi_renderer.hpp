@@ -50,7 +50,6 @@ public:
     double load_ms = 0;
     double build_ms = 0;
     double probe_ms = 0;
-    double raster_ms = 0;
     double shade_ms = 0;
     double frame_ms = 0;
   };

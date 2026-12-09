@@ -1,8 +1,6 @@
 #include "vct_renderer.hpp"
 
-#include "../cornell_box/obj.hpp"
-#include "materials.hpp"
-#include "scene.hpp"
+#include "scene_query.hpp"
 #include "volume.hpp"
 
 #include <algorithm>
@@ -21,7 +19,6 @@ namespace {
 using T = float;
 using vec3 = ::gl::vec<3,T>;
 using vec4 = ::gl::vec<4,T>;
-using mat4 = ::gl::mat<4,4,T>;
 
 // ---------------------------------------------------------------------------
 // Shading helpers. The cone tracer is the reference implementation's march.
@@ -308,64 +305,6 @@ quantize(float v) {
 }
 
 // ---------------------------------------------------------------------------
-// Surface data. One draw writes the world normal and the material of the
-// nearest surface. The depth of the same draw holds the distance in 1/w form,
-// so the shading pass rebuilds the surface point from the pixel and camera.
-// ---------------------------------------------------------------------------
-
-struct Camera {
-  ::gl::vec3 eye;
-  ::gl::vec3 right;
-  ::gl::vec3 up;
-  ::gl::vec3 forward;
-  float tan_half = 0.7f;
-  float aspect = 1.0f;
-  unsigned width = 1;
-  unsigned height = 1;
-};
-
-// The ray through the centre of a pixel. `i` counts from the left and `j` from
-// row zero of the g-buffer, which holds the top of the picture. The forward
-// part of the ray is one. The surface point is `eye + ray / depth` because
-// the buffer stores 1/w. The depth buffer counts rows from the bottom, so
-// its row for `j` is height - 1 - j.
-inline ::gl::vec3
-camera_ray(Camera const& c, unsigned i, unsigned j) {
-  float x = (2.0f * (float(i) + 0.5f) / float(c.width) - 1.0f)
-          * c.tan_half * c.aspect;
-  float y = (1.0f - 2.0f * (float(j) + 0.5f) / float(c.height))
-          * c.tan_half;
-  return c.right * x + c.up * y + c.forward;
-}
-
-struct Surface {
-  ::gl::vec3 p;
-  ::gl::vec3 n;
-  unsigned material = 0;
-  bool hit = false;
-};
-
-// The surface of one pixel. The g-buffer holds the normal and the material.
-inline Surface
-surface_at(float const* gbuffer, float const* depth, Camera const& c,
-           unsigned i, unsigned j) {
-  float const* g = gbuffer + (::std::size_t(j) * c.width + i) * 4;
-  float inv = depth[::std::size_t(c.height - 1 - j) * c.width + i];
-
-  Surface s;
-  if (!(inv > 0.0f))
-    return s;
-
-  s.n = ::gl::normalize(::gl::vec3(g[0], g[1], g[2]));
-  s.material = unsigned(::std::min(::std::max(g[3], 0.0f),
-                                   float(MATERIAL_COUNT - 1)) + 0.5f);
-
-  s.p = c.eye + camera_ray(c, i, j) * (1.0f / inv);
-  s.hit = true;
-  return s;
-}
-
-// ---------------------------------------------------------------------------
 // Materials. Every table is indexed by the material id of the surface.
 // ---------------------------------------------------------------------------
 
@@ -377,46 +316,6 @@ albedo(unsigned id) {
 // ---------------------------------------------------------------------------
 // Volume passes
 // ---------------------------------------------------------------------------
-
-template<typename T>
-class Task {
-public:
-  TASK_SHADER(Task, T);
-
-  void
-  main() {
-    gl_TaskCount = 1;
-  }
-};
-
-template<typename T>
-class Mesh {
-public:
-  MESH_SHADER(Mesh, T);
-  static constexpr unsigned triangles_per_group = 32;
-  static constexpr unsigned gl_MaxVertices = 3 * triangles_per_group;
-
-  UNIFORM(mvp, mat4);
-  UNIFORM(positions, vec3*);
-  UNIFORM(normals, vec3*);
-  UNIFORM(materials, float*);
-  UNIFORM(triangleCount, unsigned);
-  VARYING_OUT(vNormal, vec3);
-  VARYING_OUT(vMaterial, T);
-
-  void
-  main() {
-    unsigned start = gl_WorkGroupID.x * triangles_per_group;
-    unsigned count = ::std::min(triangles_per_group, triangleCount - start);
-    gl_VertexCount = count * 3;
-    for (unsigned i=0; i<count * 3; ++i) {
-      unsigned vertex = start * 3 + i;
-      gl_Position[i] = mvp * vec4(positions[vertex], T(1.0));
-      vNormal[i] = normals[vertex];
-      vMaterial[i] = materials[vertex];
-    }
-  }
-};
 
 // One invocation per triangle. The triangle projects along its dominant axis.
 // Each covered cell writes one voxel key. The key holds the face normal, the
@@ -430,8 +329,9 @@ struct VoxelizeShader {
   UNIFORM(voxelMin, vec3);
   UNIFORM(voxelScale, vec3);
   UNIFORM(volumeDim, unsigned);
-  BUFFER(positions, vec3*);
-  BUFFER(materials, float*);
+  UNIFORM(material, unsigned);
+  BUFFER(positions, vec3 const*);
+  BUFFER(indices, std::uint32_t const*);
   BUFFER(keys, unsigned*);
 
   GROUP_MAIN() {
@@ -440,9 +340,9 @@ struct VoxelizeShader {
     if (t >= triangleCount)
       co_return;
 
-    vec3 p0 = positions[t * 3 + 0];
-    vec3 p1 = positions[t * 3 + 1];
-    vec3 p2 = positions[t * 3 + 2];
+    vec3 p0 = positions[indices[t * 3 + 0]];
+    vec3 p1 = positions[indices[t * 3 + 1]];
+    vec3 p2 = positions[indices[t * 3 + 2]];
 
     vec3 cr = cross(p1 - p0, p2 - p0);
     float ax = ::std::fabs(cr.x), ay = ::std::fabs(cr.y), az = ::std::fabs(cr.z);
@@ -486,10 +386,9 @@ struct VoxelizeShader {
     i1 = ::std::min(i1, int(volumeDim) - 1);
     j1 = ::std::min(j1, int(volumeDim) - 1);
 
-    unsigned mat = unsigned(materials[t * 3] + 0.5f);
     unsigned nx = quantize(n.x), ny = quantize(n.y), nz = quantize(n.z);
-    unsigned key = (mat == unsigned(LIGHT) ? 0x80000000u : 0u)
-                 | (nx << 23) | (ny << 15) | (nz << 7) | (mat & 0x7Fu);
+    unsigned key = (material == unsigned(LIGHT) ? 0x80000000u : 0u)
+                 | (nx << 23) | (ny << 15) | (nz << 7) | (material & 0x7Fu);
 
     for (int j=j0; j<=j1; ++j) {
       for (int i=i0; i<=i1; ++i) {
@@ -659,33 +558,14 @@ struct MipShader {
 };
 
 // ---------------------------------------------------------------------------
-// The geometry pass. It writes the world normal and the material. The depth
-// buffer of the same draw holds the surface point, so no pass repeats it.
-// ---------------------------------------------------------------------------
-
-template<typename T>
-class Fragment {
-public:
-  FRAGMENT_SHADER(Fragment, T);
-  using f = ::gl::lane::f;
-
-  VARYING(vNormal, vec3);
-  VARYING(vMaterial, f);
-
-  void
-  main() {
-    gl_FragColor = vec4(vNormal, vMaterial);
-  }
-};
-
-// ---------------------------------------------------------------------------
-// Shade the visible surface of every output pixel.
+// Find and shade the visible surface of every output pixel.
 
 template<typename T>
 struct ShadeShader {
   COMPUTE_SHADER(ShadeShader, T, 64);
 
   UNIFORM(camera, Camera);
+  UNIFORM(scene, ::gl::Tracing);
   UNIFORM(lightCenter, vec3);
   UNIFORM(lightRadiance, float);
   UNIFORM(voxelMin, vec3);
@@ -700,8 +580,6 @@ struct ShadeShader {
   UNIFORM(shadowSteps, ShadowSteps const*);
   UNIFORM(coneSteps, ConeSchedule const*);
   UNIFORM(specularSteps, SpecularSchedule const*);
-  BUFFER(gbuffer, float const*);
-  BUFFER(depth, float const*);
   BUFFER(color, unsigned char*);
 
   static constexpr unsigned pixels_per_invocation = 16;
@@ -717,9 +595,9 @@ struct ShadeShader {
       unsigned j = index / camera.width;
       unsigned char* dst = color + index * 4;
 
-      Surface s = surface_at(gbuffer, depth, camera, i, j);
-
-      if (!s.hit) {
+      vec3 ray = camera.ray(i, j);
+      ::gl::RayQuery hit;
+      if (!trace_primary(hit, scene, camera.eye, ray)) {
         dst[0] = CLEAR_B;
         dst[1] = CLEAR_G;
         dst[2] = CLEAR_R;
@@ -727,7 +605,7 @@ struct ShadeShader {
         continue;
       }
 
-      unsigned id = s.material;
+      unsigned id = hit.instance();
       if (id == unsigned(LIGHT)) {
         auto light = ::gl::unorm8(::std::pow(::std::max(lightRadiance, 0.0f), 1.0f / 2.2f));
         dst[0] = dst[1] = dst[2] = light;
@@ -735,11 +613,13 @@ struct ShadeShader {
         continue;
       }
 
-      vec3 wi = ::gl::normalize(s.p - camera.eye);
-      if (::gl::dot(s.n, wi) > 0.0f)
-        s.n = -s.n;
+      vec3 p = hit.position();
+      vec3 n = hit.shading_normal();
+      vec3 wi = ::gl::normalize(ray);
+      if (::gl::dot(n, wi) > 0.0f)
+        n = -n;
 
-      vec3 to_light = lightCenter - s.p;
+      vec3 to_light = lightCenter - p;
       float distance = ::gl::length(to_light);
       vec3 light_dir = distance > 0.0f ? to_light / distance : vec3(0.0f);
       float kd = DIFFUSE_REFLECTIVITY[id];
@@ -750,31 +630,31 @@ struct ShadeShader {
 
       vec3 color(0.0f);
       if (giOn && kd * (1.0f - transparency) > 0.01f)
-        color += trace_indirect(volume, s.p, s.n, voxelMin, voxelInvSize,
+        color += trace_indirect(volume, p, n, voxelMin, voxelInvSize,
                                 voxelSize, *coneSteps)
                * (alb + vec3(0.001f)) * kd;
 
-      vec3 reflected = ::gl::normalize(::gl::reflect(wi, s.n));
+      vec3 reflected = ::gl::normalize(::gl::reflect(wi, n));
       if (glossyOn && reflectivity * (1.0f - transparency) > 0.01f)
-        color += trace_specular(volume, s.p, s.n, reflected, voxelMin,
+        color += trace_specular(volume, p, n, reflected, voxelMin,
                                 voxelInvSize, diffusion, voxelSize,
                                 specularSteps[id])
                * alb * reflectivity;
 
       vec3 refracted(0.0f);
       if (transparency > 0.01f) {
-        refracted = refract_dir(wi, s.n);
+        refracted = refract_dir(wi, n);
         if (bounceOn) {
           vec3 middle = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
           vec3 glass_tint = alb + (middle - alb) * transparency;
           vec3 transmitted = trace_specular(
-            volume, s.p, s.n, refracted, voxelMin, voxelInvSize, diffusion,
+            volume, p, n, refracted, voxelMin, voxelInvSize, diffusion,
             voxelSize, specularSteps[id]) * glass_tint;
           color = color + (transmitted - color) * transparency;
         }
       }
 
-      float diffuse_angle = ::std::max(::gl::dot(s.n, light_dir), 0.0f);
+      float diffuse_angle = ::std::max(::gl::dot(n, light_dir), 0.0f);
       float reflection_angle = ::std::max(::gl::dot(reflected, light_dir), 0.0f);
       float refractive_angle = transparency > 0.01f
         ? transparency * ::std::max(::gl::dot(refracted, light_dir), 0.0f)
@@ -783,7 +663,7 @@ struct ShadeShader {
       float shadow = 1.0f;
       if (shadowOn && distance > 1e-6f &&
           diffuse_angle * (1.0f - transparency) > 0.0f)
-        shadow = trace_shadow(*opacity, *shadowSteps, s.p, s.n, light_dir,
+        shadow = trace_shadow(*opacity, *shadowSteps, p, n, light_dir,
                               distance, voxelMin, voxelInvSize, voxelSize);
 
       diffuse_angle = ::std::min(shadow, diffuse_angle);
@@ -813,8 +693,6 @@ struct ShadeShader {
   }
 };
 
-using Program = ::gl::RenderProgram<T, Task, Mesh, Fragment>;
-
 ::gl::vec3
 bounds_center(cbox::Mesh const& mesh) {
   ::gl::vec3 lo(1e30f), hi(-1e30f);
@@ -839,14 +717,9 @@ struct Renderer::Impl {
   int height = 0;
   unsigned voxel_dim = 64;
 
-  cbox::Mesh meshes[MATERIAL_COUNT];
-  std::vector<vec3> positions;
-  std::vector<vec3> normals;
-  std::vector<float> materials;
   std::size_t triangles = 0;
-
-  // The geometry pass.
-  ::std::unique_ptr<Program> program;
+  ::gl::TracingBuilder builder;
+  ::gl::Tracing scene{};
 
   vct::Volume volume;
   ::gl::Texture3DAlpha8 opacity;
@@ -858,22 +731,7 @@ struct Renderer::Impl {
   SpecularSchedule const* specular_schedule_ptr = specular_schedule;
   ShadowSteps const* shadow_steps_ptr = &shadow_schedule;
 
-  ::gl::ComputeProgram<T, VoxelizeShader> voxelize;
-  ::gl::ComputeProgram<T, InjectShader> inject;
-  ::gl::ComputeProgram<T, MipShader> mip;
-
   ::gl::ComputeProgram<T, ShadeShader> shade_pass;
-
-  unsigned triangle_count = 0;
-  unsigned voxel_count = 0;
-
-  // Pointers stay alive after the program binds them.
-  vec3 *positions_ptr = nullptr;
-  vec3 *normals_ptr = nullptr;
-  float *materials_ptr = nullptr;
-  unsigned *keys_ptr = nullptr;
-  unsigned const *keys_read_ptr = nullptr;
-  unsigned char *radiance_ptr = nullptr;
 
   // Uniform storage. Pointers handed to the programs must stay valid.
   Camera camera;
@@ -884,7 +742,6 @@ struct Renderer::Impl {
   float light_radiance_plain = 1.0f;
 
   ::gl::Context context;
-  ::gl::PipelineState state;
 
   // The reference camera looks straight ahead from (0, 0.06, 2.4). That
   // framing puts the lamp and the models where the reference image has them.
@@ -903,10 +760,6 @@ struct Renderer::Impl {
   // A still camera and a still scene give the same frame again. The renderer
   // keeps the last result and copies it back, so a still view costs one copy
   // instead of a full trace. `cache_enabled` stays off for timing runs.
-  ::std::vector<float> gbuffer;
-
-  float const *gbuffer_ptr = nullptr;
-  float const *depth_ptr = nullptr;
   unsigned char *color_ptr = nullptr;
 
   bool cache_enabled = false;
@@ -917,12 +770,14 @@ struct Renderer::Impl {
   bool cache_flags[4] = { false, false, false, false };
 
   void build();
-  void build_volume();
+  void build_volume(cbox::Mesh const (&meshes)[MATERIAL_COUNT]);
   void update_uniforms();
 };
 
 void
 Renderer::Impl::build() {
+  using clock = ::std::chrono::steady_clock;
+  auto const start = clock::now();
   // The reference scene: five walls of the Cornell box, the dragon, the bunny,
   // the glass bunny and the light quad. The two boxes of the object file stay
   // out of the scene.
@@ -933,16 +788,19 @@ Renderer::Impl::build() {
 
   ::gl::vec3 scene_lo(1e30f), scene_hi(-1e30f);
 
+  cbox::Mesh meshes[MATERIAL_COUNT];
   if (!load_scene(dir, REFERENCE_PLACEMENTS, std::size(REFERENCE_PLACEMENTS),
                   meshes))
     throw std::runtime_error("cannot load scene from " + dir);
+  auto const loaded = clock::now();
+  scene = build_tracing(builder, meshes);
+  auto const built = clock::now();
+  stats.load_ms = ::std::chrono::duration<double, std::milli>(loaded - start).count();
+  stats.bvh_ms = ::std::chrono::duration<double, std::milli>(built - loaded).count();
 
-  for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m) {
-    if (meshes[m].triangles() == 0)
-      throw std::runtime_error("scene has no geometry for material "
-                               + std::to_string(m));
-
-    for (::gl::vec3 const& p : meshes[m].position) {
+  for (auto const& mesh : meshes) {
+    triangles += mesh.triangles();
+    for (::gl::vec3 const& p : mesh.position) {
       scene_lo.x = ::std::min(scene_lo.x, p.x);
       scene_lo.y = ::std::min(scene_lo.y, p.y);
       scene_lo.z = ::std::min(scene_lo.z, p.z);
@@ -950,25 +808,12 @@ Renderer::Impl::build() {
       scene_hi.y = ::std::max(scene_hi.y, p.y);
       scene_hi.z = ::std::max(scene_hi.z, p.z);
     }
-
-    for (std::size_t t=0; t<meshes[m].triangles(); ++t) {
-      for (std::size_t c=0; c<3; ++c) {
-        std::uint32_t index = meshes[m].index[t * 3 + c];
-        positions.push_back(meshes[m].position[index]);
-        normals.push_back(meshes[m].normal[index]);
-        materials.push_back(float(m));
-      }
-    }
   }
-
-  triangles = positions.size() / 3;
-  triangle_count = unsigned(triangles);
 
   // Fit the volume to the scene with one voxel of padding.
   vec3 size = scene_hi - scene_lo;
   float pad = ::std::max(size.x, ::std::max(size.y, size.z)) / float(voxel_dim);
   volume.reset(voxel_dim, scene_lo - vec3(pad), scene_hi + vec3(pad));
-  voxel_count = unsigned(volume.voxel_count());
 
   ::gl::vec3 center = bounds_center(meshes[LIGHT]);
   // The reference point light hangs below the emissive quad.
@@ -986,20 +831,8 @@ Renderer::Impl::build() {
     specular_schedule[m] = make_specular_schedule(
       SPECULAR_DIFFUSION[m], voxel_size_plain);
 
-  constexpr auto batch = Mesh<T>::triangles_per_group;
-  auto groups = (triangles + batch - 1) / batch;
-  program = ::std::make_unique<Program>(groups, 1);
-  positions_ptr = positions.data();
-  normals_ptr = normals.data();
-  materials_ptr = materials.data();
-  program->uniform.set("positions", &positions_ptr);
-  program->uniform.set("normals", &normals_ptr);
-  program->uniform.set("materials", &materials_ptr);
-  program->uniform.set("triangleCount", &triangle_count);
-
-  state.cull = ::gl::Cull::None;
-
   shade_pass.uniform.set("camera", &camera);
+  shade_pass.uniform.set("scene", &scene);
   shade_pass.uniform.set("lightCenter", &light_center_plain);
   shade_pass.uniform.set("lightRadiance", &light_radiance_plain);
   shade_pass.uniform.set("voxelMin", &voxel_lo);
@@ -1014,37 +847,45 @@ Renderer::Impl::build() {
   shade_pass.uniform.set("shadowSteps", &shadow_steps_ptr);
   shade_pass.uniform.set("coneSteps", &cone_schedule_ptr);
   shade_pass.uniform.set("specularSteps", &specular_schedule_ptr);
-  shade_pass.buffer.set("gbuffer", &gbuffer_ptr);
-  shade_pass.buffer.set("depth", &depth_ptr);
   shade_pass.buffer.set("color", &color_ptr);
 
-  build_volume();
+  build_volume(meshes);
 }
 
 void
-Renderer::Impl::build_volume() {
+Renderer::Impl::build_volume(cbox::Mesh const (&meshes)[MATERIAL_COUNT]) {
   using clock = ::std::chrono::steady_clock;
   auto const start = clock::now();
 
   volume.clear();
   auto const cleared = clock::now();
 
-  keys_ptr = reinterpret_cast<unsigned *>(volume.keys.data());
-  keys_read_ptr = reinterpret_cast<unsigned const *>(volume.keys.data());
-  radiance_ptr = volume.radiance.data();
+  auto keys_ptr = reinterpret_cast<unsigned *>(volume.keys.data());
+  unsigned const* keys_read_ptr = keys_ptr;
+  auto radiance_ptr = volume.radiance.data();
+  unsigned voxel_count = unsigned(volume.voxel_count());
 
-  voxelize.uniform.set("triangleCount", &triangle_count);
+  ::gl::ComputeProgram<T, VoxelizeShader> voxelize;
   voxelize.uniform.set("voxelMin", &voxel_lo);
   voxelize.uniform.set("voxelScale", &volume.voxel_scale);
   voxelize.uniform.set("volumeDim", &voxel_dim);
-  voxelize.buffer.set("positions", &positions_ptr);
-  voxelize.buffer.set("materials", &materials_ptr);
   voxelize.buffer.set("keys", &keys_ptr);
 
-  // One invocation voxelizes one triangle.
-  context.dispatch(voxelize, (triangle_count + 63) / 64);
+  // Use the same indexed material meshes that supplied the BVH.
+  for (unsigned material = 0; material < MATERIAL_COUNT; ++material) {
+    auto const& mesh = meshes[material];
+    unsigned count = unsigned(mesh.triangles());
+    auto positions = mesh.position.data();
+    auto indices = mesh.index.data();
+    voxelize.uniform.set("material", &material);
+    voxelize.uniform.set("triangleCount", &count);
+    voxelize.buffer.set("positions", &positions);
+    voxelize.buffer.set("indices", &indices);
+    context.dispatch(voxelize, (count + 63) / 64);
+  }
   auto const voxelized = clock::now();
 
+  ::gl::ComputeProgram<T, InjectShader> inject;
   inject.uniform.set("voxelCount", &voxel_count);
   inject.uniform.set("voxelMin", &voxel_lo);
   inject.uniform.set("voxelScale", &volume.voxel_scale);
@@ -1058,6 +899,7 @@ Renderer::Impl::build_volume() {
   context.dispatch(inject, ((voxel_count + 63) / 64 + 63) / 64);
   auto const injected = clock::now();
 
+  ::gl::ComputeProgram<T, MipShader> mip;
   mip.buffer.set("volume", &radiance_ptr);
 
   for (int l=1; l<volume.levels; ++l) {
@@ -1105,7 +947,6 @@ Renderer::Impl::update_uniforms() {
   camera.right = right;
   camera.up = ::gl::cross(right, forward);
   camera.forward = forward;
-  camera.tan_half = ::std::tan(::gl::radians(T(70.0f)) * 0.5f);
   camera.aspect = float(width) / float(height);
   camera.width = unsigned(width);
   camera.height = unsigned(height);
@@ -1119,10 +960,7 @@ Renderer::Renderer(std::string asset_dir, int width, int height, unsigned voxel_
   impl_->height = height;
   impl_->voxel_dim = voxel_dim;
 
-  auto const start = ::std::chrono::steady_clock::now();
   impl_->build();
-  impl_->stats.load_ms = ::std::chrono::duration<double, ::std::milli>(
-    ::std::chrono::steady_clock::now() - start).count();
 }
 
 Renderer::~Renderer() = default;
@@ -1155,31 +993,11 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
   }
 
   std::size_t const pixels = ::std::size_t(im.width) * im.height;
-  im.gbuffer.resize(pixels * 4);
-
-  mat4 view = ::gl::lookAt(im.camera.eye, im.target, vec3(0.0f, 1.0f, 0.0f));
-  mat4 projection = ::gl::perspective(::gl::radians(T(70.0f)),
-                                      T(im.width) / T(im.height), T(0.05f),
-                                      T(100.0f));
-  mat4 mvp = projection * view;
-  im.program->uniform.set("mvp", &mvp);
-
-  auto const gbuffer = reinterpret_cast<float (*)[4]>(im.gbuffer.data());
-  im.gbuffer_ptr = im.gbuffer.data();
   im.color_ptr = &bgra[0][0];
-
-  // One raster of the scene. It writes the normal and the material, and the
-  // depth of the same draw holds the surface point of every pixel.
-  auto const raster_start = ::std::chrono::steady_clock::now();
-  im.context.set_target(std::size_t(im.width), std::size_t(im.height), nullptr,
-                        gbuffer);
-  im.depth_ptr = im.context.depth.data();
-  im.context.clear_depth();
-  im.context.draw(*im.program, im.program->mesh_groups, im.state);
-  auto const raster_end = ::std::chrono::steady_clock::now();
 
   constexpr unsigned group_pixels = ShadeShader<T>::gl_LocalSize
                                   * ShadeShader<T>::pixels_per_invocation;
+  auto const shade_start = ::std::chrono::steady_clock::now();
   im.context.dispatch(im.shade_pass, unsigned((pixels + group_pixels - 1) / group_pixels));
   auto const end = ::std::chrono::steady_clock::now();
 
@@ -1188,8 +1006,7 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
     return ::std::chrono::duration<double, ::std::milli>(b - a).count();
   };
 
-  im.stats.raster_ms = ms(raster_start, raster_end);
-  im.stats.shade_ms = ms(raster_end, end);
+  im.stats.shade_ms = ms(shade_start, end);
 
   if (im.cache_enabled) {
     im.cache.assign(reinterpret_cast<unsigned char *>(bgra),
