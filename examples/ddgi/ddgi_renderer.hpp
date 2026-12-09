@@ -45,6 +45,9 @@ public:
     unsigned active_probes = 0;
     unsigned rays_per_probe = 0;
     unsigned updates = 0;
+    unsigned empty_probes = 0;
+    unsigned glass_free_cells = 0;
+    unsigned shadow_cells = 0;
   };
   struct Stats {
     double load_ms = 0;

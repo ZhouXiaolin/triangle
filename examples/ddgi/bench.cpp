@@ -27,6 +27,8 @@ int main(int argc, char** argv) {
     std::printf("triangles: %zu, probes: %u^3 (%u/%u active), rays/probe: %u\n",
                 info.triangles, info.probe_dim, info.active_probes, info.probes, info.rays_per_probe);
     std::printf("load: %.1f ms, BVH and probe setup: %.1f ms\n", init.load_ms, init.build_ms);
+    std::printf("box queries: %u empty probe domains, %u/%u glass-free shadow cells\n",
+                info.empty_probes, info.glass_free_cells, info.shadow_cells);
     std::fflush(stdout);
     for (int i = 0; i < warmup; ++i)
       renderer.update_probes();

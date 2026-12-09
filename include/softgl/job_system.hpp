@@ -127,12 +127,15 @@ public:
 
     queued_.fetch_add(1, ::std::memory_order_relaxed);
 
-    int index = worker_index;
-    Worker *worker = index >= 0
-      ? workers_[::std::size_t(index)].get()
-      : submit_.get();
-
-    if (!worker->queue.try_push(task))
+    int index = worker_system == this ? worker_index : -1;
+    bool pushed;
+    if (index < 0) {
+      ::std::lock_guard lock(submit_mutex_);
+      pushed = submit_->queue.try_push(task);
+    } else {
+      pushed = workers_[::std::size_t(index)]->queue.try_push(task);
+    }
+    if (!pushed)
       spill_.push(task);
 
     wake_.notify_one();
@@ -232,6 +235,7 @@ private:
     }
   };
 
+  static inline thread_local JobSystem *worker_system = nullptr;
   static inline thread_local int worker_index = -1;
 
   Task
@@ -274,7 +278,7 @@ private:
 
   Task
   take_for_wait() {
-    int index = worker_index;
+    int index = worker_system == this ? worker_index : -1;
 
     if (index >= 0) {
       Task task = workers_[::std::size_t(index)]->queue.pop();
@@ -283,6 +287,7 @@ private:
         return task;
       }
     } else {
+      ::std::lock_guard lock(submit_mutex_);
       Task task = submit_->queue.pop();
       if (task.run) {
         queued_.fetch_sub(1, ::std::memory_order_relaxed);
@@ -318,6 +323,7 @@ private:
 
   void
   loop(::std::size_t index) {
+    worker_system = this;
     worker_index = int(index);
 
     for (;;) {
@@ -354,6 +360,8 @@ private:
 
   ::std::vector<::std::unique_ptr<Worker>> workers_;
   ::std::unique_ptr<Worker> submit_;
+  // Multiple callers can build or dispatch on the same pool.
+  ::std::mutex submit_mutex_;
   Spill spill_;
   ::std::atomic<bool> stop_;
   ::std::atomic<::std::size_t> queued_;

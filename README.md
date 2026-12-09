@@ -38,7 +38,7 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   data, with an optional mip chain. `Texture3D` samples a volume at an explicit
   level of detail for voxel cone tracing.
 - **Ray queries.** `gl::Tracing` is a two-level BVH over triangle meshes and
-  instances, built with binned SAH. `gl::RayQuery` and `gl::RayQueryLanes` run
+  instances, built with parallel binned SAH. `gl::RayQuery` and `gl::RayQueryLanes` run
   the GLSL ray query state machine in compute and fragment shaders.
 - **Parallel by default.** Job groups, compute work, mesh work, binning and
   tile rasterization all use the same work-stealing job system.
@@ -156,7 +156,8 @@ a dragon, a bunny and a glass monkey. It orbits and zooms like the other views.
 light and `r` the glossy reflection. The example takes an optional asset
 directory and volume resolution (`assets/vct` and `64` by default). `vct_bench`
 takes [asset-dir] [frames] [output.ppm] [voxel-dim] [gi] [glossy] [bounce]
-[shadows] [cache].
+[shadows] [cache] [box-voxelization]. Set the last argument to 1 to measure
+voxelization with BoxQuery. A full rebuild streams triangles by default.
 
 Set `SOFTGL_THREADS` to override the worker count (for example
 `SOFTGL_THREADS=4`).
@@ -182,8 +183,11 @@ per probe in octahedral maps. Rotated sphere samples, temporal blending,
 visibility-weighted trilinear interpolation and normal/view bias follow
 [Ray-Traced Irradiance Fields](https://jcgt.org/published/0008/02/01/).
 Probe rays read the previous field for diffuse multi-bounce lighting. Separate
-trace and blend compute passes avoid feedback races. All geometry queries,
-including probe classification, shadows and specular paths, use `gl::RayQuery`.
+trace and blend compute passes avoid feedback races. At setup, `gl::BoxQuery`
+checks the full reach of each probe and the space between receiver cells and
+the lamp. An empty probe domain skips probe rays. A glass-free receiver cell
+uses an any-hit ray for shadows. Other cells trace closest hits for glass
+transmission.
 Each pixel uses one closest-hit camera query. Its hit supplies the position,
 material and normals for lighting and glossy rays. The scene geometry stays
 static. Probes inside surfaces are disabled at startup. There is no probe relocation
@@ -504,9 +508,11 @@ gl::Tracing tracing = builder.tracing();
 program.uniform.set("tracing", &tracing);
 ```
 
-The builder uses binned SAH with 16 bins per axis and leaves of up to four
-triangles. A node is 32 bytes: bounds, a child or first primitive index, and a
-leaf count.
+The builder uses parallel binned SAH with 16 bins per axis. It collapses the
+binary tree into BVH4 nodes. Each wide node stores up to four child boxes in
+structure-of-arrays order. One ray tests all four boxes with SIMD on x86.
+Triangle leaves hold up to four primitives. Each top-level leaf holds one
+instance.
 
 A fragment shader uses `gl::RayQueryLanes`, which traces one ray per lane of the
 2x2 quad:
@@ -550,18 +556,37 @@ in world and object space. Normals transform with the inverse transpose.
 and traces the shadow rays again on each frame. The bench renders to a file and
 compares 1024 random queries with a linear scan before the first frame.
 
+Use `gl::BoxQuery` with the same `gl::Tracing` view to find triangles that
+intersect a world-space axis-aligned box. The instance mask selects which
+geometry to test. Each successful `proceed()` exposes one hit. Query order
+is unspecified. Contact at a face, edge, or corner counts as a hit.
+
+```cpp
+gl::BoxQuery query;
+query.initialize(tracing, 0xFFu, box_min, box_max);
+while (query.proceed()) {
+  use_triangle(query.instance(), query.primitive());
+}
+```
+
+For an occupancy test, call `proceed()` once.
+`BoxQuery::Mode::Candidates` enumerates triangles from overlapping BVH
+leaves for a caller that performs its own intersection test. Call
+`triangle()` for the current candidate's world-space vertices.
+
 ### Voxel cone tracing
 
 `examples/vct` uses ray queries for camera visibility and compute passes for
 voxel cone tracing. It uses the reference project's Cornell box
 with a dragon, a bunny, a glass monkey and a ceiling light. The object files
-keep their object transforms and material colours. Three compute passes build
-the volume:
+keep their object transforms and material colours. Three passes build the
+volume.
 
 - `voxelize` projects each triangle on its dominant axis, tests the voxel
   centres, and writes one packed 32 bit key per surface voxel. The key stores
   the material, a quantized normal and an emitter flag. `atomicMax` keeps the
-  emitter when two surfaces share a voxel.
+  emitter when two surfaces share a voxel. The optional BoxQuery path gives
+  each 8x8x8 block its own projection region and writes directly to its voxels.
 - `inject` shades every surface voxel with the point light below the lamp, as
   the reference does. The attenuation is bounded: `1 / (1 + (1.1 d)^2)`. The
   volume is RGBA8, so each channel is clamped to [0, 1]. The pass writes

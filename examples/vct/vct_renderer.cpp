@@ -42,9 +42,13 @@ orthogonal(::gl::vec3 u) {
   return ::gl::normalize(::gl::cross(u, v));
 }
 
+using ::gl::detail::texture3d::MipBlend;
+using ::gl::detail::texture3d::mip_blend;
+using ::gl::detail::texture3d::sample_rgba8;
+
 struct ConeStep {
   float distance;
-  float level;
+  MipBlend mip;
   float weight;
   float inverse_radius;
 };
@@ -55,7 +59,7 @@ struct ConeSchedule {
 };
 
 ConeSchedule
-make_cone_schedule(float voxel) {
+make_cone_schedule(float voxel, int last_mip) {
   constexpr float spread = 0.325f;
   ConeSchedule result;
   float distance = voxel * 12.5f;
@@ -63,7 +67,7 @@ make_cone_schedule(float voxel) {
     float level = ::std::log2(1.0f + spread * distance / voxel);
     float advance = (level + 1.0f) * (level + 1.0f);
     result.steps[result.count++] = {
-      distance, ::std::min(level, 5.4f),
+      distance, mip_blend(::std::min(level, 5.4f), last_mip),
       0.075f * advance,
       2.0f / (spread * distance)
     };
@@ -97,7 +101,7 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
     }
 
     if (weight > 0.0f) {
-      ::gl::vec4 s = ::gl::texture3d(volume, uv, step.level);
+      ::gl::vec4 s = sample_rgba8(volume, uv, step.mip);
       float occlusion = 1.0f - s.w;
       acc += s * (step.weight * weight * occlusion * occlusion);
     }
@@ -146,21 +150,23 @@ trace_indirect(::gl::Texture3D const& volume, ::gl::vec3 const& p,
 
 struct SpecularStep {
   float distance;
-  float level;
+  MipBlend mip;
 };
 
 struct SpecularSchedule {
   ::std::array<SpecularStep,160> steps{};
   unsigned count = 0;
+  float gain;
 };
 
 SpecularSchedule
-make_specular_schedule(float diffusion, float voxel) {
+make_specular_schedule(float diffusion, float voxel, int last_mip) {
   SpecularSchedule result;
+  result.gain = ::std::pow(diffusion + 1.0f, 0.8f);
   float distance = voxel * 8.0f;
   while (result.count < result.steps.size() && distance < 2.5f) {
     float level = 0.1f * diffusion * ::std::log2(1.0f + distance / voxel);
-    result.steps[result.count++] = {distance, ::std::min(level, 5.4f)};
+    result.steps[result.count++] = {distance, mip_blend(::std::min(level, 5.4f), last_mip)};
     distance += voxel * (1.0f + 0.125f * level);
   }
   return result;
@@ -188,7 +194,7 @@ trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
-    ::gl::vec4 s = ::gl::texture3d(volume, uv, step.level);
+    ::gl::vec4 s = sample_rgba8(volume, uv, step.mip);
 
     float weight = 0.25f * (1.0f + diffusion) * (1.0f - acc.w);
     acc.x += s.x * s.w * weight;
@@ -197,8 +203,7 @@ trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
     acc.w += 0.25f * s.w * (1.0f - acc.w);
   }
 
-  float gain = ::std::pow(diffusion + 1.0f, 0.8f);
-  return ::gl::vec3(acc.x, acc.y, acc.z) * gain;
+  return ::gl::vec3(acc.x, acc.y, acc.z) * schedule.gain;
 }
 
 struct ShadowStep {
@@ -317,110 +322,129 @@ albedo(unsigned id) {
 // Volume passes
 // ---------------------------------------------------------------------------
 
-// One invocation per triangle. The triangle projects along its dominant axis.
-// Each covered cell writes one voxel key. The key holds the face normal, the
-// material and an emitter bit. Emitters win the atomic max, so the light quad
-// keeps its voxels when the ceiling projects into the same row.
-template<typename T>
-struct VoxelizeShader {
-  COMPUTE_SHADER(VoxelizeShader, T, 64);
+// A triangle projects along its dominant axis. Emitters win the key
+// comparison, so the light quad keeps its voxels at the ceiling.
+template<class Write>
+void voxelize_triangle(vec3 p0, vec3 p1, vec3 p2, unsigned material,
+                       vec3 voxelMin, vec3 voxelScale,
+                       int const (&lo)[3], int const (&hi)[3], Write write) {
+  vec3 cr = cross(p1 - p0, p2 - p0);
+  float ax = ::std::fabs(cr.x), ay = ::std::fabs(cr.y), az = ::std::fabs(cr.z);
 
-  UNIFORM(triangleCount, unsigned);
-  UNIFORM(voxelMin, vec3);
-  UNIFORM(voxelScale, vec3);
-  UNIFORM(volumeDim, unsigned);
-  UNIFORM(material, unsigned);
-  BUFFER(positions, vec3 const*);
-  BUFFER(indices, std::uint32_t const*);
-  BUFFER(keys, unsigned*);
+  int axis;
+  if (ax >= ay && ax >= az)
+    axis = 0;
+  else if (ay >= az)
+    axis = 1;
+  else
+    axis = 2;
 
-  GROUP_MAIN() {
-    unsigned t = gl_GlobalInvocationID.x;
+  float area3d = axis == 0 ? ax : axis == 1 ? ay : az;
 
-    if (t >= triangleCount)
-      co_return;
+  if (area3d < 1e-12f)
+    return;
 
-    vec3 p0 = positions[indices[t * 3 + 0]];
-    vec3 p1 = positions[indices[t * 3 + 1]];
-    vec3 p2 = positions[indices[t * 3 + 2]];
+  vec3 n = ::gl::normalize(cr);
+  int u = axis == 0 ? 1 : 0;
+  int v = axis == 2 ? 1 : 2;
 
-    vec3 cr = cross(p1 - p0, p2 - p0);
-    float ax = ::std::fabs(cr.x), ay = ::std::fabs(cr.y), az = ::std::fabs(cr.z);
+  float q0u = (p0.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
+  float q0v = (p0.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
+  float q1u = (p1.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
+  float q1v = (p1.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
+  float q2u = (p2.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
+  float q2v = (p2.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
 
-    int axis;
-    if (ax >= ay && ax >= az)
-      axis = 0;
-    else if (ay >= az)
-      axis = 1;
-    else
-      axis = 2;
+  float area = (q1u - q0u) * (q2v - q0v) - (q1v - q0v) * (q2u - q0u);
 
-    float area3d = axis == 0 ? ax : axis == 1 ? ay : az;
+  if (::std::fabs(area) < 1e-12f)
+    return;
 
-    if (area3d < 1e-12f)
-      co_return;
+  int i0 = int(::std::floor(::std::min(q0u, ::std::min(q1u, q2u))));
+  int i1 = int(::std::ceil(::std::max(q0u, ::std::max(q1u, q2u))));
+  int j0 = int(::std::floor(::std::min(q0v, ::std::min(q1v, q2v))));
+  int j1 = int(::std::ceil(::std::max(q0v, ::std::max(q1v, q2v))));
 
-    vec3 n = ::gl::normalize(cr);
-    int u = axis == 0 ? 1 : 0;
-    int v = axis == 2 ? 1 : 2;
+  i0 = ::std::max(i0, lo[u]);
+  j0 = ::std::max(j0, lo[v]);
+  i1 = ::std::min(i1, hi[u] - 1);
+  j1 = ::std::min(j1, hi[v] - 1);
 
-    float q0u = (p0.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
-    float q0v = (p0.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
-    float q1u = (p1.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
-    float q1v = (p1.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
-    float q2u = (p2.comp(u) - voxelMin.comp(u)) * voxelScale.comp(u);
-    float q2v = (p2.comp(v) - voxelMin.comp(v)) * voxelScale.comp(v);
+  unsigned nx = quantize(n.x), ny = quantize(n.y), nz = quantize(n.z);
+  unsigned key = (material == unsigned(LIGHT) ? 0x80000000u : 0u)
+               | (nx << 23) | (ny << 15) | (nz << 7) | (material & 0x7Fu);
 
-    float area = (q1u - q0u) * (q2v - q0v) - (q1v - q0v) * (q2u - q0u);
+  for (int j=j0; j<=j1; ++j) {
+    for (int i=i0; i<=i1; ++i) {
+      float cx = float(i) + 0.5f, cy = float(j) + 0.5f;
 
-    if (::std::fabs(area) < 1e-12f)
-      co_return;
+      float w0 = ((q1u - cx) * (q2v - cy) - (q1v - cy) * (q2u - cx)) / area;
+      float w1 = ((q2u - cx) * (q0v - cy) - (q2v - cy) * (q0u - cx)) / area;
 
-    int i0 = int(::std::floor(::std::min(q0u, ::std::min(q1u, q2u))));
-    int i1 = int(::std::ceil(::std::max(q0u, ::std::max(q1u, q2u))));
-    int j0 = int(::std::floor(::std::min(q0v, ::std::min(q1v, q2v))));
-    int j1 = int(::std::ceil(::std::max(q0v, ::std::max(q1v, q2v))));
+      if (w0 < 0.0f || w1 < 0.0f || w0 + w1 > 1.0f)
+        continue;
 
-    i0 = ::std::max(i0, 0);
-    j0 = ::std::max(j0, 0);
-    i1 = ::std::min(i1, int(volumeDim) - 1);
-    j1 = ::std::min(j1, int(volumeDim) - 1);
+      float w2 = 1.0f - w0 - w1;
+      float depth = w0 * p0.comp(axis) + w1 * p1.comp(axis) + w2 * p2.comp(axis);
+      int k = int(::std::floor((depth - voxelMin.comp(axis)) * voxelScale.comp(axis)));
 
-    unsigned nx = quantize(n.x), ny = quantize(n.y), nz = quantize(n.z);
-    unsigned key = (material == unsigned(LIGHT) ? 0x80000000u : 0u)
-                 | (nx << 23) | (ny << 15) | (nz << 7) | (material & 0x7Fu);
+      if (k < lo[axis] || k >= hi[axis])
+        continue;
 
-    for (int j=j0; j<=j1; ++j) {
-      for (int i=i0; i<=i1; ++i) {
-        float cx = float(i) + 0.5f, cy = float(j) + 0.5f;
+      int index[3] = { 0, 0, 0 };
+      index[axis] = k;
+      index[u] = i;
+      index[v] = j;
 
-        float w0 = ((q1u - cx) * (q2v - cy) - (q1v - cy) * (q2u - cx)) / area;
-        float w1 = ((q2u - cx) * (q0v - cy) - (q2v - cy) * (q0u - cx)) / area;
-
-        if (w0 < 0.0f || w1 < 0.0f || w0 + w1 > 1.0f)
-          continue;
-
-        float w2 = 1.0f - w0 - w1;
-        float depth = w0 * p0.comp(axis) + w1 * p1.comp(axis) + w2 * p2.comp(axis);
-        int k = int(::std::floor((depth - voxelMin.comp(axis)) * voxelScale.comp(axis)));
-
-        if (k < 0 || k >= int(volumeDim))
-          continue;
-
-        int index[3] = { 0, 0, 0 };
-        index[axis] = k;
-        index[u] = i;
-        index[v] = j;
-
-        unsigned slot = unsigned((index[2] * int(volumeDim) + index[1])
-                               * int(volumeDim) + index[0]);
-        ::gl::atomicMax(keys + slot, key);
-      }
+      write(index[0], index[1], index[2], key);
     }
-
-    co_return;
   }
-};
+}
+
+// Box queries enumerate each brick's candidate triangles. A brick owns its
+// voxels, so its projection writes need no atomic operations.
+void voxelize_bricks(::gl::Tracing const& scene, Volume& volume) {
+  constexpr int edge = 8;
+  int dim = int(volume.dim);
+  int bricks = (dim + edge - 1) / edge;
+  vec3 padding = 0.001f / volume.voxel_scale;
+  ::gl::parallel_for(std::size_t(bricks) * bricks * bricks, [&](std::size_t i) {
+    int lo[] = {int(i % bricks) * edge, int(i / bricks % bricks) * edge,
+                int(i / (bricks * bricks)) * edge};
+    int hi[] = {std::min(lo[0] + edge, dim), std::min(lo[1] + edge, dim),
+                std::min(lo[2] + edge, dim)};
+    vec3 box_min = volume.lo + vec3(float(lo[0]), float(lo[1]), float(lo[2])) / volume.voxel_scale;
+    vec3 box_max = volume.lo + vec3(float(hi[0]), float(hi[1]), float(hi[2])) / volume.voxel_scale;
+    ::gl::BoxQuery query;
+    query.initialize(scene, MASK_ALL, box_min - padding, box_max + padding,
+                     ::gl::BoxQuery::Mode::Candidates);
+    while (query.proceed()) {
+      auto const& triangle = query.triangle();
+      voxelize_triangle(triangle[0], triangle[1], triangle[2], query.instance(),
+                        volume.lo, volume.voxel_scale, lo, hi,
+        [&](int x, int y, int z, unsigned key) {
+          auto& voxel = volume.keys[(std::size_t(z) * dim + y) * dim + x];
+          voxel = std::max(voxel, key);
+        });
+    }
+  });
+}
+
+// Streaming all triangles is the comparison path for a full rebuild.
+void voxelize_scene(::gl::Tracing const& scene, Volume& volume) {
+  int dim = int(volume.dim);
+  int lo[] = {0, 0, 0}, hi[] = {dim, dim, dim};
+  for (unsigned material = 0; material < scene.geometry_count; ++material) {
+    auto const& geometry = scene.geometries[material];
+    ::gl::parallel_for(geometry.primitive_count, [&](std::size_t i) {
+      auto [a, b, c] = ::gl::detail::tracing::triangle(geometry, unsigned(i));
+      voxelize_triangle(a, b, c, material, volume.lo, volume.voxel_scale, lo, hi,
+        [&](int x, int y, int z, unsigned key) {
+          ::gl::atomicMax(&volume.keys[(std::size_t(z) * dim + y) * dim + x], key);
+        });
+    }, 256);
+  }
+}
 
 // One invocation per batch of voxels. Empty voxels cost a load and a branch.
 // An occupied voxel shades its surface and writes the premultiplied radiance
@@ -770,7 +794,8 @@ struct Renderer::Impl {
   bool cache_flags[4] = { false, false, false, false };
 
   void build();
-  void build_volume(cbox::Mesh const (&meshes)[MATERIAL_COUNT]);
+  void build_volume();
+  bool box_voxelization = false;
   void update_uniforms();
 };
 
@@ -826,10 +851,10 @@ Renderer::Impl::build() {
   voxel_lo = volume.lo;
   voxel_inv = volume.inv_size;
   voxel_size_plain = 1.0f / float(voxel_dim);
-  cone_schedule = make_cone_schedule(voxel_size_plain);
+  cone_schedule = make_cone_schedule(voxel_size_plain, volume.levels - 1);
   for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m)
     specular_schedule[m] = make_specular_schedule(
-      SPECULAR_DIFFUSION[m], voxel_size_plain);
+      SPECULAR_DIFFUSION[m], voxel_size_plain, volume.levels - 1);
 
   shade_pass.uniform.set("camera", &camera);
   shade_pass.uniform.set("scene", &scene);
@@ -849,11 +874,11 @@ Renderer::Impl::build() {
   shade_pass.uniform.set("specularSteps", &specular_schedule_ptr);
   shade_pass.buffer.set("color", &color_ptr);
 
-  build_volume(meshes);
+  build_volume();
 }
 
 void
-Renderer::Impl::build_volume(cbox::Mesh const (&meshes)[MATERIAL_COUNT]) {
+Renderer::Impl::build_volume() {
   using clock = ::std::chrono::steady_clock;
   auto const start = clock::now();
 
@@ -865,24 +890,10 @@ Renderer::Impl::build_volume(cbox::Mesh const (&meshes)[MATERIAL_COUNT]) {
   auto radiance_ptr = volume.radiance.data();
   unsigned voxel_count = unsigned(volume.voxel_count());
 
-  ::gl::ComputeProgram<T, VoxelizeShader> voxelize;
-  voxelize.uniform.set("voxelMin", &voxel_lo);
-  voxelize.uniform.set("voxelScale", &volume.voxel_scale);
-  voxelize.uniform.set("volumeDim", &voxel_dim);
-  voxelize.buffer.set("keys", &keys_ptr);
-
-  // Use the same indexed material meshes that supplied the BVH.
-  for (unsigned material = 0; material < MATERIAL_COUNT; ++material) {
-    auto const& mesh = meshes[material];
-    unsigned count = unsigned(mesh.triangles());
-    auto positions = mesh.position.data();
-    auto indices = mesh.index.data();
-    voxelize.uniform.set("material", &material);
-    voxelize.uniform.set("triangleCount", &count);
-    voxelize.buffer.set("positions", &positions);
-    voxelize.buffer.set("indices", &indices);
-    context.dispatch(voxelize, (count + 63) / 64);
-  }
+  if (box_voxelization)
+    voxelize_bricks(scene, volume);
+  else
+    voxelize_scene(scene, volume);
   auto const voxelized = clock::now();
 
   ::gl::ComputeProgram<T, InjectShader> inject;
@@ -953,12 +964,14 @@ Renderer::Impl::update_uniforms() {
 
 }
 
-Renderer::Renderer(std::string asset_dir, int width, int height, unsigned voxel_dim)
+Renderer::Renderer(std::string asset_dir, int width, int height, unsigned voxel_dim,
+                   bool box_voxelization)
   : impl_(new Impl) {
   impl_->asset_dir = ::std::move(asset_dir);
   impl_->width = width;
   impl_->height = height;
   impl_->voxel_dim = voxel_dim;
+  impl_->box_voxelization = box_voxelization;
 
   impl_->build();
 }

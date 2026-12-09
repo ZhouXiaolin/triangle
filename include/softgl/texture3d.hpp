@@ -136,6 +136,49 @@ sample(Texture3D const& s, ::gl::vec3 uvw, float lod, Read read) {
                      mip_blend(lod, ::std::max(1, s.levels) - 1));
 }
 
+// The four channels of one texel share a SIMD register. The same generic
+// interpolation kernel also serves scalar formats and alpha-only sampling.
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+struct RgbaSimd {
+  __m128 v = _mm_setzero_ps();
+
+  RgbaSimd operator+(RgbaSimd b) const { return {_mm_add_ps(v, b.v)}; }
+  RgbaSimd operator-(RgbaSimd b) const { return {_mm_sub_ps(v, b.v)}; }
+  RgbaSimd operator*(float w) const { return {_mm_mul_ps(v, _mm_set1_ps(w))}; }
+
+  ::gl::vec4 rgba() const {
+    float result[4];
+    _mm_storeu_ps(result, v);
+    return {result[0], result[1], result[2], result[3]};
+  }
+};
+#endif
+
+// Fixed-format sampling for volume passes with precomputed mip schedules.
+inline ::gl::vec4
+sample_rgba8(Texture3D const& s, ::gl::vec3 uvw, MipBlend mip) {
+  uvw = min(max(uvw, 0.0f), 1.0f);
+  auto value = sample_mips([&](int level) {
+    return sample_level(s, level, uvw, [](void const *data, ::std::size_t index) {
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+      int rgba;
+      ::std::memcpy(&rgba, static_cast<unsigned char const *>(data) + index * 4, sizeof(rgba));
+      auto bytes = _mm_cvtsi32_si128(rgba);
+      auto words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+      auto channels = _mm_unpacklo_epi16(words, _mm_setzero_si128());
+      return RgbaSimd{_mm_mul_ps(_mm_cvtepi32_ps(channels), _mm_set1_ps(1.0f / 255.0f))};
+#else
+      return detail::read_texel<TextureFormat::RGBA8>(data, index);
+#endif
+    });
+  }, mip);
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+  return value.rgba();
+#else
+  return value;
+#endif
+}
+
 template<typename Read>
 inline ::gl::vec2
 sample_alpha_pair(Texture3D const& s, ::gl::vec3 uvw, ::gl::vec2 lod, Read read) {

@@ -2,7 +2,7 @@
 // and a glass monkey.
 //
 //   vct_bench [asset dir] [frames] [output.ppm] [voxel dim] [gi] [glossy]
-//             [bounce] [shadows] [cache]
+//             [bounce] [shadows] [cache] [box-voxelization]
 
 #include "vct_renderer.hpp"
 
@@ -44,7 +44,8 @@ main(int argc, char **argv) {
   if (frames <= 0)
     frames = 1;
 
-  vct::Renderer renderer(assets, 660, 660, voxel_dim);
+  bool box_voxelization = argc > 10 && std::atoi(argv[10]) != 0;
+  vct::Renderer renderer(assets, 660, 660, voxel_dim, box_voxelization);
 
   if (argc > 5)
     renderer.set_gi(std::atoi(argv[5]) != 0);
@@ -62,8 +63,9 @@ main(int argc, char **argv) {
   std::printf("instances: %zu, triangles: %zu, volume: %u^3 (%zu voxels)\n",
               info.instances, info.triangles, info.voxel_dim, info.voxels);
   std::printf("load: %.0f ms, BVH build: %.1f ms\n", build.load_ms, build.bvh_ms);
-  std::printf("volume build: %.1f ms (voxelize %.1f, inject %.1f, mips and opacity %.1f)\n",
-              build.build_ms, build.voxelize_ms, build.inject_ms, build.mip_ms);
+  std::printf("volume build: %.1f ms (%s voxelize %.1f, inject %.1f, mips and opacity %.1f)\n",
+              build.build_ms, box_voxelization ? "box" : "stream",
+              build.voxelize_ms, build.inject_ms, build.mip_ms);
 
   std::vector<unsigned char> buffer(
     std::size_t(renderer.width()) * renderer.height() * 4);

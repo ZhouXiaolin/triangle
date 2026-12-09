@@ -168,6 +168,59 @@ check_parallel_slab() {
   return true;
 }
 
+bool
+check_candidate_rejection() {
+  vec3 vertices[] = {{0, 0, 1}, {1, 0, 1}, {0, 1, 1},
+                     {0, 0, 2}, {1, 0, 2}, {0, 1, 2}};
+  std::uint32_t indices[] = {0, 1, 2, 3, 4, 5};
+  ::gl::TracingBuilder builder;
+  builder.add_instance(builder.add_mesh(vertices, 6, indices, 2), ::gl::mat4(1.0f));
+  builder.build();
+  auto scene = builder.tracing();
+  ::gl::RayQuery query;
+  query.initialize(scene, ::gl::RayQuery::FlagNone, 0xFFu,
+                   {0.25f, 0.25f, 0}, 0.0f, {0, 0, 1}, 3.0f);
+  while (query.proceed())
+    if (query.candidate_t() == 2.0f)
+      query.confirm();
+  return query.committed() && query.t() == 2.0f && query.primitive() == 1;
+}
+
+bool
+check_box_query() {
+  vec3 vertices[] = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};
+  std::uint32_t indices[] = {0, 1, 2, 0, 1, 2};
+  ::gl::TracingBuilder builder;
+  auto mesh = builder.add_mesh(vertices, 3, indices, 2);
+  builder.add_instance(mesh, ::gl::mat4(1.0f), 1);
+  auto transform = ::gl::mat4(1.0f);
+  transform.c[0][0] = -2.0f;
+  transform.c[1][0] = 1.0f;
+  transform.c[3][2] = 3.0f;
+  builder.add_instance(mesh, transform, 2);
+  builder.build();
+  auto scene = builder.tracing();
+
+  auto check = [&](vec3 lo, vec3 hi, unsigned mask, unsigned expected, unsigned instance) {
+    ::gl::BoxQuery query;
+    query.initialize(scene, mask, lo, hi);
+    unsigned seen = 0;
+    while (query.proceed()) {
+      unsigned primitive = query.primitive();
+      if (primitive >= 2 || query.instance() != instance || (seen & (1u << primitive)))
+        return false;
+      seen |= 1u << primitive;
+    }
+    return seen == expected;
+  };
+  return check({0.4f, 0.4f, -1}, {0.6f, 0.6f, 1}, 1, 3, 0) &&
+         check({1.5f, 1.5f, -1}, {2, 2, 1}, 1, 0, 0) &&
+         check({1, 1, 0}, {1, 1, 0}, 1, 3, 0) &&
+         check({1, 1, 0}, {1, 1, 0}, 2, 0, 0) &&
+         check({-1, 1, 3}, {-1, 1, 3}, 2, 3, 1) &&
+         check({-1, 1, 3}, {-1, 1, 3}, 1, 0, 1);
+}
+
 void
 write_ppm(char const *path, std::vector<unsigned char> const &buffer,
           int width, int height) {
@@ -206,6 +259,14 @@ main(int argc, char **argv) {
   }
   if (!check_bvh(renderer.tracing(), renderer.triangles()))
     return 1;
+  if (!check_box_query()) {
+    ::std::puts("box query check failed");
+    return 1;
+  }
+  if (!check_candidate_rejection()) {
+    ::std::puts("ray candidate rejection check failed");
+    return 1;
+  }
 
   std::vector<unsigned char> buffer(
     std::size_t(renderer.width()) * renderer.height() * 4);

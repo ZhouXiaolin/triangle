@@ -23,6 +23,10 @@
 // The builder copies the mesh data and builds both BVHs with binned SAH.
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <numeric>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "job_system.hpp"
 #include "lane.hpp"
 #include "math.hpp"
 
@@ -38,13 +43,11 @@ namespace gl {
   // A built scene: bottom-level BVHs for meshes, a top-level BVH for
   // instances. Every pointer refers to storage owned by the TracingBuilder.
   struct Tracing {
-    // 32 bytes. right <= 0 marks a leaf whose primitives are
-    // order[left .. left - right - 1]. right > 0 is the second child.
-    struct Node {
-      float min[3];
-      std::int32_t left;
-      float max[3];
-      std::int32_t right;
+    // Four child boxes in structure-of-arrays order. Zero is an empty child.
+    // Positive references index nodes. Negative references encode leaf ranges.
+    struct alignas(16) Node {
+      float min[3][4], max[3][4];
+      std::int32_t child[4];
     };
 
     struct Geometry {
@@ -64,6 +67,7 @@ namespace gl {
       float bounds[6];               // world-space bounds
       std::uint32_t geometry;
       std::uint32_t mask;
+      bool identity = false;
     };
 
     Geometry const *geometries;
@@ -74,8 +78,6 @@ namespace gl {
     std::uint32_t const *instance_order;
     std::uint32_t top_count;
   };
-
-  static_assert(sizeof(Tracing::Node) == 32, "a BVH node is 32 bytes");
 
   namespace detail {
     namespace tracing {
@@ -119,166 +121,258 @@ namespace gl {
                     0.5f * (b.min[2] + b.max[2]));
       }
 
-      // Binned SAH over primitive bounds and centroids. The order array is
-      // partitioned in place; leaves keep a contiguous range of it.
+      // Large ranges are reduced in parallel, then independent subtrees
+      // share the renderer's work-stealing pool. All writes are disjoint.
       struct BvhBuilder {
+        static constexpr unsigned BINS = 16;
+        static constexpr unsigned BUILD_GRAIN = 4096;
+        static constexpr unsigned BIN_GRAIN = 32768;
         std::vector<Bounds> const &bounds;
         std::vector<vec3> const &centers;
         std::uint32_t leaf_size;
-        std::vector<Tracing::Node> nodes;
+        struct BinaryNode {
+          Bounds box;
+          std::int32_t left, right;
+        };
+        std::vector<BinaryNode> nodes;
         std::vector<std::uint32_t> order;
+        std::atomic<std::int32_t> next_node {1};
 
-        int32_t
-        build(std::uint32_t first, std::uint32_t count, Bounds &out) {
-          out = Bounds();
-          for (std::uint32_t i=0; i<count; ++i)
-            expand(out, bounds[order[first+i]]);
+        struct Range {
+          Bounds box, centroids;
+        };
+        struct Bin {
+          Bounds box;
+          unsigned count = 0;
+        };
+        using Bins = std::array<std::array<Bin, BINS>, 3>;
+        struct BuildBlock {
+          Range range;
+          Bins bins;
+        };
+        std::vector<BuildBlock> scratch;
 
-          int32_t index = int32_t(nodes.size());
-          nodes.emplace_back();
-          nodes[index].left = 0;
-          nodes[index].right = 0;
-          for (int i=0; i<3; ++i) {
-            nodes[index].min[i] = out.min[i];
-            nodes[index].max[i] = out.max[i];
+        template<class F>
+        void blocks(unsigned first, unsigned count, unsigned block_count, F const &f) {
+          auto block = [&](std::size_t i) {
+            unsigned begin = first + unsigned(std::size_t(count) * i / block_count);
+            unsigned end = first + unsigned(std::size_t(count) * (i + 1) / block_count);
+            f(i, begin, end);
+          };
+          if (block_count == 1)
+            block(0);
+          else
+            job_system().parallel_for(block_count, block);
+        }
+
+        void build(std::int32_t index, unsigned first, unsigned count, unsigned depth) {
+          unsigned block_count = count < 2 * BIN_GRAIN ? 1 :
+            std::min(count / BIN_GRAIN, unsigned(job_system().threads() + 1));
+          // A range uses at most one slot per complete BIN_GRAIN primitives.
+          // Its children can reuse those slots after this node is split.
+          unsigned scratch_begin = first / BIN_GRAIN;
+          auto summarize = [&](Range &range, unsigned begin, unsigned end) {
+            for (unsigned i = begin; i < end; ++i) {
+              unsigned id = order[i];
+              expand(range.box, bounds[id]);
+              expand(range.centroids, centers[id]);
+            }
+          };
+          Range range;
+          if (block_count == 1) {
+            summarize(range, first, first + count);
+          } else {
+            blocks(first, count, block_count, [&](std::size_t block, unsigned begin, unsigned end) {
+              auto &part = scratch[scratch_begin + block].range;
+              part = Range();
+              summarize(part, begin, end);
+            });
+            for (unsigned i = 0; i < block_count; ++i) {
+              auto const &part = scratch[scratch_begin + i].range;
+              expand(range.box, part.box);
+              expand(range.centroids, part.centroids);
+            }
           }
-
+          auto &node = nodes[index];
+          node.box = range.box;
           if (count <= leaf_size) {
-            nodes[index].left = int32_t(first);
-            nodes[index].right = -int32_t(count);
-            return index;
+            node.left = std::int32_t(first);
+            node.right = -std::int32_t(count);
+            return;
           }
 
-          Bounds cb;
-          for (std::uint32_t i=0; i<count; ++i)
-            expand(cb, centers[order[first+i]]);
-
-          constexpr int BINS = 16;
-          float best_cost = 1e30f;
           int best_axis = -1;
-          int best_split = -1;
+          unsigned best_split = 0;
+          float best_cost = 1e30f;
+          float scale[3];
+          for (int axis = 0; axis < 3; ++axis) {
+            float extent = range.centroids.max[axis] - range.centroids.min[axis];
+            scale[axis] = extent > 0.0f ? float(BINS) / extent : 0.0f;
+          }
+          auto bin_index = [&](unsigned id, int axis) {
+            return std::clamp(int((centers[id][axis] - range.centroids.min[axis]) * scale[axis]),
+                              0, int(BINS - 1));
+          };
 
-          for (int axis=0; axis<3; ++axis) {
-            float lo = cb.min[axis];
-            float extent = cb.max[axis] - lo;
-            if (!(extent > 0.0f))
-              continue;
-
-            float scale = float(BINS) / extent;
-            struct Bin { Bounds bounds; std::uint32_t count; };
-            Bin bins[BINS];
-            for (auto &bin : bins)
-              bin.count = 0;
-
-            for (std::uint32_t i=0; i<count; ++i) {
-              std::uint32_t id = order[first+i];
-              int b = int((centers[id][axis] - lo) * scale);
-              b = b < 0 ? 0 : (b >= BINS ? BINS - 1 : b);
-              bins[b].count++;
-              expand(bins[b].bounds, bounds[id]);
+          // Cap the SAH depth so even pathological scenes fit the query stack.
+          if (depth < 24) {
+            Bins bins;
+            auto fill = [&](Bins &out, unsigned begin, unsigned end) {
+              for (unsigned i = begin; i < end; ++i) {
+                unsigned id = order[i];
+                for (int axis = 0; axis < 3; ++axis) {
+                  auto &bin = out[axis][bin_index(id, axis)];
+                  ++bin.count;
+                  expand(bin.box, bounds[id]);
+                }
+              }
+            };
+            if (block_count == 1) {
+              fill(bins, first, first + count);
+            } else {
+              blocks(first, count, block_count, [&](std::size_t block, unsigned begin, unsigned end) {
+                auto &part = scratch[scratch_begin + block].bins;
+                part = Bins();
+                fill(part, begin, end);
+              });
+              for (unsigned b = 0; b < block_count; ++b) {
+                auto const &part = scratch[scratch_begin + b].bins;
+                for (int axis = 0; axis < 3; ++axis)
+                  for (unsigned i = 0; i < BINS; ++i) {
+                    expand(bins[axis][i].box, part[axis][i].box);
+                    bins[axis][i].count += part[axis][i].count;
+                  }
+              }
             }
-
-            Bounds left_bounds[BINS];
-            Bounds right_bounds[BINS];
-            std::uint32_t left_counts[BINS];
-            std::uint32_t right_counts[BINS];
-
-            Bounds acc;
-            std::uint32_t total = 0;
-            for (int i=0; i<BINS; ++i) {
-              expand(acc, bins[i].bounds);
-              total += bins[i].count;
-              left_bounds[i] = acc;
-              left_counts[i] = total;
-            }
-
-            acc = Bounds();
-            total = 0;
-            for (int i=BINS-1; i>=0; --i) {
-              expand(acc, bins[i].bounds);
-              total += bins[i].count;
-              right_bounds[i] = acc;
-              right_counts[i] = total;
-            }
-
-            for (int i=0; i<BINS-1; ++i) {
-              std::uint32_t lc = left_counts[i];
-              std::uint32_t rc = right_counts[i+1];
-              if (!lc || !rc)
+            for (int axis = 0; axis < 3; ++axis) {
+              if (scale[axis] == 0.0f)
                 continue;
-
-              float cost = area(left_bounds[i]) * float(lc) +
-                           area(right_bounds[i+1]) * float(rc);
-              if (cost < best_cost) {
-                best_cost = cost;
-                best_axis = axis;
-                best_split = i + 1;
+              Bin right;
+              float right_cost[BINS];
+              unsigned right_count[BINS];
+              for (unsigned i = BINS; i-- > 0;) {
+                auto const &bin = bins[axis][i];
+                expand(right.box, bin.box);
+                right.count += bin.count;
+                right_count[i] = right.count;
+                right_cost[i] = right.count ? area(right.box) * float(right.count) : 0.0f;
+              }
+              Bin left;
+              for (unsigned i = 0; i + 1 < BINS; ++i) {
+                auto const &bin = bins[axis][i];
+                expand(left.box, bin.box);
+                left.count += bin.count;
+                if (!left.count || !right_count[i + 1])
+                  continue;
+                float cost = area(left.box) * float(left.count) + right_cost[i + 1];
+                if (cost < best_cost) {
+                  best_cost = cost;
+                  best_axis = axis;
+                  best_split = i + 1;
+                }
               }
             }
           }
 
-          std::uint32_t mid = first + count / 2;
-          std::uint32_t left_count = 0;
-
-          if (best_axis >= 0) {
-            float lo = cb.min[best_axis];
-            float scale = float(BINS) / (cb.max[best_axis] - lo);
-            auto begin = order.begin() + first;
-            auto split = ::std::partition(begin, begin + count,
-              [&](std::uint32_t id) {
-                int b = int((centers[id][best_axis] - lo) * scale);
-                b = b < 0 ? 0 : (b >= BINS ? BINS - 1 : b);
-                return b < best_split;
-              });
-            left_count = std::uint32_t(split - begin);
-          }
-
-          // Degenerate centroids or a failed partition: split at the median.
+          auto begin = order.begin() + first;
+          unsigned left_count = 0;
+          if (best_axis >= 0)
+            left_count = unsigned(std::partition(begin, begin + count, [&](unsigned id) {
+              return unsigned(bin_index(id, best_axis)) < best_split;
+            }) - begin);
           if (left_count == 0 || left_count == count) {
-            int axis = best_axis;
-            if (axis < 0) {
-              axis = 0;
-              for (int a=1; a<3; ++a)
-                if (cb.max[a] - cb.min[a] > cb.max[axis] - cb.min[axis])
-                  axis = a;
-            }
-            auto begin = order.begin() + first;
-            ::std::nth_element(begin, order.begin() + mid, begin + count,
-              [&](std::uint32_t a, std::uint32_t b) {
-                return centers[a][axis] < centers[b][axis];
-              });
-            left_count = mid - first;
+            int axis = 0;
+            for (int i = 1; i < 3; ++i)
+              if (range.centroids.max[i] - range.centroids.min[i] >
+                  range.centroids.max[axis] - range.centroids.min[axis])
+                axis = i;
+            left_count = count / 2;
+            std::nth_element(begin, begin + left_count, begin + count, [&](unsigned a, unsigned b) {
+              return centers[a][axis] < centers[b][axis];
+            });
           }
-
-          Bounds left_box;
-          Bounds right_box;
-          int32_t left = build(first, left_count, left_box);
-          int32_t right = build(first + left_count, count - left_count, right_box);
-          nodes[index].left = left;
-          nodes[index].right = right;
-
-          out = left_box;
-          expand(out, right_box);
-          for (int i=0; i<3; ++i) {
-            nodes[index].min[i] = out.min[i];
-            nodes[index].max[i] = out.max[i];
+          node.left = next_node.fetch_add(2, std::memory_order_relaxed);
+          node.right = node.left + 1;
+          auto child = [&](std::size_t i) {
+            if (i == 0)
+              build(node.left, first, left_count, depth + 1);
+            else
+              build(node.right, first + left_count, count - left_count, depth + 1);
+          };
+          if (count >= BUILD_GRAIN)
+            job_system().parallel_for(2, child);
+          else {
+            child(0);
+            child(1);
           }
-          return index;
         }
 
-        void
-        run() {
-          nodes.clear();
+        void run() {
           order.resize(bounds.size());
-          for (std::uint32_t i=0; i<order.size(); ++i)
-            order[i] = i;
+          std::iota(order.begin(), order.end(), 0u);
           if (order.empty())
             return;
-          nodes.reserve(order.size() * 2);
-          Bounds bounds_out;
-          build(0, std::uint32_t(order.size()), bounds_out);
+          nodes.resize(order.size() * 2 - 1);
+          scratch.resize(order.size() / BIN_GRAIN);
+          build(0, 0, unsigned(order.size()), 0);
+          nodes.resize(next_node.load(std::memory_order_relaxed));
         }
       };
+
+      // Expand the largest internal child until the node has four children.
+      // Finish the collapse after the parallel builder has joined.
+      inline std::vector<Tracing::Node>
+      widen(std::vector<BvhBuilder::BinaryNode> const &binary) {
+        std::vector<Tracing::Node> nodes;
+        if (binary.empty())
+          return nodes;
+        nodes.reserve(binary.size() / 2 + 1);
+        auto append = [&](auto const &self, int root) -> int {
+          int index = int(nodes.size());
+          nodes.emplace_back();
+          auto const &node = binary[root];
+          int children[4] = {root};
+          unsigned count = 1;
+          if (node.right > 0) {
+            children[0] = node.left;
+            children[1] = node.right;
+            count = 2;
+          }
+          while (count < 4) {
+            float largest = -1.0f;
+            int slot = -1;
+            for (unsigned i = 0; i < count; ++i) {
+              auto const &child = binary[children[i]];
+              if (child.right > 0 && area(child.box) > largest) {
+                largest = area(child.box);
+                slot = int(i);
+              }
+            }
+            if (slot < 0)
+              break;
+            auto const &child = binary[children[slot]];
+            for (int i = int(count); i > slot + 1; --i)
+              children[i] = children[i - 1];
+            children[slot] = child.left;
+            children[slot + 1] = child.right;
+            ++count;
+          }
+          for (unsigned i = 0; i < count; ++i) {
+            auto const &child = binary[children[i]];
+            auto reference = child.right > 0 ? self(self, children[i]) :
+              std::int32_t(0x80000000u | (std::uint32_t(child.left) << 2) | unsigned(-child.right - 1));
+            auto &out = nodes[index];
+            out.child[i] = reference;
+            for (int axis = 0; axis < 3; ++axis) {
+              out.min[axis][i] = child.box.min[axis];
+              out.max[axis][i] = child.box.max[axis];
+            }
+          }
+          return index;
+        };
+        append(append, 0);
+        return nodes;
+      }
 
       // Inverse of an affine matrix. Both transform rows and the normal
       // matrix (inverse transpose) are written for the shader.
@@ -338,6 +432,177 @@ namespace gl {
                     m[8] * d.x + m[9] * d.y + m[10] * d.z);
       }
 
+      inline Bounds
+      transform_bounds(float const m[12], float const lo[3], float const hi[3]) {
+        Bounds result;
+        for (int row = 0; row < 3; ++row) {
+          float const *r = m + row * 4;
+          float x0 = r[0] * lo[0], x1 = r[0] * hi[0];
+          float y0 = r[1] * lo[1], y1 = r[1] * hi[1];
+          float z0 = r[2] * lo[2], z1 = r[2] * hi[2];
+          result.min[row] = std::min(x0, x1) + std::min(y0, y1) + std::min(z0, z1) + r[3];
+          result.max[row] = std::max(x0, x1) + std::max(y0, y1) + std::max(z0, z1) + r[3];
+        }
+        return result;
+      }
+
+      inline vec3
+      load_vec3(float const *p) {
+        return {p[0], p[1], p[2]};
+      }
+
+      inline vec3
+      vertex(Tracing::Geometry const &geometry, std::uint32_t index) {
+        return load_vec3(geometry.positions + std::size_t(index) * 3);
+      }
+
+      inline std::array<vec3, 3>
+      triangle(Tracing::Geometry const &geometry, unsigned primitive) {
+        auto const *indices = geometry.indices + std::size_t(primitive) * 3;
+        return {vertex(geometry, indices[0]), vertex(geometry, indices[1]),
+                vertex(geometry, indices[2])};
+      }
+
+      struct Traversal {
+        struct Entry {
+          int reference, instance;
+          float t;
+        };
+        struct Leaf { unsigned first, count, instance; };
+        // Each wide node adds at most three pending entries. Binary build
+        // depth is bounded by 24 SAH levels plus a balanced median tail.
+        Entry stack[320];
+        unsigned size = 0;
+
+        void start(Tracing const &scene, bool valid, float near = 0.0f) {
+          size = valid && scene.top_count ? 1 : 0;
+          stack[0] = {0, -1, near};
+        }
+
+        template<class Query>
+        bool next(Tracing const &scene, unsigned mask, Query &query, Leaf &leaf) {
+          while (size) {
+            Entry entry = stack[--size];
+            if (!query.accept(entry.t))
+              continue;
+            auto const *object = entry.instance < 0 ? nullptr : &scene.instances[entry.instance];
+            auto const *geometry = object ? &scene.geometries[object->geometry] : nullptr;
+            if (entry.reference >= 0) {
+              auto const &node = (geometry ? geometry->nodes : scene.top_nodes)[entry.reference];
+              float distance[4];
+              unsigned hits = query.children(node, object, entry.instance, distance);
+              if (!hits)
+                continue;
+              if constexpr (!Query::ordered) {
+                while (hits) {
+                  unsigned i = std::countr_zero(hits);
+                  hits &= hits - 1;
+                  stack[size++] = {node.child[i], entry.instance, distance[i]};
+                }
+                continue;
+              }
+              if (std::has_single_bit(hits)) {
+                unsigned i = std::countr_zero(hits);
+                stack[size++] = {node.child[i], entry.instance, distance[i]};
+                continue;
+              }
+              unsigned ordered[4], count = 0;
+              while (hits) {
+                unsigned i = std::countr_zero(hits);
+                hits &= hits - 1;
+                unsigned j = count++;
+                while (j && distance[i] < distance[ordered[j - 1]]) {
+                  ordered[j] = ordered[j - 1];
+                  --j;
+                }
+                ordered[j] = i;
+              }
+              while (count) {
+                unsigned i = ordered[--count];
+                stack[size++] = {node.child[i], entry.instance, distance[i]};
+              }
+            } else {
+              unsigned bits = unsigned(entry.reference);
+              unsigned first = (bits & 0x7fffffffu) >> 2;
+              unsigned count = (bits & 3) + 1;
+              if (geometry) {
+                query.enter(*object, entry.instance);
+                leaf = {first, count, unsigned(entry.instance)};
+                return true;
+              }
+              // Every TLAS leaf is a single instance with a tested world box.
+              unsigned id = scene.instance_order[first];
+              if (scene.instances[id].mask & mask)
+                stack[size++] = {0, int(id), entry.t};
+            }
+          }
+          return false;
+        }
+      };
+
+      // Reuse the four-wide SSE operations even with eight fragment lanes.
+      namespace simd {
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+        using Ops = lane::sse;
+#else
+        using Ops = lane::scalar;
+#endif
+        inline unsigned mask(Ops::reg x) {
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+          return unsigned(_mm_movemask_ps(x.v));
+#else
+          unsigned result = 0;
+          for (unsigned i = 0; i < 4; ++i)
+            if (x.v[i] != 0.0f)
+              result |= 1u << i;
+          return result;
+#endif
+        }
+
+        inline unsigned present(Tracing::Node const &node) {
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+          auto refs = _mm_load_si128(reinterpret_cast<__m128i const *>(node.child));
+          return unsigned(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(refs, _mm_setzero_si128())))) ^ 15u;
+#else
+          unsigned active = 0;
+          for (unsigned i = 0; i < 4; ++i)
+            if (node.child[i])
+              active |= 1u << i;
+          return active;
+#endif
+        }
+      }
+
+      // Separating axis test for a world-space AABB and a triangle. Touching
+      // surfaces and degenerate triangles count as intersections.
+      inline bool
+      triangle_box(Bounds const &box, vec3 a, vec3 b, vec3 c) {
+        for (int i = 0; i < 3; ++i)
+          if (std::min({a[i], b[i], c[i]}) > box.max[i] ||
+              std::max({a[i], b[i], c[i]}) < box.min[i])
+            return false;
+        vec3 origin = center(box);
+        vec3 half = (load_vec3(box.max) - load_vec3(box.min)) * 0.5f;
+        a -= origin;
+        b -= origin;
+        c -= origin;
+        auto separated = [&](vec3 axis) {
+          float radius = std::fabs(axis.x) * half.x + std::fabs(axis.y) * half.y +
+                         std::fabs(axis.z) * half.z;
+          float pa = dot(axis, a), pb = dot(axis, b), pc = dot(axis, c);
+          return std::min({pa, pb, pc}) > radius || std::max({pa, pb, pc}) < -radius;
+        };
+        vec3 ab = b - a, bc = c - b, ca = a - c;
+        if (separated(cross(ab, bc)))
+          return false;
+        for (vec3 edge : {ab, bc, ca})
+          if (separated(vec3(0.0f, edge.z, -edge.y)) ||
+              separated(vec3(-edge.z, 0.0f, edge.x)) ||
+              separated(vec3(edge.y, -edge.x, 0.0f)))
+            return false;
+        return true;
+      }
+
       inline vec3
       normal(float const m[9], vec3 const &n) {
         return vec3(m[0] * n.x + m[1] * n.y + m[2] * n.z,
@@ -361,6 +626,8 @@ namespace gl {
     add_mesh(vec3 const *positions, std::uint32_t vertex_count,
              std::uint32_t const *indices, std::uint32_t primitive_count,
              vec3 const *normals = nullptr) {
+      if (primitive_count > (1u << 29))
+        throw std::runtime_error("tracing mesh exceeds BVH leaf index range");
       if (!positions || !indices || vertex_count == 0 || primitive_count == 0)
         throw ::std::runtime_error("tracing mesh has no data");
 
@@ -384,12 +651,15 @@ namespace gl {
           throw ::std::runtime_error("tracing mesh index is out of range");
 
       meshes_.push_back(::std::move(mesh));
+      built_ = false;
       return std::uint32_t(meshes_.size() - 1);
     }
 
     std::uint32_t
     add_instance(std::uint32_t mesh, mat4 const &transform,
                  std::uint32_t mask = 0xFFu) {
+      if (sources_.size() >= (1u << 29))
+        throw ::std::runtime_error("tracing scene exceeds BVH leaf index range");
       if (mesh >= meshes_.size())
         throw ::std::runtime_error("tracing instance uses an unknown mesh");
 
@@ -398,11 +668,13 @@ namespace gl {
       source.transform = transform;
       source.mask = mask;
       sources_.push_back(source);
+      built_ = false;
       return std::uint32_t(sources_.size() - 1);
     }
 
     void
     build() {
+      built_ = false;
       geometry_nodes_.clear();
       geometry_orders_.clear();
       build_geometries();
@@ -447,7 +719,6 @@ namespace gl {
       std::size_t count = meshes_.size();
 
       geometry_views_.assign(count, Tracing::Geometry());
-      std::vector<detail::tracing::Bounds> mesh_bounds(count);
 
       for (std::size_t m=0; m<count; ++m) {
         Mesh const &mesh = meshes_[m];
@@ -455,7 +726,7 @@ namespace gl {
         std::vector<detail::tracing::Bounds> bounds(primitives);
         std::vector<vec3> centers(primitives);
 
-        for (std::uint32_t p=0; p<primitives; ++p) {
+        auto primitive_bounds = [&](std::size_t p) {
           float const *a = mesh.positions.data() + std::size_t(mesh.indices[p * 3 + 0]) * 3;
           float const *b = mesh.positions.data() + std::size_t(mesh.indices[p * 3 + 1]) * 3;
           float const *c = mesh.positions.data() + std::size_t(mesh.indices[p * 3 + 2]) * 3;
@@ -463,12 +734,16 @@ namespace gl {
           detail::tracing::expand(bounds[p], b, b);
           detail::tracing::expand(bounds[p], c, c);
           centers[p] = detail::tracing::center(bounds[p]);
-          detail::tracing::expand(mesh_bounds[m], bounds[p]);
-        }
+        };
+        if (primitives >= 4096)
+          job_system().parallel_for(primitives, primitive_bounds, 1024);
+        else
+          for (unsigned p = 0; p < primitives; ++p)
+            primitive_bounds(p);
 
         detail::tracing::BvhBuilder builder = { bounds, centers, 4 };
         builder.run();
-        geometry_nodes_.push_back(::std::move(builder.nodes));
+        geometry_nodes_.push_back(detail::tracing::widen(builder.nodes));
         geometry_orders_.push_back(::std::move(builder.order));
 
         Tracing::Geometry &view = geometry_views_[m];
@@ -479,8 +754,8 @@ namespace gl {
         view.order = geometry_orders_.back().data();
         view.primitive_count = primitives;
         for (int i=0; i<3; ++i) {
-          view.bounds[i] = mesh_bounds[m].min[i];
-          view.bounds[3+i] = mesh_bounds[m].max[i];
+          view.bounds[i] = builder.nodes[0].box.min[i];
+          view.bounds[3+i] = builder.nodes[0].box.max[i];
         }
       }
     }
@@ -505,13 +780,9 @@ namespace gl {
         view.mask = source.mask;
 
         float const *mesh_bounds = geometry_views_[source.mesh].bounds;
-        for (int corner=0; corner<8; ++corner) {
-          vec3 p(corner & 1 ? mesh_bounds[3] : mesh_bounds[0],
-                 corner & 2 ? mesh_bounds[4] : mesh_bounds[1],
-                 corner & 4 ? mesh_bounds[5] : mesh_bounds[2]);
-          vec3 w = detail::tracing::point(view.object_to_world, p);
-          detail::tracing::expand(bounds[i], &w.x, &w.x);
-        }
+        constexpr float identity[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        view.identity = std::equal(identity, identity + 12, view.object_to_world);
+        bounds[i] = detail::tracing::transform_bounds(view.object_to_world, mesh_bounds, mesh_bounds + 3);
         centers[i] = detail::tracing::center(bounds[i]);
 
         for (int k=0; k<3; ++k) {
@@ -520,9 +791,9 @@ namespace gl {
         }
       }
 
-      detail::tracing::BvhBuilder builder = { bounds, centers, 4 };
+      detail::tracing::BvhBuilder builder = { bounds, centers, 1 };
       builder.run();
-      top_nodes_ = ::std::move(builder.nodes);
+      top_nodes_ = detail::tracing::widen(builder.nodes);
       instance_order_ = ::std::move(builder.order);
     }
 
@@ -556,17 +827,13 @@ namespace gl {
       world_slabs_ = SlabRay(origin, direction);
       tmin_ = tmin;
       best_t_ = tmax;
-      stack_size_ = 0;
+      traversal_.start(tracing, tmin <= tmax, tmin);
+      leaf_next_ = leaf_end_ = 0;
       instance_ = -1;
       committed_ = Hit();
       candidate_ = Hit();
       candidate_valid_ = false;
-      done_ = true;
-
-      if (tracing.top_nodes && tracing.top_count > 0) {
-        done_ = false;
-        push(0, -1, tmin);
-      }
+      done_ = false;
     }
 
     // Continues the traversal. Returns true when an uncommitted candidate
@@ -578,87 +845,23 @@ namespace gl {
       if (done_)
         return false;
 
-      while (stack_size_ > 0) {
-        Entry entry = stack_[--stack_size_];
-        if (entry.t > best_t_)
+      while (leaf_next_ < leaf_end_ || next_leaf()) {
+        auto const &geometry = tracing_->geometries[tracing_->instances[instance_].geometry];
+        unsigned primitive = geometry.order[leaf_next_++];
+        float hit_t, u, v;
+        if (!intersect_triangle(geometry, primitive, object_origin_, object_direction_,
+                                tmin_, best_t_, hit_t, u, v))
           continue;
-
-        if (entry.instance < 0) {
-          Tracing::Node const &node = tracing_->top_nodes[entry.node];
-          float t;
-          if (entry.node == 0 &&
-              !intersect(node.min, node.max, world_slabs_, t))
-            continue;
-
-          if (node.right <= 0) {
-            for (std::int32_t k=0; k < -node.right; ++k) {
-              std::uint32_t instance = tracing_->instance_order[node.left + k];
-              Tracing::Instance const &object = tracing_->instances[instance];
-              if ((object.mask & mask_) == 0)
-                continue;
-              float object_t;
-              if (intersect(object.bounds, object.bounds + 3, world_slabs_, object_t))
-                push(0, std::int32_t(instance), object_t);
-            }
-          } else {
-            push_children(node, tracing_->top_nodes, entry.instance, world_slabs_);
-          }
-          continue;
-        }
-
-        if (entry.instance != instance_) {
-          instance_ = entry.instance;
-          Tracing::Instance const &object = tracing_->instances[instance_];
-          object_origin_ = detail::tracing::point(object.world_to_object, origin_);
-          object_direction_ = detail::tracing::direction(object.world_to_object, direction_);
-          object_slabs_ = SlabRay(object_origin_, object_direction_);
-        }
-
-        Tracing::Geometry const &geometry = tracing_->geometries[
-          tracing_->instances[instance_].geometry];
-        Tracing::Node const &node = geometry.nodes[entry.node];
-        float t;
-        if (entry.node == 0 &&
-            !intersect(node.min, node.max, object_slabs_, t))
-          continue;
-
-        if (node.right > 0) {
-          push_children(node, geometry.nodes, entry.instance, object_slabs_);
-          continue;
-        }
-
-        // A leaf can contain several triangles. Keep its nearest hit, so a
-        // farther triangle in traversal order never hides a nearer one.
-        Hit nearest {best_t_};
-
-        for (std::int32_t k=0; k < -node.right; ++k) {
-          std::uint32_t primitive = geometry.order[node.left + k];
-          float hit_t;
-          float u, v;
-          if (!intersect_triangle(geometry, primitive, object_origin_,
-                                  object_direction_, tmin_, nearest.t, hit_t, u, v))
-            continue;
-          nearest = { hit_t, u, v, std::uint32_t(instance_), primitive, true };
-          if (flags_ & FlagTerminateOnFirstHit)
-            break;
-        }
-
-        if (nearest.valid) {
-          candidate_ = nearest;
-          candidate_valid_ = true;
-
-          if (flags_ & (FlagOpaque | FlagTerminateOnFirstHit)) {
-            confirm();
-            if (flags_ & FlagTerminateOnFirstHit) {
-              done_ = true;
-              return false;
-            }
-            continue;
-          }
+        candidate_ = {hit_t, u, v, std::uint32_t(instance_), primitive, true};
+        candidate_valid_ = true;
+        if (!(flags_ & (FlagOpaque | FlagTerminateOnFirstHit)))
           return true;
+        confirm();
+        if (flags_ & FlagTerminateOnFirstHit) {
+          done_ = true;
+          return false;
         }
       }
-
       done_ = true;
       return false;
     }
@@ -696,15 +899,9 @@ namespace gl {
 
       Tracing::Instance const &object = tracing_->instances[committed_.instance];
       Tracing::Geometry const &geometry = tracing_->geometries[object.geometry];
-      std::uint32_t primitive = committed_.primitive;
-      std::uint32_t i0 = geometry.indices[primitive * 3 + 0];
-      std::uint32_t i1 = geometry.indices[primitive * 3 + 1];
-      std::uint32_t i2 = geometry.indices[primitive * 3 + 2];
-      vec3 a = vertex(geometry, i0);
-      vec3 b = vertex(geometry, i1);
-      vec3 c = vertex(geometry, i2);
+      auto [a, b, c] = detail::tracing::triangle(geometry, committed_.primitive);
       vec3 n = cross(b - a, c - a);
-      return normalize(detail::tracing::normal(object.normal_to_world, n));
+      return normalize(object.identity ? n : detail::tracing::normal(object.normal_to_world, n));
     }
 
     vec3
@@ -721,12 +918,12 @@ namespace gl {
       std::uint32_t i0 = geometry.indices[primitive * 3 + 0];
       std::uint32_t i1 = geometry.indices[primitive * 3 + 1];
       std::uint32_t i2 = geometry.indices[primitive * 3 + 2];
-      vec3 n0 = vertex_normal(geometry, i0);
-      vec3 n1 = vertex_normal(geometry, i1);
-      vec3 n2 = vertex_normal(geometry, i2);
+      vec3 n0 = detail::tracing::load_vec3(geometry.normals + std::size_t(i0) * 3);
+      vec3 n1 = detail::tracing::load_vec3(geometry.normals + std::size_t(i1) * 3);
+      vec3 n2 = detail::tracing::load_vec3(geometry.normals + std::size_t(i2) * 3);
       float w = 1.0f - committed_.u - committed_.v;
       vec3 n = n0 * w + n1 * committed_.u + n2 * committed_.v;
-      return normalize(detail::tracing::normal(object.normal_to_world, n));
+      return normalize(object.identity ? n : detail::tracing::normal(object.normal_to_world, n));
     }
 
   private:
@@ -739,102 +936,66 @@ namespace gl {
       bool valid = false;
     };
 
-    struct Entry {
-      std::uint32_t node;
-      std::int32_t instance;   // -1 for a top-level node
-      float t;                  // box entry distance
-    };
-
-    static constexpr int STACK_SIZE = 128;
-
-    void
-    push(std::uint32_t node, std::int32_t instance, float t) {
-      if (stack_size_ < STACK_SIZE)
-        stack_[stack_size_++] = { node, instance, t };
-    }
+    static constexpr bool ordered = true;
+    friend struct detail::tracing::Traversal;
 
     struct SlabRay {
       vec3 origin, inverse;
-      bool parallel = false;
 
       SlabRay() = default;
       SlabRay(vec3 o, vec3 d) : origin(o) {
         for (int i=0; i<3; ++i) {
           bool zero = d[i] == 0.0f;
-          parallel |= zero;
           inverse[i] = zero ? 0.0f : 1.0f / d[i];
         }
       }
     };
 
-    // Visits the nearer child first. This keeps the current best t small
-    // early, so farther subtrees fail the slab test sooner.
-    void
-    push_children(Tracing::Node const &node, Tracing::Node const *children,
-                  std::int32_t instance, SlabRay const &ray) {
-      Tracing::Node const &a = children[node.left];
-      Tracing::Node const &b = children[node.right];
-
-      float ta, tb;
-      bool ha = intersect(a.min, a.max, ray, ta);
-      bool hb = intersect(b.min, b.max, ray, tb);
-      if (ha && (!hb || ta >= tb)) {
-        push(node.left, instance, ta);
-        ha = false;
-      }
-      if (hb)
-        push(node.right, instance, tb);
-      if (ha)
-        push(node.left, instance, ta);
+    bool next_leaf() {
+      detail::tracing::Traversal::Leaf leaf;
+      if (!traversal_.next(*tracing_, mask_, *this, leaf))
+        return false;
+      leaf_next_ = leaf.first;
+      leaf_end_ = leaf.first + leaf.count;
+      return true;
     }
 
-    bool
-    intersect(float const lo[3], float const hi[3], SlabRay const &ray,
-              float &t_entry) const {
-      float enter = tmin_, exit = best_t_;
-      if (ray.parallel) {
-        // Parallel to a face: an origin on or inside the slab puts no
-        // constraint on t. An origin outside the slab rules out the hit.
-        for (int i=0; i<3; ++i) {
-          if (ray.inverse[i] == 0.0f) {
-            if (ray.origin[i] < lo[i] || ray.origin[i] > hi[i])
-              return false;
-            continue;
-          }
-          float a = (lo[i] - ray.origin[i]) * ray.inverse[i];
-          float b = (hi[i] - ray.origin[i]) * ray.inverse[i];
-          enter = ::std::max(enter, ::std::min(a, b));
-          exit = ::std::min(exit, ::std::max(a, b));
+    bool accept(float distance) const { return distance <= best_t_; }
+
+    void enter(Tracing::Instance const &object, int instance) {
+      if (instance == instance_)
+        return;
+      instance_ = instance;
+      object_origin_ = object.identity ? origin_ : detail::tracing::point(object.world_to_object, origin_);
+      object_direction_ = object.identity ? direction_ :
+        detail::tracing::direction(object.world_to_object, direction_);
+      object_slabs_ = object.identity ? world_slabs_ : SlabRay(object_origin_, object_direction_);
+    }
+
+    unsigned children(Tracing::Node const &node, Tracing::Instance const *object,
+                      int instance, float distance[4]) {
+      using namespace detail::tracing::simd;
+      if (object)
+        enter(*object, instance);
+      auto const &ray = object ? object_slabs_ : world_slabs_;
+      auto near = Ops::set1(tmin_), far = Ops::set1(best_t_);
+      unsigned active = present(node);
+      for (int axis = 0; axis < 3; ++axis) {
+        auto lo = Ops::load(node.min[axis]), hi = Ops::load(node.max[axis]);
+        auto origin = Ops::set1(ray.origin[axis]);
+        float inverse = ray.inverse[axis];
+        if (inverse == 0.0f) {
+          active &= mask(Ops::bitand_(Ops::le(lo, origin), Ops::le(origin, hi)));
+        } else {
+          auto scale = Ops::set1(inverse);
+          auto a = Ops::mul(Ops::sub(lo, origin), scale);
+          auto b = Ops::mul(Ops::sub(hi, origin), scale);
+          near = Ops::max(near, inverse < 0.0f ? b : a);
+          far = Ops::min(far, inverse < 0.0f ? a : b);
         }
-      } else {
-        float a0 = (lo[0] - ray.origin.x) * ray.inverse.x;
-        float a1 = (hi[0] - ray.origin.x) * ray.inverse.x;
-        float b0 = (lo[1] - ray.origin.y) * ray.inverse.y;
-        float b1 = (hi[1] - ray.origin.y) * ray.inverse.y;
-        float c0 = (lo[2] - ray.origin.z) * ray.inverse.z;
-        float c1 = (hi[2] - ray.origin.z) * ray.inverse.z;
-
-        enter = ::std::max(::std::max(::std::min(a0, a1), ::std::min(b0, b1)),
-                                 ::std::min(c0, c1));
-        exit = ::std::min(::std::min(::std::max(a0, a1), ::std::max(b0, b1)),
-                                ::std::max(c0, c1));
-        enter = ::std::max(enter, tmin_);
-        exit = ::std::min(exit, best_t_);
       }
-      t_entry = enter;
-      return enter <= exit;
-    }
-
-    static vec3
-    vertex(Tracing::Geometry const &geometry, std::uint32_t index) {
-      float const *p = geometry.positions + ::std::size_t(index) * 3;
-      return vec3(p[0], p[1], p[2]);
-    }
-
-    static vec3
-    vertex_normal(Tracing::Geometry const &geometry, std::uint32_t index) {
-      float const *n = geometry.normals + ::std::size_t(index) * 3;
-      return vec3(n[0], n[1], n[2]);
+      Ops::store(distance, near);
+      return active & mask(Ops::le(near, far));
     }
 
     // Moller-Trumbore, two sided.
@@ -845,9 +1006,9 @@ namespace gl {
       std::uint32_t i0 = geometry.indices[primitive * 3 + 0];
       std::uint32_t i1 = geometry.indices[primitive * 3 + 1];
       std::uint32_t i2 = geometry.indices[primitive * 3 + 2];
-      vec3 v0 = vertex(geometry, i0);
-      vec3 e1 = vertex(geometry, i1) - v0;
-      vec3 e2 = vertex(geometry, i2) - v0;
+      vec3 v0 = detail::tracing::vertex(geometry, i0);
+      vec3 e1 = detail::tracing::vertex(geometry, i1) - v0;
+      vec3 e2 = detail::tracing::vertex(geometry, i2) - v0;
       vec3 p = cross(direction, e2);
       float det = dot(e1, p);
       if (det == 0.0f)
@@ -887,12 +1048,110 @@ namespace gl {
     std::uint32_t flags_ = 0;
     std::uint32_t mask_ = 0xFFu;
     std::int32_t instance_ = -1;
-    Entry stack_[STACK_SIZE];
-    int stack_size_ = 0;
+    unsigned leaf_next_ = 0, leaf_end_ = 0;
+    detail::tracing::Traversal traversal_;
     Hit committed_;
     Hit candidate_;
     bool candidate_valid_ = false;
     bool done_ = true;
+  };
+
+  // World-space axis-aligned box query. Each proceed() exposes one distinct
+  // intersecting triangle, including boundary contact. Stop after the first
+  // hit for an occupancy test; continue to enumerate all overlapping triangles.
+  class BoxQuery {
+  public:
+    // Candidate mode enumerates all triangles in overlapping BVH leaves.
+    // Use it when a later stage already tests each triangle against the region.
+    enum class Mode { Exact, Candidates };
+    void initialize(Tracing const &tracing, std::uint32_t mask, vec3 lo, vec3 hi,
+                    Mode mode = Mode::Exact) {
+      tracing_ = &tracing;
+      exact_ = mode == Mode::Exact;
+      mask_ = mask;
+      for (int i = 0; i < 3; ++i) {
+        world_.min[i] = lo[i];
+        world_.max[i] = hi[i];
+      }
+      next_ = end_ = 0;
+      traversal_.start(tracing, lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z);
+    }
+
+    bool proceed() {
+      if (!tracing_)
+        return false;
+      using namespace detail::tracing;
+      for (;;) {
+        if (next_ == end_) {
+          Traversal::Leaf leaf;
+          if (!traversal_.next(*tracing_, mask_, *this, leaf))
+            return false;
+          next_ = leaf.first;
+          end_ = leaf.first + leaf.count;
+        }
+        auto const &geometry = tracing_->geometries[object_->geometry];
+        primitive_ = geometry.order[next_++];
+        triangle_ = detail::tracing::triangle(geometry, primitive_);
+        if (!object_->identity)
+          for (auto &vertex : triangle_)
+            vertex = point(object_->object_to_world, vertex);
+        if (!exact_ || triangle_box(world_, triangle_[0], triangle_[1], triangle_[2]))
+          return true;
+      }
+    }
+
+    std::uint32_t instance() const { return std::uint32_t(current_instance_); }
+    std::uint32_t primitive() const { return primitive_; }
+
+    std::array<vec3, 3> const &triangle() const { return triangle_; }
+
+  private:
+    static constexpr bool ordered = false;
+    friend struct detail::tracing::Traversal;
+
+    bool accept(float) const { return true; }
+    void enter(Tracing::Instance const &object, int instance) {
+      object_ = &object;
+      current_instance_ = instance;
+    }
+
+    unsigned children(Tracing::Node const &node, Tracing::Instance const *object,
+                      int, float distance[4]) const {
+      using namespace detail::tracing;
+      using namespace detail::tracing::simd;
+      std::fill_n(distance, 4, 0.0f);
+      unsigned active = present(node);
+      if (!object || object->identity) {
+        for (int axis = 0; axis < 3; ++axis) {
+          active &= mask(Ops::bitand_(
+            Ops::le(Ops::load(node.min[axis]), Ops::set1(world_.max[axis])),
+            Ops::le(Ops::set1(world_.min[axis]), Ops::load(node.max[axis]))));
+        }
+        return active;
+      }
+      unsigned hits = 0;
+      while (active) {
+        unsigned i = std::countr_zero(active);
+        active &= active - 1;
+        float lo[] = {node.min[0][i], node.min[1][i], node.min[2][i]};
+        float hi[] = {node.max[0][i], node.max[1][i], node.max[2][i]};
+        auto world = transform_bounds(object->object_to_world, lo, hi);
+        if (world_.min[0] <= world.max[0] && world_.max[0] >= world.min[0] &&
+            world_.min[1] <= world.max[1] && world_.max[1] >= world.min[1] &&
+            world_.min[2] <= world.max[2] && world_.max[2] >= world.min[2])
+          hits |= 1u << i;
+      }
+      return hits;
+    }
+
+    Tracing const *tracing_ = nullptr;
+    Tracing::Instance const *object_ = nullptr;
+    std::array<vec3, 3> triangle_;
+    bool exact_ = true;
+    detail::tracing::Bounds world_;
+    detail::tracing::Traversal traversal_;
+    std::uint32_t mask_ = 0, next_ = 0, end_ = 0, primitive_ = 0;
+    std::int32_t current_instance_ = -1;
   };
 
   // One ray per fragment lane. proceed() returns the lanes that have a
@@ -960,31 +1219,26 @@ namespace gl {
 
     lane::vec3
     position() const {
-      alignas(32) float x[lane::width], y[lane::width], z[lane::width];
-      for (int i=0; i<lane::width; ++i) {
-        vec3 p = query_[i].position();
-        x[i] = p.x;
-        y[i] = p.y;
-        z[i] = p.z;
-      }
-      return lane::vec3(lane::pack(x), lane::pack(y), lane::pack(z));
+      return gather(&RayQuery::position);
     }
 
-    lane::vec3
-    normal() const {
-      alignas(32) float x[lane::width], y[lane::width], z[lane::width];
-      for (int i=0; i<lane::width; ++i) {
-        vec3 n = query_[i].normal();
-        x[i] = n.x;
-        y[i] = n.y;
-        z[i] = n.z;
-      }
-      return lane::vec3(lane::pack(x), lane::pack(y), lane::pack(z));
-    }
+    lane::vec3 normal() const { return gather(&RayQuery::normal); }
 
     RayQuery const &operator[](int lane) const { return query_[lane]; }
 
   private:
+    template<class Getter>
+    lane::vec3 gather(Getter get) const {
+      alignas(32) float x[lane::width], y[lane::width], z[lane::width];
+      for (int i = 0; i < lane::width; ++i) {
+        vec3 value = (query_[i].*get)();
+        x[i] = value.x;
+        y[i] = value.y;
+        z[i] = value.z;
+      }
+      return lane::vec3(lane::pack(x), lane::pack(y), lane::pack(z));
+    }
+
     RayQuery query_[lane::width];
   };
 

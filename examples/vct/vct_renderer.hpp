@@ -20,7 +20,7 @@ namespace vct {
   class Renderer {
   public:
     explicit Renderer(std::string asset_dir, int width = 660, int height = 660,
-                      unsigned voxel_dim = 64);
+                      unsigned voxel_dim = 64, bool box_voxelization = false);
     ~Renderer();
 
     Renderer(Renderer const&) = delete;

@@ -57,9 +57,46 @@ auto const GLOSSY_DIRECTIONS = [] {
   return result;
 }();
 
+// Each receiver cell covers the full area light. An empty box proves that
+// every shadow segment from this cell can use the opaque any-hit path.
+struct GlassShadowCells {
+  static constexpr int dim = 16;
+  std::array<unsigned char, dim * dim * dim> may_cross{};
+  vec3 lo, scale;
+
+  void build(::gl::Tracing const& scene, vec3 receiver_min, vec3 receiver_max,
+             std::array<vec3, LIGHT_SAMPLES> const& lights) {
+    lo = receiver_min;
+    vec3 step = (receiver_max - receiver_min) / float(dim);
+    scale = 1.0f / step;
+    vec3 light_min = lights.front(), light_max = lights.front();
+    for (vec3 light : lights) {
+      light_min = ::gl::min(light_min, light);
+      light_max = ::gl::max(light_max, light);
+    }
+    ::gl::parallel_for(may_cross.size(), [&](std::size_t i) {
+      vec3 cell(float(i % dim), float(i / dim % dim), float(i / (dim * dim)));
+      vec3 from = ::gl::min(lo + cell * step, light_min) - EPSILON;
+      vec3 to = ::gl::max(lo + (cell + 1.0f) * step, light_max) + EPSILON;
+      ::gl::BoxQuery query;
+      query.initialize(scene, vct::MASK_GLASS, from, to);
+      may_cross[i] = query.proceed();
+    }, 32);
+  }
+
+  bool contains_glass(vec3 receiver) const {
+    vec3 cell = (receiver - lo) * scale;
+    if (cell.x < 0.0f || cell.x >= dim || cell.y < 0.0f || cell.y >= dim ||
+        cell.z < 0.0f || cell.z >= dim)
+      return true;
+    return may_cross[(int(cell.z) * dim + int(cell.y)) * dim + int(cell.x)];
+  }
+};
+
 struct Lighting {
   ::gl::Tracing scene{};
   ProbeGrid grid;
+  GlassShadowCells const* glass_cells = nullptr;
   std::array<vec3, LIGHT_SAMPLES> light_points;
   vec3 light_normal;
   float light_area = 0.0f;
@@ -70,8 +107,7 @@ struct Lighting {
   unsigned frame_slot = 0;
   unsigned frame_count = 1;
 
-  vec3 transmittance(vec3 p, vec3 direction, float distance) const {
-    if (!shadows) return vec3(1.0f);
+  vec3 transmittance(vec3 p, vec3 direction, float distance, bool glass_possible) const {
     // Tinted opacity per glass interface. The straight segment approximates
     // transmission through the head; it carries no refracted caustics.
     auto const glass = vct::GLASS_BUNNY;
@@ -79,6 +115,12 @@ struct Lighting {
     vec3 transmission(1.0f);
     ::gl::RayQuery query;
     float start = 4.0f * EPSILON;
+    if (!glass_possible) {
+      query.initialize(scene, ::gl::RayQuery::FlagTerminateOnFirstHit,
+                       vct::MASK_SOLID, p, start, direction, distance - EPSILON);
+      query.proceed();
+      return vec3(query.committed() ? 0.0f : 1.0f);
+    }
     while (start < distance - EPSILON) {
       if (!trace_closest(query, scene, p, direction, start, distance - EPSILON,
                          vct::MASK_OCCLUDER)) break;
@@ -96,6 +138,7 @@ struct Lighting {
               vec3 reflected = vec3(0.0f), vec3 refracted = vec3(0.0f)) const {
     if (intensity == 0.0f) return vec3(0.0f);
     vec3 sum(0.0f);
+    bool glass_possible = shadows && (!glass_cells || glass_cells->contains_glass(p));
     for (unsigned i = 0; i < count; ++i) {
       vec3 delta = light_points[offset + i] - p;
       float r2 = ::gl::dot(delta, delta);
@@ -110,7 +153,8 @@ struct Lighting {
         response += specular_weight * std::pow(std::max(angle, 0.0f), exponent);
       }
       if (response > 0.0f)
-        sum += transmittance(p, direction, distance) * (lamp_cosine * response / r2);
+        sum += (shadows ? transmittance(p, direction, distance, glass_possible) : vec3(1.0f))
+             * (lamp_cosine * response / r2);
     }
     return sum * (intensity * LAMP_RADIANCE * light_area / (PI * float(count)));
   }
@@ -219,6 +263,7 @@ struct TraceProbes {
   UNIFORM(rayCount, unsigned);
   BUFFER(previous, Probe const*);
   BUFFER(directions, ::gl::vec3 const*);
+  BUFFER(probeHasGeometry, unsigned char const*);
   BUFFER(samples, RaySample*);
 
   GROUP_MAIN() {
@@ -227,7 +272,7 @@ struct TraceProbes {
     if (probe >= lighting.grid.count())
       co_return;
     samples[i] = RaySample();
-    if (!previous[probe].active)
+    if (!previous[probe].active || !probeHasGeometry[probe])
       co_return;
     vec3 origin = lighting.grid.position(probe);
     vec3 direction = directions[i % rayCount];
@@ -332,7 +377,7 @@ struct Shade {
 struct Renderer::Impl {
   unsigned width, height, ray_count, triangle_count = 0, probe_count = 0;
   unsigned updates = 0, active_probes = 0;
-  std::vector<vec3> directions;
+  std::vector<vec3> directions, base_directions;
   std::vector<float> depth, weights;
   std::vector<Probe> history[2];
   std::vector<RaySample> samples;
@@ -343,6 +388,9 @@ struct Renderer::Impl {
   unsigned current = 0;
   ::gl::TracingBuilder builder;
   Lighting lighting;
+  GlassShadowCells glass_cells;
+  std::vector<unsigned char> probe_has_geometry;
+  unsigned char const* probe_has_geometry_ptr = nullptr;
   Camera camera;
   ::gl::Context context;
   ::gl::ComputeProgram<float, TraceProbes> trace_pass;
@@ -405,28 +453,49 @@ void Renderer::Impl::build(std::string const& assets) {
   auto loaded = Clock::now();
   lighting.scene = vct::build_tracing(builder, meshes);
   stats.load_ms = milliseconds(start, loaded);
-  for (auto const& mesh : meshes)
-    triangle_count += unsigned(mesh.triangles());
+  vec3 scene_lo(1e30f), scene_hi(-1e30f);
+  for (unsigned i = 0; i < lighting.scene.instance_count; ++i) {
+    auto const& object = lighting.scene.instances[i];
+    scene_lo = ::gl::min(scene_lo, ::gl::detail::tracing::load_vec3(object.bounds));
+    scene_hi = ::gl::max(scene_hi, ::gl::detail::tracing::load_vec3(object.bounds + 3));
+    triangle_count += lighting.scene.geometries[object.geometry].primitive_count;
+  }
+  glass_cells.build(lighting.scene, scene_lo - EPSILON, scene_hi + EPSILON, lighting.light_points);
+  lighting.glass_cells = &glass_cells;
 
   probe_count = lighting.grid.count();
+  probe_has_geometry.resize(probe_count);
+  probe_has_geometry_ptr = probe_has_geometry.data();
   for (auto& h : history)
     h.resize(probe_count);
-  // Fixed rays classify probes inside geometry once. The scene is static;
-  // lighting remains dynamic. Inactive probes never enter interpolation.
-  for (unsigned p = 0; p < probe_count; ++p) {
+  ::gl::parallel_for(probe_count, [&](std::size_t p) {
+    vec3 origin = lighting.grid.position(unsigned(p));
+    // The box encloses all finite probe rays. Only an empty box can prove a
+    // miss for every direction. Nearby occupancy alone cannot classify a probe.
+    ::gl::BoxQuery box;
+    box.initialize(lighting.scene, vct::MASK_ALL, origin - (MAX_DISTANCE + EPSILON),
+                   origin + (MAX_DISTANCE + EPSILON), ::gl::BoxQuery::Mode::Candidates);
+    bool occupied = box.proceed();
+    probe_has_geometry[p] = occupied;
     unsigned backfaces = 0;
-    for (unsigned r = 0; r < 32; ++r) {
-      vec3 dir = fibonacci_direction(r, 32);
-      ::gl::RayQuery query;
-      if (trace_closest(query, lighting.scene, lighting.grid.position(p), dir, EPSILON, MAX_DISTANCE)
-          && ::gl::dot(query.normal(), dir) > 0.0f)
-        ++backfaces;
+    if (occupied) {
+      for (unsigned r = 0; r < 32 && backfaces <= 8; ++r) {
+        vec3 dir = fibonacci_direction(r, 32);
+        ::gl::RayQuery query;
+        if (trace_closest(query, lighting.scene, origin, dir, EPSILON, MAX_DISTANCE)
+            && ::gl::dot(query.normal(), dir) > 0.0f)
+          ++backfaces;
+      }
     }
     history[0][p].active = backfaces <= 8;
-    active_probes += history[0][p].active ? 1 : 0;
-  }
+  }, 8);
+  for (auto const& probe : history[0])
+    active_probes += probe.active;
   reset();
   directions.resize(ray_count);
+  base_directions.resize(ray_count);
+  for (unsigned r = 0; r < ray_count; ++r)
+    base_directions[r] = fibonacci_direction(r, ray_count);
   samples.resize(std::size_t(probe_count) * ray_count);
   weights.resize((IRRADIANCE_RES * IRRADIANCE_RES + DISTANCE_RES * DISTANCE_RES) * ray_count);
   samples_ptr = samples.data(); samples_read = samples.data();
@@ -435,6 +504,7 @@ void Renderer::Impl::build(std::string const& assets) {
   trace_pass.uniform.set("rayCount", &ray_count);
   trace_pass.buffer.set("previous", &previous_ptr);
   trace_pass.buffer.set("directions", &directions_ptr);
+  trace_pass.buffer.set("probeHasGeometry", &probe_has_geometry_ptr);
   trace_pass.buffer.set("samples", &samples_ptr);
   blend_pass.uniform.set("probeCount", &probe_count);
   blend_pass.uniform.set("rayCount", &ray_count);
@@ -475,7 +545,7 @@ void Renderer::Impl::update() {
   mat4 rotation = ::gl::rotate(mat4(1.0f), float(updates % 1024) * 2.399963f,
                                 ::gl::normalize(vec3(0.3f, 0.7f, 0.2f)));
   for (unsigned r = 0; r < ray_count; ++r)
-    directions[r] = rotation * vec4(fibonacci_direction(r, ray_count), 0.0f);
+    directions[r] = rotation * vec4(base_directions[r], 0.0f);
   constexpr unsigned irr_texels = IRRADIANCE_RES * IRRADIANCE_RES;
   for (unsigned t = 0; t < irr_texels + DISTANCE_RES * DISTANCE_RES; ++t) {
     vec3 n = t < irr_texels ? OctMap<IRRADIANCE_RES, vec3>::direction(t)
@@ -639,7 +709,10 @@ int Renderer::height() const { return int(impl_->height); }
 Renderer::Info Renderer::info() const {
   auto const& im = *impl_;
   return {im.triangle_count, im.lighting.grid.dim, im.probe_count,
-          im.active_probes, im.ray_count, im.updates};
+          im.active_probes, im.ray_count, im.updates,
+          unsigned(std::count(im.probe_has_geometry.begin(), im.probe_has_geometry.end(), 0)),
+          unsigned(std::count(im.glass_cells.may_cross.begin(), im.glass_cells.may_cross.end(), 0)),
+          unsigned(im.glass_cells.may_cross.size())};
 }
 Renderer::Stats Renderer::stats() const { return impl_->stats; }
 

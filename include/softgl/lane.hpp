@@ -71,10 +71,10 @@ struct avx {
   static ireg i_bits(reg a) { return ireg{_mm256_castps_si256(a.v)}; }
 };
 
-using backend = avx;
-
 // SSE backend: 4 lanes.
-#elif defined(GL_LANE_SSE)
+#endif
+
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
 
 struct sse {
   static constexpr int width = 4;
@@ -126,7 +126,11 @@ struct sse {
   static ireg i_bits(reg a) { return ireg{_mm_castps_si128(a.v)}; }
 };
 
+#ifdef GL_LANE_AVX
+using backend = avx;
+#else
 using backend = sse;
+#endif
 
 // Portable backend: 4 lanes, plain arrays.
 #else
