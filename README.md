@@ -27,13 +27,18 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   `co_await barrier()` suspends it until its workgroup completes the phase.
   `SHARED` declares workgroup memory. `BUFFER`
   exposes read-only or read-write storage buffers, and `atomicAdd`, `atomicMin`,
-  `atomicMax` and the other atomics operate on them.
-  `context.dispatch(program, x, y, z)` maps global invocations to workgroups.
-- **Indirect mesh tasks.** `draw_indirect` reads `MeshTasksIndirect` records.
-  Each record supplies a task count and a base instance. `gl_DrawID` and
-  `gl_BaseInstance` reach the task and mesh stages.
-- **Blending.** `PipelineState::blend` selects source and destination factors
-  and the blend operation for color and alpha.
+  `atomicMax` and the other atomics operate on them. `dispatch` records a
+  compute launch as workgroup counts and `Queue::submit` runs it.
+- **Indirect mesh tasks.** `CommandBuffer::draw_indirect` reads
+  `MeshTasksIndirect` records. Each record supplies a task count and a base
+  instance. The record array is caller owned and lives through submit.
+  `gl_DrawID` and `gl_BaseInstance` reach the task and mesh stages.
+- **Blending.** Each pipeline owns a `PipelineState`: culling, depth
+  test/write and blending. The blend state selects source and destination
+  factors and the operation for color and alpha.
+- **Record and submit.** `CommandBuffer` records render passes, pipeline and
+  descriptor binds, push constants, draws and dispatches. `Queue::submit`
+  replays the recording synchronously; `reset` discards it.
 - **Runtime textures.** `Texture2D` uses one type for RGBA8, sRGB and RGBA32F
   data, with an optional mip chain. `Texture3D` samples a volume at an explicit
   level of detail for voxel cone tracing.
@@ -54,8 +59,9 @@ include/softgl/          public API (header-only)
   texture.hpp            Texture2D with runtime formats and mip generation
   texture3d.hpp          Texture3D sampling with an explicit level of detail
   tracing.hpp            BVH builder, gl::Tracing and shader ray queries
-  shader.hpp             shader macros, Program concepts and RenderProgram/ComputeProgram
-  context.hpp            depth buffer, tile bins and rasterizer
+  shader.hpp             shader macros, RenderProgram/ComputeProgram and DescriptorSet
+  pipeline.hpp           PipelineState, GraphicsPipeline and ComputePipeline
+  command_buffer.hpp     attachment views, CommandBuffer recording and Queue submit
   job_system.hpp         work-stealing thread pool
   softgl.hpp             umbrella header
 
@@ -93,6 +99,7 @@ Then configure and build:
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSOFTGL_NATIVE=ON
 cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
 Options:
@@ -102,6 +109,7 @@ Options:
 | `SOFTGL_BUILD_EXAMPLES` | `ON` | Build the example programs. |
 | `SOFTGL_NATIVE` | `OFF` | Add `-march=native` / `/arch:AVX2`. |
 | `SOFTGL_FAST_MATH` | `ON` | Add `-ffast-math` / `/fp:fast`. |
+| `BUILD_TESTING` | `ON` | Register the command buffer regression check with CTest. |
 
 `SOFTGL_NATIVE` is recommended for local runs; leave it off for redistributable
 binaries.
@@ -303,41 +311,96 @@ lane::f covered = gtf(gl_CoverageMask, lane::f(0.5f));
 The uncovered lanes still run. They stay active so `dFdx` and `dFdy` can read
 their neighbours in the same block.
 
-Link the stages, create a program, and bind its inputs:
+Link the stages into a program, wrap the program in a pipeline, and fill one
+descriptor set:
 
 ```cpp
 using Program = gl::RenderProgram<float, Task, Mesh, Fragment>;
 
-Program program(1, 1);          // mesh workgroups, tasks
-program.uniform.set("mvp", &mvp);
-program.mesh_attribute.set("position", position);
-program.mesh_attribute.set("color", color);
+gl::GraphicsPipeline<Program> pipeline{Program(1, 1)};  // mesh workgroups, tasks
+
+gl::DescriptorSet<Program> descriptors;
+descriptors.set_uniform("mvp", &mvp);
+descriptors.set_mesh_attribute("position", position);
+descriptors.set_mesh_attribute("color", color);
 ```
 
-`RenderProgram` and `ComputeProgram` are the linked shader programs. Both
-satisfy the `Program` concept. `RenderPipeline` and `ComputePipeline` are the
-two pipeline concepts. `Context::draw` accepts a `RenderPipeline`.
-`Context::dispatch` accepts a `ComputePipeline`.
+`RenderProgram` and `ComputeProgram` are the linked shader programs.
+`GraphicsPipeline` and `ComputePipeline` are the public pipeline classes. A
+graphics pipeline owns one program plus its fixed `PipelineState`; a compute
+pipeline owns one program. `CommandBuffer::bind_pipeline` accepts either
+class; the internal `detail::GraphicsProgram` and `detail::ComputeProgram`
+concepts describe the program shape each one needs. A `DescriptorSet` holds
+the binding tables of one program kind, so a set matches exactly one program
+type.
 
-A binding keeps the pointer that `set` receives, and a draw copies the value
-from it. Keep the value alive while the program draws.
+A binding stores the address that a `set_*` call receives.
+`bind_descriptor_set` copies those addresses into the recording at record
+time, and the shader reads the pointees when the command runs. Keep every
+bound object alive through `Queue::submit`.
 
-Create a context, point it at a target, and draw. A fixed program uses the
-legacy task mask and passes the number of triangles in one task:
+Record a pass and submit it. The caller owns the color and depth pixels, and
+the command buffer copies the attachment views at record time:
 
 ```cpp
-gl::Context context;
-context.set_target(width, height, pixels);   // pixels are BGRA8
-context.clear_depth();
-context.draw(program, 1, { gl::Cull::Back, true, true });
+gl::CommandBuffer commands;
+gl::Queue queue;
+
+std::vector<unsigned char> pixels(width * height * 4);   // BGRA8
+std::vector<float> depth(width * height);
+
+commands.begin_rendering(
+  gl::ImageView::bgra8(width, height, (unsigned char (*)[4])pixels.data()),
+  gl::DepthView{width, height, depth.data()},
+  gl::LoadOp::Load, gl::LoadOp::Clear);
+commands.bind_pipeline(pipeline);
+commands.bind_descriptor_set(descriptors);
+commands.draw(1);            // one triangle per task
+commands.end_rendering();
+
+queue.submit(commands);
 ```
 
-An emitting program does not need that argument. The task shader fills the
+`begin_rendering` takes an `ImageView`, an optional `DepthView`, and a
+`LoadOp` for each attachment. `LoadOp::Load` leaves the pixels untouched and
+`LoadOp::Clear` writes the `ClearValue`. `ClearValue::color` is RGBA in float
+order; a BGRA8 target stores the clear value in blue, green, red, alpha byte
+order. `ClearValue::depth` defaults to `0.0f`. Clearing depth requires a
+depth attachment, and both attachments must share the dimensions.
+`ImageView::bgra8` wraps a byte target with one byte per channel;
+`ImageView::rgba32` wraps a float target with four floats per pixel. The
+command buffer never allocates the pixels: they stay caller owned and must
+live through `Queue::submit`. One recording can hold several passes in
+sequence; each pass names its own attachments.
+
+A fixed program draws with a positive `triangles_per_task` argument and uses the legacy
+task mask. An emitting program needs no argument: the task shader fills the
 mesh workgroup queue, and every emitted workgroup runs:
 
 ```cpp
-context.draw(program, { gl::Cull::Back, true, true });
+commands.draw();
 ```
+
+`draw_fullscreen()` skips binning and is used for fullscreen post-processing
+passes. Every draw and dispatch requires all declared uniform, attribute and
+buffer fields to be bound.
+
+A bound pipeline starts a fresh scope: `bind_pipeline` clears the current
+descriptor set and scopes out earlier push constants, and the command buffer
+keeps the pipeline pointer, so the pipeline object must also stay alive
+through `submit`. Bind the pipeline first, then provide the bindings for that
+draw. A uniform can also arrive as a push constant:
+
+```cpp
+commands.bind_pipeline(pipeline);
+commands.bind_descriptor_set(descriptors);
+commands.push_constants("mvp", mvp);
+```
+
+`push_constants` checks the name and the exact C++ type against the bound
+program at record time and copies the value into the command node, so later
+changes to the source value are not visible. For one uniform, a pushed value
+overrides the descriptor binding.
 
 The task count can also come from buffers. Each record supplies a task count
 and a base instance:
@@ -348,11 +411,21 @@ gl::MeshTasksIndirect dispatch[2] = {
   { 3, 1 }
 };
 
-context.draw_indirect(program, dispatch, 2, state);
+commands.draw_indirect(dispatch, 2);
 ```
 
-The record index reaches the shaders as `gl_DrawID`. `gl_BaseInstance` is the
-record's base instance. `gl_WorkGroupID.x` is local to the record.
+The recording keeps the record pointer, not the records: the array must stay
+alive through `Queue::submit`. The record index reaches the shaders as
+`gl_DrawID`. `gl_BaseInstance` is the record's base instance.
+`gl_WorkGroupID.x` is local to the record.
+
+`Queue::submit` runs the recording synchronously, in order, and leaves it
+intact: the buffer can be submitted again, and only `reset` discards the
+recording and the binding state. A submit that throws keeps the recording,
+and submitting again replays every command from the start; after any
+exception while recording or submitting, `reset` restores a clean state.
+`submit` takes no locks, so the same pipeline must not be submitted by
+concurrent submits.
 
 A task or mesh workgroup stage declares its size and uses a coroutine body.
 `SHARED(name, count, type)` gives every invocation of one workgroup the same
@@ -445,38 +518,49 @@ struct Reduce {
       for (unsigned j=0; j<64; ++j)
         s += tile[j];
 
-      atomicAdd(sum, s);
+      gl::atomicAdd(sum, s);
     }
   }
 };
 
-gl::ComputeProgram<float, Reduce> program;
-program.uniform.set("count", &count);
-program.buffer.set("input", &input_ptr);
-program.buffer.set("sum", &sum_ptr);
+using Compute = gl::ComputeProgram<float, Reduce>;
 
-context.dispatch(program, (count + 63) / 64);
+gl::ComputePipeline<Compute> pipeline{Compute()};
+
+gl::DescriptorSet<Compute> descriptors;
+descriptors.set_uniform("count", &count);
+descriptors.set_buffer("input", &input_ptr);
+descriptors.set_buffer("sum", &sum_ptr);
+
+// The same command buffer serves compute. Reset discards the earlier
+// recording, then record the dispatch outside every render pass.
+commands.reset();
+commands.bind_pipeline(pipeline);
+commands.bind_descriptor_set(descriptors);
+commands.dispatch((count + 63) / 64);
+
+queue.submit(commands);
 ```
 
 `BUFFER(name, type)` declares a storage buffer. A `float const *` binding is
 read-only; a `float *` binding is read-write. `atomicAdd`, `atomicMin`,
 `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicExchange` and
 `atomicCompSwap` operate on buffer elements. Shared memory is zeroed before
-each workgroup. The local size is the declared workgroup size. A dispatch
-returns after every invocation has finished.
+each workgroup. The local size is the declared workgroup size. A submitted
+dispatch finishes before `Queue::submit` returns.
 
-`set_target` can be called again for another target. It keeps the depth and bin
-storage, so per-pass targets do not allocate. `PipelineState` selects culling,
-depth test/write and blending per draw. For blending:
+A `GraphicsPipeline` owns its `PipelineState`: culling, depth test/write and
+blending. Every draw in a pass uses the state of its bound pipeline. Set the
+blend fields before the pipeline is built:
 
 ```cpp
+gl::PipelineState state;
 state.blend.enable = true;
 state.blend.src_color = gl::BlendFactor::SrcAlpha;
 state.blend.dst_color = gl::BlendFactor::OneMinusSrcAlpha;
-```
 
-`draw_fullscreen(program, state)` skips binning and is used for fullscreen
-post-processing passes.
+gl::GraphicsPipeline<Program> pipeline{Program(1, 1), state};
+```
 
 `Texture2D` holds one resource with a runtime `TextureFormat`:
 
@@ -505,7 +589,7 @@ for (std::size_t i=0; i<models.size(); ++i)
 builder.build();
 
 gl::Tracing tracing = builder.tracing();
-program.uniform.set("tracing", &tracing);
+descriptors.set_uniform("tracing", &tracing);
 ```
 
 The builder uses parallel binned SAH with 16 bins per axis. It collapses the
@@ -751,13 +835,14 @@ Place each barrier in uniform control flow. All local invocations must reach
 the same barriers in the same order. Use storage-buffer atomics to coordinate
 workgroups.
 
-**Indirect mesh tasks.** `draw_indirect` reads an array of
+**Indirect mesh tasks.** `CommandBuffer::draw_indirect` reads an array of
 `MeshTasksIndirect` records. A record supplies a task count and a base
-instance. The records are flattened into the linked task capacity. Within a
-record, `gl_WorkGroupID.x` starts at zero. `gl_DrawID` is the record index and
-`gl_BaseInstance` is the record's base. A task owns a fixed slice of the
-emission queue, so a smaller count does not change the per-task quota. The
-mesh workgroup count still comes from the task emissions.
+instance. The recording keeps the record pointer, so the array must stay
+alive through `Queue::submit`. The records are flattened into the linked task
+capacity. Within a record, `gl_WorkGroupID.x` starts at zero. `gl_DrawID` is
+the record index and `gl_BaseInstance` is the record's base. A task owns a
+fixed slice of the emission queue, so a smaller count does not change the
+per-task quota. The mesh workgroup count still comes from the task emissions.
 
 The pipeline implements the dataflow of the modern task/mesh stages: dynamic
 workgroup creation, a task payload, `gl_WorkGroupID` inside the emitted batch,

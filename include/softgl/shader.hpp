@@ -27,6 +27,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -305,6 +306,27 @@ namespace gl {
     constexpr
     size_t INDEX_OF<T, U, V...> = 1 + INDEX_OF<T, V...>;
 
+    // Position-based list access for reflection metadata. INDEX_OF maps a
+    // type to its index; GET_INDEX walks a list by position.
+    template<size_t I, typename L>
+    struct GET_INDEX;
+
+    template<typename T, typename... R>
+    struct GET_INDEX<0, LIST<T, R...>> {
+      using TYPE = T;
+    };
+
+    template<size_t I, typename T, typename... R>
+    struct GET_INDEX<I, LIST<T, R...>> : GET_INDEX<I - 1, LIST<R...>> {};
+
+    template<typename L>
+    struct LIST_SIZE;
+
+    template<typename... T>
+    struct LIST_SIZE<LIST<T...>> {
+      static constexpr size_t VALUE = sizeof...(T);
+    };
+
     template<typename N, typename T, typename V, V* T::* x>
     struct MEMBER {
       using NAME = N;
@@ -389,6 +411,16 @@ namespace gl {
     struct BINDING {
       BINDING_DATA<FIELDS> data;
 
+      // Read-only reflection metadata. FIELDS is the pair list built by
+      // MAKE_PAIR_LIST, so each element is PAIR<KEY<name>, member type>.
+      template<size_t I>
+      using member_at = typename GET_INDEX<I, FIELDS>::TYPE;
+
+      template<fixed_string S>
+      using member_by_name = LOOKUP_T<KEY<S>, FIELDS>;
+
+      static constexpr size_t field_count = LIST_SIZE<FIELDS>::VALUE;
+
       template<size_t N, typename V>
       inline
       void
@@ -420,6 +452,41 @@ namespace gl {
           throw ::std::runtime_error("unknown shader member");
         if (mismatch)
           throw ::std::runtime_error("shader member type mismatch");
+      }
+
+      // Runtime value binding lookup, used by command buffer push
+      // constants. value_index checks the name, the exact C++ type and the
+      // byte size against the reflected fields and returns the field index
+      // in FIELDS order. It never changes the table.
+      ::std::size_t
+      value_index(char const *name, ::std::type_info const& type, ::std::size_t bytes) const {
+        return value_index(name, type, bytes, ::std::make_index_sequence<field_count>{});
+      }
+
+      template<::std::size_t... I>
+      ::std::size_t
+      value_index(char const *name, ::std::type_info const& type, ::std::size_t bytes, ::std::index_sequence<I...>) const {
+        ::std::size_t result = ~::std::size_t(0);
+        bool found = false;
+
+        auto f = [&](auto index_tag) {
+          constexpr ::std::size_t J = decltype(index_tag)::value;
+          using Member = member_at<J>;
+          using MemberType = typename Member::TYPE;
+          using Key = typename Member::NAME;
+          if (!found && ::std::strcmp(name, Key::VALUE.data) == 0) {
+            if (typeid(MemberType) != type || sizeof(MemberType) != bytes)
+              throw ::std::runtime_error("shader member type mismatch");
+            result = J;
+            found = true;
+          }
+        };
+
+        (f(::std::integral_constant<::std::size_t, I>{}),...);
+
+        if (!found)
+          throw ::std::runtime_error("unknown shader member");
+        return result;
       }
 
       template<typename T, typename... L>
@@ -735,22 +802,28 @@ namespace gl {
       using task_shared = MEMBERS<kind::shared, Task>;
       using mesh_shared = MEMBERS<kind::shared, Mesh>;
 
-      BINDING<
+      // Binding table types. gl::DescriptorSet reuses these aliases, so the
+      // member declarations below keep the same layout as before.
+      using uniform_binding_type = BINDING<
         MAKE_PAIR_LIST<task_uniforms, mesh_uniforms, fragment_uniforms>,
         PAIR<Task, task_uniforms>,
         PAIR<Mesh, mesh_uniforms>,
         PAIR<Fragment, fragment_uniforms>
-        > uniform;
+        >;
 
-      BINDING<
+      using task_attribute_binding_type = BINDING<
         MAKE_PAIR_LIST<task_attributes>,
         PAIR<Task, task_attributes>
-        > task_attribute;
+        >;
 
-      BINDING<
+      using mesh_attribute_binding_type = BINDING<
         MAKE_PAIR_LIST<mesh_attributes>,
         PAIR<Mesh, mesh_attributes>
-        > mesh_attribute;
+        >;
+
+      uniform_binding_type uniform;
+      task_attribute_binding_type task_attribute;
+      mesh_attribute_binding_type mesh_attribute;
 
       BINDING<
         ENSURE_DEFINED<MAKE_PAIR_LIST<mesh_varyings>, fragment_varyings>,
@@ -1015,6 +1088,9 @@ namespace gl {
 
       size_t
       rendered_triangles(size_t triangles_per_task = 1) const {
+        if constexpr (!dynamic)
+          if (triangles_per_task == 0)
+            throw ::std::runtime_error("triangles_per_task must be positive");
         size_t n = 0;
         for (size_t i=0; i<invocations; ++i)
           if (active_group(i, triangles_per_task))
@@ -1106,8 +1182,12 @@ namespace gl {
       using buffers = MEMBERS<kind::storage, Shader>;
       using shared = MEMBERS<kind::shared, Shader>;
 
-      BINDING<MAKE_PAIR_LIST<uniforms>, PAIR<Shader, uniforms>> uniform;
-      BINDING<MAKE_PAIR_LIST<buffers>, PAIR<Shader, buffers>> buffer;
+      // Binding table types. gl::DescriptorSet reuses these aliases.
+      using uniform_binding_type = BINDING<MAKE_PAIR_LIST<uniforms>, PAIR<Shader, uniforms>>;
+      using buffer_binding_type = BINDING<MAKE_PAIR_LIST<buffers>, PAIR<Shader, buffers>>;
+
+      uniform_binding_type uniform;
+      buffer_binding_type buffer;
 
       static constexpr size_t local_size = local_size_of<Shader>::value;
       static constexpr size_t shared_bytes = shared_bytes_of<shared>::VALUE;
@@ -1138,6 +1218,89 @@ namespace gl {
 
   using shader::RenderProgram;
   using shader::ComputeProgram;
+
+  // Command recording reads descriptor tables as a friend. The class itself
+  // arrives with the command buffer work.
+  class CommandBuffer;
+
+  // A descriptor set holds the reflection binding tables of one program
+  // kind. It does not own or construct the program. Command recording
+  // rejects a set whose program type differs from the bound pipeline.
+  template<typename P>
+  class DescriptorSet;
+
+  // set_* forwards to BINDING::set, so an unknown member name or a type
+  // mismatch throws std::runtime_error, as before. A buffer member is set
+  // with the address of the caller's pointer variable (T**); the table
+  // stores that address and reads the pointer value during execution.
+  template<typename T, template<typename> typename TaskStage,
+           template<typename> typename MeshStage, template<typename> typename F>
+  class DescriptorSet<shader::RenderProgram<T, TaskStage, MeshStage, F>> {
+  public:
+    template<::std::size_t N, typename V>
+    void
+    set_uniform(char const (&name)[N], V *p) {
+      uniform_.set(name, p);
+    }
+
+    template<::std::size_t N, typename V>
+    void
+    set_task_attribute(char const (&name)[N], V *p) {
+      task_attribute_.set(name, p);
+    }
+
+    template<::std::size_t N, typename V>
+    void
+    set_mesh_attribute(char const (&name)[N], V *p) {
+      mesh_attribute_.set(name, p);
+    }
+
+    void
+    clear() {
+      uniform_ = {};
+      task_attribute_ = {};
+      mesh_attribute_ = {};
+    }
+
+  private:
+    using Program = shader::RenderProgram<T, TaskStage, MeshStage, F>;
+
+    typename Program::uniform_binding_type uniform_;
+    typename Program::task_attribute_binding_type task_attribute_;
+    typename Program::mesh_attribute_binding_type mesh_attribute_;
+
+    friend class CommandBuffer;
+  };
+
+  template<typename T, template<typename> typename C>
+  class DescriptorSet<shader::ComputeProgram<T, C>> {
+  public:
+    template<::std::size_t N, typename V>
+    void
+    set_uniform(char const (&name)[N], V *p) {
+      uniform_.set(name, p);
+    }
+
+    template<::std::size_t N, typename V>
+    void
+    set_buffer(char const (&name)[N], V *p) {
+      buffer_.set(name, p);
+    }
+
+    void
+    clear() {
+      uniform_ = {};
+      buffer_ = {};
+    }
+
+  private:
+    using Program = shader::ComputeProgram<T, C>;
+
+    typename Program::uniform_binding_type uniform_;
+    typename Program::buffer_binding_type buffer_;
+
+    friend class CommandBuffer;
+  };
 
   // Storage-buffer atomics. Global buffers are shared by every workgroup, so
   // these use relaxed atomic operations. Shared memory is already serialized

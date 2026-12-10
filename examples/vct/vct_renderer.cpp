@@ -717,6 +717,13 @@ struct ShadeShader {
   }
 };
 
+// Each compute program keeps its own interface, so each one links into its
+// own pipeline. The aliases exist only as pipeline and descriptor-set
+// template arguments.
+using ShadeProgram = ::gl::ComputeProgram<T, ShadeShader>;
+using InjectProgram = ::gl::ComputeProgram<T, InjectShader>;
+using MipProgram = ::gl::ComputeProgram<T, MipShader>;
+
 ::gl::vec3
 bounds_center(cbox::Mesh const& mesh) {
   ::gl::vec3 lo(1e30f), hi(-1e30f);
@@ -755,7 +762,34 @@ struct Renderer::Impl {
   SpecularSchedule const* specular_schedule_ptr = specular_schedule;
   ShadowSteps const* shadow_steps_ptr = &shadow_schedule;
 
-  ::gl::ComputeProgram<T, ShadeShader> shade_pass;
+  // Three compute programs with distinct interfaces stay three pipelines.
+  // Each descriptor set binds exactly one pipeline's reflected fields. The
+  // command buffer snapshots binding addresses at record time and the
+  // shader reads the pointees at submit, so every bound variable below is
+  // a stable member that never changes storage.
+  ::std::unique_ptr<::gl::ComputePipeline<ShadeProgram>> shade_pipeline;
+  ::std::unique_ptr<::gl::ComputePipeline<InjectProgram>> inject_pipeline;
+  ::std::unique_ptr<::gl::ComputePipeline<MipProgram>> mip_pipeline;
+  ::gl::DescriptorSet<ShadeProgram> shade_descriptors;
+  ::gl::DescriptorSet<InjectProgram> inject_descriptors;
+  ::gl::DescriptorSet<MipProgram> mip_descriptors;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+
+  // Inject slots. The volume vectors keep this size from build() onward, so
+  // the data addresses written in build_volume() stay valid.
+  unsigned inject_voxel_count = 0;
+  unsigned const* inject_keys_ptr = nullptr;
+  unsigned char* inject_radiance_ptr = nullptr;
+
+  // Mip slots. Every level shares the radiance buffer; only the level
+  // values change, and each level records and submits on its own.
+  unsigned mip_src_dim = 1;
+  unsigned mip_dst_dim = 1;
+  unsigned mip_src_offset = 0;
+  unsigned mip_dst_offset = 0;
+  unsigned mip_dst_count = 0;
+  unsigned char* mip_volume_ptr = nullptr;
 
   // Uniform storage. Pointers handed to the programs must stay valid.
   Camera camera;
@@ -764,8 +798,6 @@ struct Renderer::Impl {
   float voxel_size_plain = 1.0f / 64.0f;
   vec3 light_center_plain;
   float light_radiance_plain = 1.0f;
-
-  ::gl::Context context;
 
   // The reference camera looks straight ahead from (0, 0.06, 2.4). That
   // framing puts the lamp and the models where the reference image has them.
@@ -856,23 +888,46 @@ Renderer::Impl::build() {
     specular_schedule[m] = make_specular_schedule(
       SPECULAR_DIFFUSION[m], voxel_size_plain, volume.levels - 1);
 
-  shade_pass.uniform.set("camera", &camera);
-  shade_pass.uniform.set("scene", &scene);
-  shade_pass.uniform.set("lightCenter", &light_center_plain);
-  shade_pass.uniform.set("lightRadiance", &light_radiance_plain);
-  shade_pass.uniform.set("voxelMin", &voxel_lo);
-  shade_pass.uniform.set("voxelInvSize", &voxel_inv);
-  shade_pass.uniform.set("voxelSize", &voxel_size_plain);
-  shade_pass.uniform.set("shadowOn", &shadows);
-  shade_pass.uniform.set("giOn", &gi);
-  shade_pass.uniform.set("glossyOn", &glossy);
-  shade_pass.uniform.set("bounceOn", &bounce);
-  shade_pass.uniform.set("volume", &volume.texture);
-  shade_pass.uniform.set("opacity", &opacity_ptr);
-  shade_pass.uniform.set("shadowSteps", &shadow_steps_ptr);
-  shade_pass.uniform.set("coneSteps", &cone_schedule_ptr);
-  shade_pass.uniform.set("specularSteps", &specular_schedule_ptr);
-  shade_pass.buffer.set("color", &color_ptr);
+  // The pipelines own one program each. A descriptor set stores the address
+  // of each host variable; the shader reads the value at submit, so the
+  // slots below keep their addresses for the life of the renderer.
+  shade_pipeline = ::std::make_unique<::gl::ComputePipeline<ShadeProgram>>(ShadeProgram());
+  inject_pipeline = ::std::make_unique<::gl::ComputePipeline<InjectProgram>>(InjectProgram());
+  mip_pipeline = ::std::make_unique<::gl::ComputePipeline<MipProgram>>(MipProgram());
+
+  shade_descriptors.set_uniform("camera", &camera);
+  shade_descriptors.set_uniform("scene", &scene);
+  shade_descriptors.set_uniform("lightCenter", &light_center_plain);
+  shade_descriptors.set_uniform("lightRadiance", &light_radiance_plain);
+  shade_descriptors.set_uniform("voxelMin", &voxel_lo);
+  shade_descriptors.set_uniform("voxelInvSize", &voxel_inv);
+  shade_descriptors.set_uniform("voxelSize", &voxel_size_plain);
+  shade_descriptors.set_uniform("shadowOn", &shadows);
+  shade_descriptors.set_uniform("giOn", &gi);
+  shade_descriptors.set_uniform("glossyOn", &glossy);
+  shade_descriptors.set_uniform("bounceOn", &bounce);
+  shade_descriptors.set_uniform("volume", &volume.texture);
+  shade_descriptors.set_uniform("opacity", &opacity_ptr);
+  shade_descriptors.set_uniform("shadowSteps", &shadow_steps_ptr);
+  shade_descriptors.set_uniform("coneSteps", &cone_schedule_ptr);
+  shade_descriptors.set_uniform("specularSteps", &specular_schedule_ptr);
+  shade_descriptors.set_buffer("color", &color_ptr);
+
+  inject_descriptors.set_uniform("voxelCount", &inject_voxel_count);
+  inject_descriptors.set_uniform("voxelMin", &voxel_lo);
+  inject_descriptors.set_uniform("voxelScale", &volume.voxel_scale);
+  inject_descriptors.set_uniform("volumeDim", &voxel_dim);
+  inject_descriptors.set_uniform("lightCenter", &light_center_plain);
+  inject_descriptors.set_uniform("lightRadiance", &light_radiance_plain);
+  inject_descriptors.set_buffer("keys", &inject_keys_ptr);
+  inject_descriptors.set_buffer("radiance", &inject_radiance_ptr);
+
+  mip_descriptors.set_uniform("srcDim", &mip_src_dim);
+  mip_descriptors.set_uniform("dstDim", &mip_dst_dim);
+  mip_descriptors.set_uniform("srcOffset", &mip_src_offset);
+  mip_descriptors.set_uniform("dstOffset", &mip_dst_offset);
+  mip_descriptors.set_uniform("dstCount", &mip_dst_count);
+  mip_descriptors.set_buffer("volume", &mip_volume_ptr);
 
   build_volume();
 }
@@ -885,10 +940,12 @@ Renderer::Impl::build_volume() {
   volume.clear();
   auto const cleared = clock::now();
 
-  auto keys_ptr = reinterpret_cast<unsigned *>(volume.keys.data());
-  unsigned const* keys_read_ptr = keys_ptr;
-  auto radiance_ptr = volume.radiance.data();
-  unsigned voxel_count = unsigned(volume.voxel_count());
+  // The volume vectors keep this size from build() onward, so the data
+  // addresses below stay valid for every later submit.
+  inject_voxel_count = unsigned(volume.voxel_count());
+  inject_keys_ptr = reinterpret_cast<unsigned const*>(volume.keys.data());
+  inject_radiance_ptr = volume.radiance.data();
+  mip_volume_ptr = volume.radiance.data();
 
   if (box_voxelization)
     voxelize_bricks(scene, volume);
@@ -896,37 +953,31 @@ Renderer::Impl::build_volume() {
     voxelize_scene(scene, volume);
   auto const voxelized = clock::now();
 
-  ::gl::ComputeProgram<T, InjectShader> inject;
-  inject.uniform.set("voxelCount", &voxel_count);
-  inject.uniform.set("voxelMin", &voxel_lo);
-  inject.uniform.set("voxelScale", &volume.voxel_scale);
-  inject.uniform.set("volumeDim", &voxel_dim);
-  inject.uniform.set("lightCenter", &light_center_plain);
-  inject.uniform.set("lightRadiance", &light_radiance_plain);
-  inject.buffer.set("keys", &keys_read_ptr);
-  inject.buffer.set("radiance", &radiance_ptr);
-
   // One invocation shades 64 voxels, so the dispatch counts workgroups.
-  context.dispatch(inject, ((voxel_count + 63) / 64 + 63) / 64);
+  // Submit is synchronous: injection finishes before the mips read it.
+  commands.reset();
+  commands.bind_pipeline(*inject_pipeline);
+  commands.bind_descriptor_set(inject_descriptors);
+  commands.dispatch(((inject_voxel_count + 63) / 64 + 63) / 64);
+  queue.submit(commands);
   auto const injected = clock::now();
 
-  ::gl::ComputeProgram<T, MipShader> mip;
-  mip.buffer.set("volume", &radiance_ptr);
-
+  // Every level writes the shared slots, then records and submits on its
+  // own. The next level may only rewrite the slots after this submit: the
+  // shader reads them at execution, and a recording snapshots the slot
+  // addresses, not their values.
   for (int l=1; l<volume.levels; ++l) {
-    unsigned src_dim = ::std::max(1u, voxel_dim >> (l - 1));
-    unsigned dst_dim = ::std::max(1u, voxel_dim >> l);
-    unsigned src_offset = unsigned(volume.offset[std::size_t(l - 1)]);
-    unsigned dst_offset = unsigned(volume.offset[std::size_t(l)]);
-    unsigned dst_count = dst_dim * dst_dim * dst_dim;
+    mip_src_dim = ::std::max(1u, voxel_dim >> (l - 1));
+    mip_dst_dim = ::std::max(1u, voxel_dim >> l);
+    mip_src_offset = unsigned(volume.offset[std::size_t(l - 1)]);
+    mip_dst_offset = unsigned(volume.offset[std::size_t(l)]);
+    mip_dst_count = mip_dst_dim * mip_dst_dim * mip_dst_dim;
 
-    mip.uniform.set("srcDim", &src_dim);
-    mip.uniform.set("dstDim", &dst_dim);
-    mip.uniform.set("srcOffset", &src_offset);
-    mip.uniform.set("dstOffset", &dst_offset);
-    mip.uniform.set("dstCount", &dst_count);
-
-    context.dispatch(mip, ((dst_count + 63) / 64 + 63) / 64);
+    commands.reset();
+    commands.bind_pipeline(*mip_pipeline);
+    commands.bind_descriptor_set(mip_descriptors);
+    commands.dispatch(((mip_dst_count + 63) / 64 + 63) / 64);
+    queue.submit(commands);
   }
 
   opacity.build(volume.texture);
@@ -1011,7 +1062,14 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
   constexpr unsigned group_pixels = ShadeShader<T>::gl_LocalSize
                                   * ShadeShader<T>::pixels_per_invocation;
   auto const shade_start = ::std::chrono::steady_clock::now();
-  im.context.dispatch(im.shade_pass, unsigned((pixels + group_pixels - 1) / group_pixels));
+  // Record fresh every frame: the color buffer, the camera and the flags
+  // change per frame. A compute dispatch runs outside render passes, and
+  // submit is synchronous, so the pixels are complete when it returns.
+  im.commands.reset();
+  im.commands.bind_pipeline(*im.shade_pipeline);
+  im.commands.bind_descriptor_set(im.shade_descriptors);
+  im.commands.dispatch(unsigned((pixels + group_pixels - 1) / group_pixels));
+  im.queue.submit(im.commands);
   auto const end = ::std::chrono::steady_clock::now();
 
   auto ms = [](::std::chrono::steady_clock::time_point a,

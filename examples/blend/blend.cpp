@@ -65,26 +65,41 @@ main() {
   unsigned char pixels[kWidth * kHeight * 4] = {};
   auto bgra = reinterpret_cast<unsigned char (*)[4]>(pixels);
 
-  ::gl::Context context;
-  context.set_target(kWidth, kHeight, bgra);
+  ::gl::PipelineState opaque_state;
+  opaque_state.cull = ::gl::Cull::None;
+  opaque_state.depth_test = false;
+  opaque_state.depth_write = false;
 
-  Program program(1, 1);
-  ::gl::lane::vec4 color(0.25f, 0.5f, 0.75f, 1.0f);
-  program.uniform.set("color", &color);
+  ::gl::PipelineState alpha_state = opaque_state;
+  alpha_state.blend.enable = true;
+  alpha_state.blend.src_color = ::gl::BlendFactor::SrcAlpha;
+  alpha_state.blend.dst_color = ::gl::BlendFactor::OneMinusSrcAlpha;
 
-  ::gl::PipelineState state;
-  state.cull = ::gl::Cull::None;
-  state.depth_test = false;
-  state.depth_write = false;
+  ::gl::PipelineState maximum_state = opaque_state;
+  maximum_state.blend.enable = true;
+  maximum_state.blend.color_op = ::gl::BlendOp::Max;
+  maximum_state.blend.src_color = ::gl::BlendFactor::Zero;
+  maximum_state.blend.dst_color = ::gl::BlendFactor::Zero;
 
-  context.draw_fullscreen(program, state);
+  ::gl::GraphicsPipeline<Program> opaque{Program(1, 1), opaque_state};
+  ::gl::GraphicsPipeline<Program> alpha{Program(1, 1), alpha_state};
+  ::gl::GraphicsPipeline<Program> maximum{Program(1, 1), maximum_state};
 
-  state.blend.enable = true;
-  state.blend.src_color = ::gl::BlendFactor::SrcAlpha;
-  state.blend.dst_color = ::gl::BlendFactor::OneMinusSrcAlpha;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
 
-  color = ::gl::lane::vec4(1.0f, 0.0f, 0.0f, 0.5f);
-  context.draw_fullscreen(program, state);
+  commands.begin_rendering(::gl::ImageView::bgra8(kWidth, kHeight, bgra));
+  commands.bind_pipeline(opaque);
+  commands.push_constants("color",
+                          ::gl::lane::vec4(0.25f, 0.5f, 0.75f, 1.0f));
+  commands.draw_fullscreen();
+  commands.bind_pipeline(alpha);
+  commands.push_constants("color",
+                          ::gl::lane::vec4(1.0f, 0.0f, 0.0f, 0.5f));
+  commands.draw_fullscreen();
+  commands.end_rendering();
+
+  queue.submit(commands);
 
   int expected[4] = {96, 64, 160, 128};
   bool ok = true;
@@ -102,16 +117,19 @@ main() {
   // result if the implementation applied the factors first.
   ::std::memset(pixels, 0, sizeof(pixels));
 
-  state.blend.enable = false;
-  color = ::gl::lane::vec4(0.2f, 0.4f, 0.6f, 1.0f);
-  context.draw_fullscreen(program, state);
+  commands.reset();
+  commands.begin_rendering(::gl::ImageView::bgra8(kWidth, kHeight, bgra));
+  commands.bind_pipeline(opaque);
+  commands.push_constants("color",
+                          ::gl::lane::vec4(0.2f, 0.4f, 0.6f, 1.0f));
+  commands.draw_fullscreen();
+  commands.bind_pipeline(maximum);
+  commands.push_constants("color",
+                          ::gl::lane::vec4(0.1f, 0.8f, 0.3f, 1.0f));
+  commands.draw_fullscreen();
+  commands.end_rendering();
 
-  state.blend.enable = true;
-  state.blend.color_op = ::gl::BlendOp::Max;
-  state.blend.src_color = ::gl::BlendFactor::Zero;
-  state.blend.dst_color = ::gl::BlendFactor::Zero;
-  color = ::gl::lane::vec4(0.1f, 0.8f, 0.3f, 1.0f);
-  context.draw_fullscreen(program, state);
+  queue.submit(commands);
 
   int expected_max[4] = {153, 204, 51, 255};
 

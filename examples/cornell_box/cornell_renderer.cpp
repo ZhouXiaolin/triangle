@@ -325,9 +325,10 @@ struct Renderer::Impl {
 
   ::gl::TracingBuilder builder;
   ::gl::Tracing tracing;
-  ::std::unique_ptr<Program> program;
 
-  // Uniform storage. Pointers handed to the programs must stay valid.
+  // Uniform storage. The descriptor set points at these members, so they
+  // must stay valid through every submit. mvp is written per frame.
+  mat4 mvp;
   ::gl::lane::vec3 eye;
   ::gl::lane::vec3 light_center;
   ::gl::lane::vec3 light_half;
@@ -337,8 +338,15 @@ struct Renderer::Impl {
   ::gl::lane::f shadow_on;
   ::gl::lane::f bounce_on;
 
-  ::gl::Context context;
-  ::gl::PipelineState state;
+  // The pipeline owns the program; the descriptor set holds the binding
+  // addresses of the members above. Each frame records the pass against the
+  // caller's attachments and the queue replays it; the depth pixels live
+  // here and the caller owns the color pixels.
+  ::std::unique_ptr<::gl::GraphicsPipeline<Program>> pipeline;
+  ::gl::DescriptorSet<Program> descriptors;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+  ::std::vector<float> depth;
 
   ::gl::vec3 target = ::gl::vec3(0.0f, 0.80f, 0.0f);
   float yaw = 0.0f;
@@ -405,21 +413,26 @@ Renderer::Impl::build() {
   shadow_on = ::gl::lane::f(1.0f);
   bounce_on = ::gl::lane::f(1.0f);
 
-  program = ::std::make_unique<Program>(triangles, 1);
-  program->uniform.set("tracing", &tracing);
-  program->uniform.set("lightCenter", &light_center);
-  program->uniform.set("lightHalf", &light_half);
-  program->uniform.set("lightRadiance", &light_radiance);
-  program->uniform.set("ambient", &ambient);
-  program->uniform.set("exposure", &exposure);
-  program->uniform.set("shadowOn", &shadow_on);
-  program->uniform.set("bounceOn", &bounce_on);
-  program->uniform.set("eye", &eye);
-  program->mesh_attribute.set("position", positions.data());
-  program->mesh_attribute.set("normal", normals.data());
-  program->mesh_attribute.set("materialId", materials.data());
+  depth.resize(std::size_t(width) * std::size_t(height));
 
+  ::gl::PipelineState state;
   state.cull = ::gl::Cull::None;
+  pipeline = ::std::make_unique<::gl::GraphicsPipeline<Program>>(Program(triangles, 1),
+                                                                 state);
+
+  descriptors.set_uniform("mvp", &mvp);
+  descriptors.set_uniform("tracing", &tracing);
+  descriptors.set_uniform("lightCenter", &light_center);
+  descriptors.set_uniform("lightHalf", &light_half);
+  descriptors.set_uniform("lightRadiance", &light_radiance);
+  descriptors.set_uniform("ambient", &ambient);
+  descriptors.set_uniform("exposure", &exposure);
+  descriptors.set_uniform("shadowOn", &shadow_on);
+  descriptors.set_uniform("bounceOn", &bounce_on);
+  descriptors.set_uniform("eye", &eye);
+  descriptors.set_mesh_attribute("position", positions.data());
+  descriptors.set_mesh_attribute("normal", normals.data());
+  descriptors.set_mesh_attribute("materialId", materials.data());
 }
 
 void
@@ -454,17 +467,28 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
 
   auto pixels = reinterpret_cast<std::uint32_t *>(bgra);
   ::std::fill(pixels, pixels + std::size_t(im.width) * im.height, 0xFF141210u);
-  im.context.set_target(std::size_t(im.width), std::size_t(im.height), bgra);
-  im.context.clear_depth();
 
   vec3 eye(im.eye.x[0], im.eye.y[0], im.eye.z[0]);
   mat4 view = ::gl::lookAt(eye, im.target, vec3(0.0f, 1.0f, 0.0f));
   mat4 projection = ::gl::perspective(::gl::radians(T(27.7856f)),
                                       T(im.width) / T(im.height), T(0.1f), T(100.0f));
-  mat4 mvp = projection * view;
-  im.program->uniform.set("mvp", &mvp);
+  im.mvp = projection * view;
 
-  im.context.draw(*im.program, im.triangles, im.state);
+  // The command buffer snapshots the attachments at record time, so the pass
+  // is recorded fresh against the caller's current target every frame and
+  // then submitted. The dynamic values travel through the descriptor
+  // pointers, so re-recording never bakes in a stale mvp or eye.
+  im.commands.reset();
+  im.commands.begin_rendering(
+    ::gl::ImageView::bgra8(std::size_t(im.width), std::size_t(im.height), bgra),
+    ::gl::DepthView{std::size_t(im.width), std::size_t(im.height), im.depth.data()},
+    ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
+  im.commands.bind_pipeline(*im.pipeline);
+  im.commands.bind_descriptor_set(im.descriptors);
+  im.commands.draw(im.triangles);
+  im.commands.end_rendering();
+
+  im.queue.submit(im.commands);
 
   auto const end = ::std::chrono::steady_clock::now();
   im.stats.frame_ms =

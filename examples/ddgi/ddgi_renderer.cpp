@@ -372,6 +372,13 @@ struct Shade {
   }
 };
 
+// Each compute program keeps its own capacity and interface, so each one
+// links into its own pipeline. The aliases exist only as pipeline and
+// descriptor-set template arguments.
+using TraceProgram = ::gl::ComputeProgram<float, TraceProbes>;
+using BlendProgram = ::gl::ComputeProgram<float, BlendProbes>;
+using ShadeProgram = ::gl::ComputeProgram<float, Shade>;
+
 } // namespace
 
 struct Renderer::Impl {
@@ -392,18 +399,39 @@ struct Renderer::Impl {
   std::vector<unsigned char> probe_has_geometry;
   unsigned char const* probe_has_geometry_ptr = nullptr;
   Camera camera;
-  ::gl::Context context;
-  ::gl::ComputeProgram<float, TraceProbes> trace_pass;
-  ::gl::ComputeProgram<float, BlendProbes> blend_pass;
-  ::gl::ComputeProgram<float, Shade> shade_pass;
+  // Three compute programs with distinct interfaces stay three pipelines.
+  // Each descriptor set binds exactly one pipeline's reflected fields.
+  // The command buffer snapshots binding addresses at record time and the
+  // shader reads the pointees at submit, so every bound variable below is
+  // a stable member that never changes storage.
+  std::unique_ptr<::gl::ComputePipeline<TraceProgram>> trace_pipeline;
+  std::unique_ptr<::gl::ComputePipeline<BlendProgram>> blend_pipeline;
+  std::unique_ptr<::gl::ComputePipeline<ShadeProgram>> shade_pipeline;
+  ::gl::DescriptorSet<TraceProgram> trace_descriptors;
+  ::gl::DescriptorSet<BlendProgram> blend_descriptors;
+  ::gl::DescriptorSet<ShadeProgram> shade_descriptors;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+  // The newest probe field. Overlay and the shade probe source read it;
+  // update() refreshes it only after a synchronous submit.
   Probe const* previous_ptr = nullptr;
-  Probe* next_ptr = nullptr;
-  RaySample* samples_ptr = nullptr;
-  RaySample const* samples_read = nullptr;
+  // Trace slots. Trace reads the old history and writes the ray samples.
+  Probe const* trace_previous_ptr = nullptr;
+  RaySample* trace_samples_ptr = nullptr;
   vec3 const* directions_ptr = nullptr;
+  // Blend slots. Blend reads the old history and the fresh samples, and
+  // writes the new history. Independent slots keep both dispatches of one
+  // update consistent even though current flips afterwards.
+  Probe const* blend_previous_ptr = nullptr;
+  Probe* blend_next_ptr = nullptr;
+  RaySample const* blend_samples_ptr = nullptr;
   float const* weights_ptr = nullptr;
-  float* depth_ptr = nullptr;
-  unsigned char* color_ptr = nullptr;
+  // Shade slots. Written per frame before recording; color is the caller's
+  // bgra buffer, depth is null while probes are hidden. The history slot
+  // sits next to the shade_history vector above.
+  Probe const* shade_probes_ptr = nullptr;
+  float* shade_depth_ptr = nullptr;
+  unsigned char* shade_color_ptr = nullptr;
   float hysteresis = 0.0f;
   float yaw = 0.0f, pitch = 0.0f, distance = 2.4f;
   bool auto_rotate = false, show_probes = false;
@@ -498,30 +526,41 @@ void Renderer::Impl::build(std::string const& assets) {
     base_directions[r] = fibonacci_direction(r, ray_count);
   samples.resize(std::size_t(probe_count) * ray_count);
   weights.resize((IRRADIANCE_RES * IRRADIANCE_RES + DISTANCE_RES * DISTANCE_RES) * ray_count);
-  samples_ptr = samples.data(); samples_read = samples.data();
-  directions_ptr = directions.data(); weights_ptr = weights.data();
-  trace_pass.uniform.set("lighting", &lighting);
-  trace_pass.uniform.set("rayCount", &ray_count);
-  trace_pass.buffer.set("previous", &previous_ptr);
-  trace_pass.buffer.set("directions", &directions_ptr);
-  trace_pass.buffer.set("probeHasGeometry", &probe_has_geometry_ptr);
-  trace_pass.buffer.set("samples", &samples_ptr);
-  blend_pass.uniform.set("probeCount", &probe_count);
-  blend_pass.uniform.set("rayCount", &ray_count);
-  blend_pass.uniform.set("hysteresis", &hysteresis);
-  blend_pass.buffer.set("previous", &previous_ptr);
-  blend_pass.buffer.set("next", &next_ptr);
-  blend_pass.buffer.set("samples", &samples_read);
-  blend_pass.buffer.set("weights", &weights_ptr);
-  shade_pass.uniform.set("camera", &camera);
-  shade_pass.uniform.set("lighting", &lighting);
-  shade_pass.buffer.set("probes", &previous_ptr);
-  shade_pass.buffer.set("depth", &depth_ptr);
-  shade_pass.buffer.set("color", &color_ptr);
+  // These vectors keep this size for the life of the renderer, so the
+  // descriptor slots below never dangle. update() and render() only write
+  // elements and pointer values; they never resize storage.
+  depth.resize(std::size_t(width) * height);
   shade_history.resize(std::size_t(width) * height * HISTORY_FRAMES);
+  directions_ptr = directions.data(); weights_ptr = weights.data();
   shade_history_ptr = shade_history.data();
-  shade_pass.buffer.set("history", &shade_history_ptr);
-  shade_pass.uniform.set("historyAge", &shade_age);
+
+  trace_pipeline = std::make_unique<::gl::ComputePipeline<TraceProgram>>(TraceProgram());
+  blend_pipeline = std::make_unique<::gl::ComputePipeline<BlendProgram>>(BlendProgram());
+  shade_pipeline = std::make_unique<::gl::ComputePipeline<ShadeProgram>>(ShadeProgram());
+
+  // A descriptor set stores the address of each host variable. The shader
+  // reads the variable's current value at submit, so history slots are
+  // rewritten per update and camera/color slots per frame.
+  trace_descriptors.set_uniform("lighting", &lighting);
+  trace_descriptors.set_uniform("rayCount", &ray_count);
+  trace_descriptors.set_buffer("previous", &trace_previous_ptr);
+  trace_descriptors.set_buffer("directions", &directions_ptr);
+  trace_descriptors.set_buffer("probeHasGeometry", &probe_has_geometry_ptr);
+  trace_descriptors.set_buffer("samples", &trace_samples_ptr);
+  blend_descriptors.set_uniform("probeCount", &probe_count);
+  blend_descriptors.set_uniform("rayCount", &ray_count);
+  blend_descriptors.set_uniform("hysteresis", &hysteresis);
+  blend_descriptors.set_buffer("previous", &blend_previous_ptr);
+  blend_descriptors.set_buffer("next", &blend_next_ptr);
+  blend_descriptors.set_buffer("samples", &blend_samples_ptr);
+  blend_descriptors.set_buffer("weights", &weights_ptr);
+  shade_descriptors.set_uniform("camera", &camera);
+  shade_descriptors.set_uniform("lighting", &lighting);
+  shade_descriptors.set_uniform("historyAge", &shade_age);
+  shade_descriptors.set_buffer("probes", &shade_probes_ptr);
+  shade_descriptors.set_buffer("depth", &shade_depth_ptr);
+  shade_descriptors.set_buffer("color", &shade_color_ptr);
+  shade_descriptors.set_buffer("history", &shade_history_ptr);
   stats.build_ms = milliseconds(loaded, Clock::now());
 }
 
@@ -563,12 +602,26 @@ void Renderer::Impl::update() {
     for (unsigned r = 0; r < ray_count; ++r)
       weights[t * ray_count + r] *= scale;
   }
-  previous_ptr = history[current].data();
-  next_ptr = history[1 - current].data();
+  // Trace reads the old history and writes the samples; blend reads the old
+  // history and the fresh samples and writes the new history. Independent
+  // slots freeze both dispatches onto the same pair of history buffers,
+  // regardless of when current flips afterwards.
+  trace_previous_ptr = history[current].data();
+  trace_samples_ptr = samples.data();
+  blend_previous_ptr = history[current].data();
+  blend_next_ptr = history[1 - current].data();
+  blend_samples_ptr = samples.data();
   hysteresis = updates == 0 ? 0.0f : 0.9f;
-  context.dispatch(trace_pass, (probe_count * ray_count + 31) / 32);
-  // Dispatch completes before blending, which reads only the old field.
-  context.dispatch(blend_pass, (probe_count + 31) / 32);
+  // Record and submit both dispatches together. Submit is synchronous, so
+  // trace finishes before blend starts and blend sees the fresh samples.
+  commands.reset();
+  commands.bind_pipeline(*trace_pipeline);
+  commands.bind_descriptor_set(trace_descriptors);
+  commands.dispatch((probe_count * ray_count + 31) / 32);
+  commands.bind_pipeline(*blend_pipeline);
+  commands.bind_descriptor_set(blend_descriptors);
+  commands.dispatch((probe_count + 31) / 32);
+  queue.submit(commands);
   current = 1 - current;
   previous_ptr = history[current].data();
   ++updates;
@@ -593,7 +646,7 @@ void Renderer::Impl::overlay() {
         vec3 c = previous_ptr[p].active
           ? previous_ptr[p].irradiance.sample(::gl::normalize(-relative)) / PI + vec3(0.08f)
           : vec3(1.0f, 0.0f, 0.0f);
-        write_color(color_ptr + (y * width + x) * 4, c);
+        write_color(shade_color_ptr + (y * width + x) * 4, c);
       }
     }
   }
@@ -629,15 +682,22 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   im.camera.up = ::gl::cross(im.camera.right, im.camera.forward);
   im.camera.aspect = float(im.width) / im.height;
   im.camera.width = im.width; im.camera.height = im.height;
-  im.color_ptr = &bgra[0][0];
-  if (im.show_probes)
-    im.depth.resize(std::size_t(im.width) * im.height);
-  im.depth_ptr = im.show_probes ? im.depth.data() : nullptr;
+  // Shade slots for this frame. color is the caller's bgra buffer; depth is
+  // null while probes are hidden and the shader keeps its null branch.
+  im.shade_color_ptr = &bgra[0][0];
+  im.shade_depth_ptr = im.show_probes ? im.depth.data() : nullptr;
+  im.shade_probes_ptr = im.previous_ptr;
   im.lighting.frame_count = im.temporal && !im.camera_dirty && !im.auto_rotate ? HISTORY_FRAMES : 1;
   im.lighting.frame_slot = im.shade_age % im.lighting.frame_count;
   constexpr unsigned group_pixels = Shade<float>::gl_LocalSize * Shade<float>::pixels_per_invocation;
   auto shade_start = Clock::now();
-  im.context.dispatch(im.shade_pass, (im.width * im.height + group_pixels - 1) / group_pixels);
+  // Record fresh every frame: the bgra buffer, the depth state and the
+  // camera change per frame. A compute dispatch runs outside render passes.
+  im.commands.reset();
+  im.commands.bind_pipeline(*im.shade_pipeline);
+  im.commands.bind_descriptor_set(im.shade_descriptors);
+  im.commands.dispatch((im.width * im.height + group_pixels - 1) / group_pixels);
+  im.queue.submit(im.commands);
   // Keep four valid slots after warmup while cycling through the sample sets.
   if (im.lighting.frame_count == 1)
     im.shade_age = 0;

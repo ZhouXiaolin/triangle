@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace rayquery {
@@ -174,14 +175,29 @@ struct Renderer::Impl {
   ::gl::TracingBuilder builder;
   ::gl::Tracing tracing;
 
-  // Uniforms keep the pointer they are set from, so these live as long as the
-  // renderer does.
+  // Uniform storage. A descriptor set holds binding addresses only, so every
+  // pointee lives as long as the renderer does. The geometry vectors,
+  // transforms and colors keep their size from build() onward.
   ::gl::lane::vec3 light;
+  ::gl::lane::f shadow_uniform;
+  mat4 ground_mvp;
+  std::vector<mat4> sphere_mvps;
+  std::vector<::gl::lane::vec3> object_colors;
 
-  Program ground_program{2, 2};
-  Program sphere_program{SPHERE_TRIANGLES, SPHERE_TRIANGLES};
+  // The two pipelines own one program each: the same program type, but the
+  // ground quad is two mesh groups of one triangle while one sphere draw is
+  // one mesh group per triangle. The depth pixels live here and the caller
+  // owns the color pixels.
+  ::std::unique_ptr<::gl::GraphicsPipeline<Program>> ground_pipeline;
+  ::std::unique_ptr<::gl::GraphicsPipeline<Program>> sphere_pipeline;
+  ::gl::DescriptorSet<Program> ground_descriptors;
+  // Indexed like transforms; entry 0 stays empty because the ground draw
+  // has its own set.
+  std::vector<::gl::DescriptorSet<Program>> sphere_descriptors;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+  std::vector<float> depth;
 
-  ::gl::Context context;
   ::gl::PipelineState state;
 
   float yaw = 0.65f;
@@ -263,16 +279,52 @@ Renderer::Impl::build() {
   for (std::size_t i=1; i<transforms.size(); ++i)
     bake(sphere_positions, transforms[i], std::uint32_t(i));
 
-  // Programs bind the acceleration structure like any other uniform.
-  ground_program.uniform.set("tracing", &tracing);
-  sphere_program.uniform.set("tracing", &tracing);
-
   light = ::gl::lane::vec3(-0.45f, 0.85f, 0.36f);
   light = ::gl::lane::normalize(light);
-  ground_program.uniform.set("lightDir", &light);
-  sphere_program.uniform.set("lightDir", &light);
 
   state.cull = ::gl::Cull::None;
+
+  // The depth pixels live here; the color pixels belong to the caller.
+  depth.resize(std::size_t(width) * std::size_t(height));
+
+  // Per-draw uniform slots. Every vector keeps this size for the life of the
+  // renderer, so the descriptor addresses below never dangle. render() only
+  // writes elements and never resizes.
+  sphere_mvps.resize(transforms.size());
+  object_colors.resize(transforms.size());
+  for (std::size_t i=0; i<transforms.size(); ++i)
+    object_colors[i] = ::gl::lane::vec3(colors[i].x, colors[i].y, colors[i].z);
+  shadow_uniform = ::gl::lane::f(shadow_amount);
+
+  ground_pipeline = ::std::make_unique<::gl::GraphicsPipeline<Program>>(
+    Program(2, 2), state);
+  sphere_pipeline = ::std::make_unique<::gl::GraphicsPipeline<Program>>(
+    Program(SPHERE_TRIANGLES, SPHERE_TRIANGLES), state);
+
+  // The descriptor sets hold binding addresses only. The common bindings
+  // point at the stable members above; a per-draw set points at the stable
+  // slot of one instance.
+  ground_descriptors.set_uniform("tracing", &tracing);
+  ground_descriptors.set_uniform("lightDir", &light);
+  ground_descriptors.set_uniform("shadowAmount", &shadow_uniform);
+  ground_descriptors.set_uniform("model", &transforms[0]);
+  ground_descriptors.set_uniform("mvp", &ground_mvp);
+  ground_descriptors.set_uniform("objectColor", &object_colors[0]);
+  ground_descriptors.set_mesh_attribute("position", ground_positions.data());
+  ground_descriptors.set_mesh_attribute("normal", ground_normals.data());
+
+  sphere_descriptors.resize(transforms.size());
+  for (std::size_t i=1; i<transforms.size(); ++i) {
+    ::gl::DescriptorSet<Program> &set = sphere_descriptors[i];
+    set.set_uniform("tracing", &tracing);
+    set.set_uniform("lightDir", &light);
+    set.set_uniform("shadowAmount", &shadow_uniform);
+    set.set_uniform("model", &transforms[i]);
+    set.set_uniform("mvp", &sphere_mvps[i]);
+    set.set_uniform("objectColor", &object_colors[i]);
+    set.set_mesh_attribute("position", sphere_positions.data());
+    set.set_mesh_attribute("normal", sphere_normals.data());
+  }
 }
 
 Renderer::Renderer(int width, int height, int grid)
@@ -295,11 +347,10 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
     im.yaw += dt * 0.25f;
   im.shadow_amount += (im.shadow_target - im.shadow_amount)
                     * ::std::min(1.0f, dt * 8.0f);
+  im.shadow_uniform = ::gl::lane::f(im.shadow_amount);
 
   auto pixels = reinterpret_cast<std::uint32_t*>(bgra);
   ::std::fill(pixels, pixels + std::size_t(im.width) * im.height, 0xFF201A18u);
-  im.context.set_target(std::size_t(im.width), std::size_t(im.height), bgra);
-  im.context.clear_depth();
 
   vec3 center(T(0), T(1.0), T(0));
   vec3 eye(center.x + im.distance * ::std::cos(im.pitch) * ::std::sin(im.yaw),
@@ -309,27 +360,38 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
   mat4 projection = ::gl::perspective(::gl::radians(T(38.0)),
                                       T(im.width) / T(im.height), T(0.1), T(100.0));
 
-  ::gl::lane::f shadow(im.shadow_amount);
-  im.ground_program.uniform.set("shadowAmount", &shadow);
-  im.sphere_program.uniform.set("shadowAmount", &shadow);
-
-  auto draw = [&](Program &program, mat4 model, vec3 const &color,
-                  std::vector<vec3> &positions, std::vector<vec3> &normals) {
-    mat4 mvp = projection * view * model;
-    ::gl::lane::vec3 object_color(color.x, color.y, color.z);
-    program.uniform.set("model", &model);
-    program.uniform.set("mvp", &mvp);
-    program.uniform.set("objectColor", &object_color);
-    program.mesh_attribute.set("position", positions.data());
-    program.mesh_attribute.set("normal", normals.data());
-    im.context.draw(program, 1, im.state);
-  };
-
-  draw(im.ground_program, im.transforms[0], im.colors[0],
-       im.ground_positions, im.ground_normals);
+  // The per-draw values land in the stable slots the descriptor sets point
+  // at. The slots keep their size from build(), so writing an element never
+  // moves the storage a recorded command has snapshotted.
+  im.ground_mvp = projection * view * im.transforms[0];
   for (std::size_t i=1; i<im.transforms.size(); ++i)
-    draw(im.sphere_program, im.transforms[i], im.colors[i],
-         im.sphere_positions, im.sphere_normals);
+    im.sphere_mvps[i] = projection * view * im.transforms[i];
+
+  // The command buffer snapshots the attachments at record time, so the pass
+  // is recorded fresh against the caller's current target every frame and
+  // then submitted. The fill above stays the background; the depth pixels
+  // clear to zero with the pass.
+  im.commands.reset();
+  im.commands.begin_rendering(
+    ::gl::ImageView::bgra8(std::size_t(im.width), std::size_t(im.height), bgra),
+    ::gl::DepthView{std::size_t(im.width), std::size_t(im.height), im.depth.data()},
+    ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
+
+  // Every draw binds pipeline, then its descriptor set, then draws: binding
+  // a pipeline clears the program's old bindings, so the set must follow it.
+  // One draw per instance; each sphere set carries that instance's slot.
+  im.commands.bind_pipeline(*im.ground_pipeline);
+  im.commands.bind_descriptor_set(im.ground_descriptors);
+  im.commands.draw(1);
+
+  for (std::size_t i=1; i<im.transforms.size(); ++i) {
+    im.commands.bind_pipeline(*im.sphere_pipeline);
+    im.commands.bind_descriptor_set(im.sphere_descriptors[i]);
+    im.commands.draw(1);
+  }
+
+  im.commands.end_rendering();
+  im.queue.submit(im.commands);
 
   auto const end = ::std::chrono::steady_clock::now();
   im.stats.frame_ms = ::std::chrono::duration<double, std::milli>(end - start).count();

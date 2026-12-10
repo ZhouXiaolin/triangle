@@ -75,8 +75,9 @@ main() {
 
   std::vector<std::uint32_t> buffer(WIDTH * HEIGHT);
   auto pixels = (unsigned char (*)[4])buffer.data();
+  std::vector<float> depth(WIDTH * HEIGHT);
 
-  Program program(1, 1);
+  ::gl::GraphicsPipeline<Program> pipeline{Program(1, 1)};
 
   vec3 position[] = {
     {-0.6f, -0.6f, -2.0f},
@@ -91,11 +92,21 @@ main() {
   };
 
   mat4 mvp;
-  program.uniform.set("mvp", &mvp);
-  program.mesh_attribute.set("position", position);
-  program.mesh_attribute.set("color", color);
+  ::gl::DescriptorSet<Program> descriptors;
+  descriptors.set_uniform("mvp", &mvp);
+  descriptors.set_mesh_attribute("position", position);
+  descriptors.set_mesh_attribute("color", color);
 
-  ::gl::Context context(WIDTH, HEIGHT, pixels);
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+
+  commands.begin_rendering(::gl::ImageView::bgra8(WIDTH, HEIGHT, pixels),
+                           ::gl::DepthView{WIDTH, HEIGHT, depth.data()},
+                           ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
+  commands.bind_pipeline(pipeline);
+  commands.bind_descriptor_set(descriptors);
+  commands.draw(1);
+  commands.end_rendering();
 
   auto start = std::chrono::steady_clock::now();
 
@@ -113,8 +124,7 @@ main() {
     mvp = projection * view * model;
 
     std::fill(buffer.begin(), buffer.end(), std::uint32_t(0xFF101820));
-    context.clear_depth();
-    context.draw(program, 1);
+    queue.submit(commands);
 
     if (mfb_update(window, buffer.data()) != MFB_STATE_OK)
       break;
