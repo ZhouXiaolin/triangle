@@ -172,7 +172,8 @@ namespace {
   struct Scene {
     ::std::vector<vec3> position;
     ::std::size_t tasks;
-    Program prog;
+    ::gl::GraphicsPipeline<Program> pipeline;
+    ::gl::DescriptorSet<Program> descriptors;
     ::std::vector<vec3> bounds_min, bounds_max;
     mat4 mvp;
     ::gl::lane::vec3 light;
@@ -182,7 +183,7 @@ namespace {
     Scene()
       : position(make_grid()),
         tasks((position.size() / 3 + TRIANGLES_PER_TASK - 1) / TRIANGLES_PER_TASK),
-        prog(position.size() / 3, tasks),
+        pipeline(Program(position.size() / 3, tasks)),
         bounds_min(tasks),
         bounds_max(tasks),
         light(::gl::lane::normalize(::gl::lane::vec3(T(1), T(-0.6), T(1.2)))) {
@@ -205,13 +206,13 @@ namespace {
         bounds_max[t] = hi;
       }
 
-      prog.uniform.set("mvp", &mvp);
-      prog.uniform.set("light", &light);
-      prog.uniform.set("time", &time);
-      prog.uniform.set("detail", &detail);
-      prog.task_attribute.set("bounds_min", bounds_min.data());
-      prog.task_attribute.set("bounds_max", bounds_max.data());
-      prog.mesh_attribute.set("position", position.data());
+      descriptors.set_uniform("mvp", &mvp);
+      descriptors.set_uniform("light", &light);
+      descriptors.set_uniform("time", &time);
+      descriptors.set_uniform("detail", &detail);
+      descriptors.set_task_attribute("bounds_min", bounds_min.data());
+      descriptors.set_task_attribute("bounds_max", bounds_max.data());
+      descriptors.set_mesh_attribute("position", position.data());
     }
 
     void
@@ -229,7 +230,7 @@ namespace {
     visible_tasks() const {
       ::std::size_t n = 0;
       for (::std::size_t t=0; t<tasks; ++t)
-        n += prog.visible(t);
+        n += pipeline.task_visible(t);
       return n;
     }
   };
@@ -243,9 +244,20 @@ main() {
 
   ::std::vector<::std::uint32_t> buffer(WIDTH * HEIGHT);
   auto pixels = (unsigned char (*)[4])buffer.data();
+  ::std::vector<float> depth(WIDTH * HEIGHT);
 
   Scene scene;
-  ::gl::Context context(WIDTH, HEIGHT, pixels);
+
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+
+  commands.begin_rendering(::gl::ImageView::bgra8(WIDTH, HEIGHT, pixels),
+                           ::gl::DepthView{WIDTH, HEIGHT, depth.data()},
+                           ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
+  commands.bind_pipeline(scene.pipeline);
+  commands.bind_descriptor_set(scene.descriptors);
+  commands.draw(TRIANGLES_PER_TASK);
+  commands.end_rendering();
 
   auto start = ::std::chrono::steady_clock::now();
   int level = 2;
@@ -265,8 +277,7 @@ main() {
     scene.update(t);
 
     ::std::fill(buffer.begin(), buffer.end(), ::std::uint32_t(0xFF101820));
-    context.clear_depth();
-    context.draw(scene.prog, TRIANGLES_PER_TASK);
+    queue.submit(commands);
 
     if (frame % 15 == 0) {
       char title[128];

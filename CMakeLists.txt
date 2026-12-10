@@ -14,6 +14,8 @@ option(SOFTGL_BUILD_EXAMPLES "Build the example programs" ON)
 option(SOFTGL_FAST_MATH "Enable fast floating-point math" ON)
 option(SOFTGL_NATIVE "Optimize for the host CPU" OFF)
 
+include(CTest)
+
 # ---------------------------------------------------------------------------
 # softgl: header-only runtime
 # ---------------------------------------------------------------------------

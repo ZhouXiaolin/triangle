@@ -78,6 +78,9 @@ struct CoordShader {
   }
 };
 
+  using ScaleProgram = ::gl::ComputeProgram<float, ScaleShader>;
+  using CoordProgram = ::gl::ComputeProgram<float, CoordShader>;
+
 } // namespace
 
 int
@@ -95,16 +98,24 @@ main() {
   unsigned *peak_ptr = &peak;
   unsigned count = kCount;
 
-  ::gl::ComputeProgram<float, ScaleShader> program;
-  program.uniform.set("count", &count);
-  program.buffer.set("input", &input_ptr);
-  program.buffer.set("output", &output_ptr);
-  program.buffer.set("sum", &sum_ptr);
-  program.buffer.set("counter", &counter_ptr);
-  program.buffer.set("peak", &peak_ptr);
+  ::gl::ComputePipeline<ScaleProgram> scale{ScaleProgram()};
 
-  ::gl::Context context;
-  context.dispatch(program, (kCount + kLocal - 1) / kLocal);
+  ::gl::DescriptorSet<ScaleProgram> descriptors;
+  descriptors.set_buffer("input", &input_ptr);
+  descriptors.set_buffer("output", &output_ptr);
+  descriptors.set_buffer("sum", &sum_ptr);
+  descriptors.set_buffer("counter", &counter_ptr);
+  descriptors.set_buffer("peak", &peak_ptr);
+
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+
+  commands.bind_pipeline(scale);
+  commands.bind_descriptor_set(descriptors);
+  commands.push_constants("count", count);
+  commands.dispatch((kCount + kLocal - 1) / kLocal);
+
+  queue.submit(commands);
 
   bool ok = true;
   float expected_sum = 0.0f;
@@ -141,9 +152,16 @@ main() {
   ::std::vector<uvec4> ids(kGroupsX * kGroupsY * kGroupsZ * kCoordLocal);
   uvec4 *ids_ptr = ids.data();
 
-  ::gl::ComputeProgram<float, CoordShader> coords;
-  coords.buffer.set("ids", &ids_ptr);
-  context.dispatch(coords, kGroupsX, kGroupsY, kGroupsZ);
+  ::gl::ComputePipeline<CoordProgram> coords{CoordProgram()};
+  ::gl::DescriptorSet<CoordProgram> coord_descriptors;
+  coord_descriptors.set_buffer("ids", &ids_ptr);
+
+  commands.reset();
+  commands.bind_pipeline(coords);
+  commands.bind_descriptor_set(coord_descriptors);
+  commands.dispatch(kGroupsX, kGroupsY, kGroupsZ);
+
+  queue.submit(commands);
 
   bool coord_ok = true;
 

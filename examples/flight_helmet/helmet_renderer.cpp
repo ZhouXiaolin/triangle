@@ -33,6 +33,8 @@ namespace {
   constexpr int BLOOM_BASE = 384;
   constexpr float BLOOM_STRENGTH = 0.2f;
   constexpr float BLOOM_HIGHLIGHT = 1000.0f;
+
+  constexpr int SHADOW_SIZE = 1024;
 }
 
 namespace {
@@ -766,14 +768,24 @@ struct Renderer::Impl {
     std::vector<vec2> texcoord;
     std::vector<std::vector<vec3>> bounds_min, bounds_max;
     std::vector<MaterialRange> ranges;
-    std::vector<Program> programs;
-    std::vector<ShadowProgram> shadowPrograms;
-    SkyProgram skyProgram;
-    Down2Program down2;
-    Down9Program down9;
-    UpProgram upsample;
-    CompositeProgram composite;
-    bool post_bound = false;
+    // Pipelines own their programs and stay at stable addresses: the
+    // command buffer records pointers to them. Descriptor sets hold the
+    // binding addresses of the stable members below; both are filled once
+    // in the constructor and never resized afterwards.
+    std::vector<std::unique_ptr< ::gl::GraphicsPipeline<Program>>> pipelines;
+    std::vector<std::unique_ptr< ::gl::GraphicsPipeline<ShadowProgram>>> shadow_pipelines;
+    std::vector< ::gl::DescriptorSet<Program>> descriptors;
+    std::vector< ::gl::DescriptorSet<ShadowProgram>> shadow_descriptors;
+    std::unique_ptr< ::gl::GraphicsPipeline<SkyProgram>> sky_pipeline;
+    std::unique_ptr< ::gl::GraphicsPipeline<Down2Program>> down2_pipeline;
+    std::unique_ptr< ::gl::GraphicsPipeline<Down9Program>> down9_pipeline;
+    std::unique_ptr< ::gl::GraphicsPipeline<UpProgram>> upsample_pipeline;
+    std::unique_ptr< ::gl::GraphicsPipeline<CompositeProgram>> composite_pipeline;
+    ::gl::DescriptorSet<SkyProgram> sky_descriptors;
+    ::gl::DescriptorSet<Down2Program> down2_descriptors;
+    std::vector< ::gl::DescriptorSet<Down9Program>> down9_descriptors;
+    std::vector< ::gl::DescriptorSet<UpProgram>> upsample_descriptors;
+    ::gl::DescriptorSet<CompositeProgram> composite_descriptors;
     mat4 mvp;
     ::gl::lane::vec3 cameraPos;
     ::gl::lane::vec3 cameraRight, cameraUp, cameraForward;
@@ -786,7 +798,7 @@ struct Renderer::Impl {
     ::gl::DfgLut dfg;
     ::gl::ShadowMap shadow;
     ::std::vector<float> shadow_pixels;
-    ::std::vector<unsigned char> shadow_dummy;
+    ::std::vector<float> shadow_depth;
     mat4 lightVP;
     TextureSet textures[MATERIAL_COUNT];
     vec3 center, eye, up;
@@ -808,13 +820,23 @@ struct Renderer::Impl {
 
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
-    ::gl::Context context;
+    // Depth of the main pass. Cleared to 0.0f at the start of every
+    // geometry pass, exactly like the old per-frame clear_depth.
+    ::std::vector<float> main_depth;
+    // The shadow pass is recorded once in the constructor; the main/post
+    // chain is reset and re-recorded every frame because render() receives
+    // a new BGRA target. Both submit through the synchronous queue.
+    ::gl::CommandBuffer shadow_commands, commands;
+    ::gl::Queue queue;
     ::gl::Texture2D sceneSampler;
     ::gl::Texture2D bloomSamplers[BLOOM_LEVELS];
     ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
     int bloom_w[BLOOM_LEVELS], bloom_h[BLOOM_LEVELS];
     ::gl::lane::vec2 sceneTexel;
-    ::gl::lane::vec4 bloomResolution;
+    // One resolution vector per bloom level. The upsample descriptor sets
+    // bind these stable addresses, so every level reads its own size at
+    // submit time.
+    ::gl::lane::vec4 bloom_resolutions[BLOOM_LEVELS];
     ::gl::lane::vec4 vignetteParams;
     ::gl::lane::f bloomStrength;
     ::gl::lane::f bloomThreshold, bloomFireflies, bloomInvHighlight;
@@ -824,17 +846,13 @@ struct Renderer::Impl {
         asset_dir(std::move(directory)),
         width(width),
         height(height),
-        skyProgram(1, 1),
-        down2(1, 1),
-        down9(1, 1),
-        upsample(1, 1),
-        composite(1, 1),
         bloomStrength(::gl::lane::f(BLOOM_STRENGTH / float(BLOOM_LEVELS))),
         bloomThreshold(::gl::lane::f(1.0f)),
         bloomFireflies(::gl::lane::f(1.0f)),
         bloomInvHighlight(::gl::lane::f(1.0f / BLOOM_HIGHLIGHT)) {
 
       hdr_color.assign(width * height * 4, 0.0f);
+      main_depth.resize(width * height);
       sceneSampler = {hdr_color.data(), width, height, ::gl::TextureFormat::RGBA32F};
       sceneTexel = ::gl::lane::vec2(::gl::lane::f(1.0f / float(width)),
                                     ::gl::lane::f(1.0f / float(height)));
@@ -848,6 +866,11 @@ struct Renderer::Impl {
                             ::gl::TextureFormat::RGBA32F};
         bloomTexel[l] = ::gl::lane::vec2(::gl::lane::f(1.0f / float(bloom_w[l])),
                                          ::gl::lane::f(1.0f / float(bloom_h[l])));
+        // The upsample into this level reads the resolution of this level.
+        bloom_resolutions[l] = ::gl::lane::vec4(
+          ::gl::lane::f(0.0f), ::gl::lane::f(0.0f),
+          ::gl::lane::f(1.0f / float(bloom_w[l])),
+          ::gl::lane::f(1.0f / float(bloom_h[l])));
       }
 
       // Filament sample: midPoint 0.8, roundness 0.5, feather 0.5 -> 0.57, 1, 1, 0.5
@@ -932,16 +955,24 @@ struct Renderer::Impl {
 
       bounds_min.resize(MATERIAL_COUNT);
       bounds_max.resize(MATERIAL_COUNT);
-      programs.reserve(MATERIAL_COUNT);
+      pipelines.resize(MATERIAL_COUNT);
+      shadow_pipelines.resize(MATERIAL_COUNT);
+      descriptors.resize(MATERIAL_COUNT);
+      shadow_descriptors.resize(MATERIAL_COUNT);
+      constexpr ::gl::PipelineState geometry_state {
+        ::gl::Cull::Back, true, true
+      };
       for (size_t m=0; m<MATERIAL_COUNT; ++m) {
         size_t begin = ranges[m].begin;
         size_t count = ranges[m].count;
         size_t tasks = ranges[m].tasks;
         if (count == 0) {
-          programs.emplace_back(0, 0);
+          // No geometry: the pipeline stays null and the draw loops skip
+          // this material, as before.
           continue;
         }
-        programs.emplace_back(count / 3, tasks);
+        pipelines[m] = ::std::make_unique<::gl::GraphicsPipeline<Program>>(
+            Program(count / 3, tasks), geometry_state);
         bounds_min[m].resize(tasks);
         bounds_max[m].resize(tasks);
         for (size_t t=0; t<tasks; ++t) {
@@ -1036,36 +1067,38 @@ struct Renderer::Impl {
       radius = length(hi-lo) * T(0.5);
       up = vec3(0.0f, 1.0f, 0.0f);
 
+      // Every binding address points at an Impl member or a stable vector
+      // that never resizes after this point. render() writes mvp and the
+      // camera values per frame; the shaders read them at submit time.
       for (size_t m=0; m<MATERIAL_COUNT; ++m) {
         if (ranges[m].count == 0)
           continue;
-        Program& prog = programs[m];
-        prog.uniform.set("mvp", &mvp);
-        prog.uniform.set("cameraPos", &cameraPos);
-        prog.uniform.set("sunDir", &sunDir);
-        prog.uniform.set("sunColor", &sunColor);
-        prog.uniform.set("sunIntensity", &sunIntensity);
-        prog.uniform.set("sunArea", &sunArea);
-        prog.uniform.set("iblLuminance", &iblLuminance);
-        prog.uniform.set("sh", &sh);
-        prog.uniform.set("env", &env);
-        prog.uniform.set("dfg", &dfg);
-        prog.uniform.set("shadowMap", &shadow);
-        prog.uniform.set("baseColor", &textures[m].base);
-        prog.uniform.set("normalMap", &textures[m].normal);
-        prog.uniform.set("ormMap", &textures[m].orm);
-        prog.task_attribute.set("bounds_min", bounds_min[m].data());
-        prog.task_attribute.set("bounds_max", bounds_max[m].data());
+        ::gl::DescriptorSet<Program> &d = descriptors[m];
+        d.set_uniform("mvp", &mvp);
+        d.set_uniform("cameraPos", &cameraPos);
+        d.set_uniform("sunDir", &sunDir);
+        d.set_uniform("sunColor", &sunColor);
+        d.set_uniform("sunIntensity", &sunIntensity);
+        d.set_uniform("sunArea", &sunArea);
+        d.set_uniform("iblLuminance", &iblLuminance);
+        d.set_uniform("sh", &sh);
+        d.set_uniform("env", &env);
+        d.set_uniform("dfg", &dfg);
+        d.set_uniform("shadowMap", &shadow);
+        d.set_uniform("baseColor", &textures[m].base);
+        d.set_uniform("normalMap", &textures[m].normal);
+        d.set_uniform("ormMap", &textures[m].orm);
+        d.set_task_attribute("bounds_min", bounds_min[m].data());
+        d.set_task_attribute("bounds_max", bounds_max[m].data());
         size_t offset = ranges[m].begin;
-        prog.mesh_attribute.set("position", position.data() + offset);
-        prog.mesh_attribute.set("normal", normal.data() + offset);
-        prog.mesh_attribute.set("texcoord", texcoord.data() + offset);
-        prog.mesh_attribute.set("tangent", tangent.data() + offset);
+        d.set_mesh_attribute("position", position.data() + offset);
+        d.set_mesh_attribute("normal", normal.data() + offset);
+        d.set_mesh_attribute("texcoord", texcoord.data() + offset);
+        d.set_mesh_attribute("tangent", tangent.data() + offset);
       }
 
       // ---- sun shadow map (light and model are static: render once) -------
       {
-        constexpr int SHADOW_SIZE = 1024;
         vec3 L = ::gl::normalize(toLight);
         T dist = radius * T(3.0f);
         vec3 lightPos = center + L * dist;
@@ -1081,33 +1114,93 @@ struct Renderer::Impl {
         shadow.constantBias = T(0.001f);
         shadow.normalBias = T(1.0f);
 
-        shadowPrograms.reserve(MATERIAL_COUNT);
         for (size_t m=0; m<MATERIAL_COUNT; ++m) {
-          shadowPrograms.emplace_back(ranges[m].count / 3, ranges[m].tasks);
-          ShadowProgram& sp = shadowPrograms.back();
-          sp.uniform.set("mvp", &lightVP);
-          sp.task_attribute.set("bounds_min", bounds_min[m].data());
-          sp.task_attribute.set("bounds_max", bounds_max[m].data());
-          sp.mesh_attribute.set("position", position.data() + ranges[m].begin);
+          if (ranges[m].count == 0)
+            continue;
+          // Default pipeline state: {Cull::Back, true, true}, as before.
+          shadow_pipelines[m] = ::std::make_unique<
+              ::gl::GraphicsPipeline<ShadowProgram>>(
+                  ShadowProgram(ranges[m].count / 3, ranges[m].tasks));
+          ::gl::DescriptorSet<ShadowProgram> &d = shadow_descriptors[m];
+          d.set_uniform("mvp", &lightVP);
+          d.set_task_attribute("bounds_min", bounds_min[m].data());
+          d.set_task_attribute("bounds_max", bounds_max[m].data());
+          d.set_mesh_attribute("position", position.data() + ranges[m].begin);
         }
 
         std::size_t pixels = std::size_t(SHADOW_SIZE) * SHADOW_SIZE;
         shadow_pixels.assign(pixels * 4, 1e30f);
-        shadow_dummy.assign(pixels * 4, 0);
-        ::gl::Context shadow_context(SHADOW_SIZE, SHADOW_SIZE,
-                                     (unsigned char (*)[4])shadow_dummy.data(),
-                                     (float (*)[4])shadow_pixels.data());
+        shadow_depth.assign(pixels, 0.0f);
+
+        // The color load keeps the 1e30 sentinel for every pixel the
+        // shadow pass never touches; the depth buffer starts at zero.
+        // Record once and submit once: the
+        // attachments and the pipelines are static.
+        shadow_commands.begin_rendering(
+            ::gl::ImageView::rgba32(SHADOW_SIZE, SHADOW_SIZE,
+                reinterpret_cast<float (*)[4]>(shadow_pixels.data())),
+            ::gl::DepthView{SHADOW_SIZE, SHADOW_SIZE, shadow_depth.data()},
+            ::gl::LoadOp::Load, ::gl::LoadOp::Load);
         for (size_t m=0; m<MATERIAL_COUNT; ++m)
-          if (ranges[m].count)
-            shadow_context.draw(shadowPrograms[m], TRIANGLES_PER_TASK);
+          if (ranges[m].count) {
+            shadow_commands.bind_pipeline(*shadow_pipelines[m]);
+            shadow_commands.bind_descriptor_set(shadow_descriptors[m]);
+            shadow_commands.draw(TRIANGLES_PER_TASK);
+          }
+        shadow_commands.end_rendering();
+        queue.submit(shadow_commands);
         shadow.data = shadow_pixels.data();
       }
 
-      skyProgram.uniform.set("cameraRight", &cameraRight);
-      skyProgram.uniform.set("cameraUp", &cameraUp);
-      skyProgram.uniform.set("cameraForward", &cameraForward);
-      skyProgram.uniform.set("env", &skybox);
-      skyProgram.uniform.set("iblLuminance", &iblLuminance);
+      constexpr ::gl::PipelineState no_depth {
+        ::gl::Cull::None, false, false
+      };
+
+      sky_pipeline = ::std::make_unique<::gl::GraphicsPipeline<SkyProgram>>(
+          SkyProgram(1, 1), no_depth);
+      sky_descriptors.set_uniform("cameraRight", &cameraRight);
+      sky_descriptors.set_uniform("cameraUp", &cameraUp);
+      sky_descriptors.set_uniform("cameraForward", &cameraForward);
+      sky_descriptors.set_uniform("env", &skybox);
+      sky_descriptors.set_uniform("iblLuminance", &iblLuminance);
+
+      down2_pipeline = ::std::make_unique<::gl::GraphicsPipeline<Down2Program>>(
+          Down2Program(1, 1), no_depth);
+      down2_descriptors.set_uniform("source", &sceneSampler);
+      down2_descriptors.set_uniform("texelSize", &sceneTexel);
+      down2_descriptors.set_uniform("threshold", &bloomThreshold);
+      down2_descriptors.set_uniform("fireflies", &bloomFireflies);
+      down2_descriptors.set_uniform("invHighlight", &bloomInvHighlight);
+
+      // One descriptor set per bloom level: every set binds its own stable
+      // source, base and texel addresses instead of one shared slot that
+      // would be overwritten before the submit reads it.
+      down9_pipeline = ::std::make_unique<::gl::GraphicsPipeline<Down9Program>>(
+          Down9Program(1, 1), no_depth);
+      down9_descriptors.resize(BLOOM_LEVELS - 1);
+      for (int l=1; l<BLOOM_LEVELS; ++l) {
+        ::gl::DescriptorSet<Down9Program> &d = down9_descriptors[l - 1];
+        d.set_uniform("source", &bloomSamplers[l - 1]);
+        d.set_uniform("texelSize", &bloomTexel[l - 1]);
+      }
+
+      upsample_pipeline = ::std::make_unique<::gl::GraphicsPipeline<UpProgram>>(
+          UpProgram(1, 1), no_depth);
+      upsample_descriptors.resize(BLOOM_LEVELS - 1);
+      for (int l=1; l<BLOOM_LEVELS; ++l) {
+        ::gl::DescriptorSet<UpProgram> &d = upsample_descriptors[l - 1];
+        d.set_uniform("source", &bloomSamplers[l]);
+        d.set_uniform("base", &bloomSamplers[l - 1]);
+        d.set_uniform("resolution", &bloom_resolutions[l - 1]);
+      }
+
+      composite_pipeline = ::std::make_unique<
+          ::gl::GraphicsPipeline<CompositeProgram>>(
+              CompositeProgram(1, 1), no_depth);
+      composite_descriptors.set_uniform("source", &sceneSampler);
+      composite_descriptors.set_uniform("bloom", &bloomSamplers[0]);
+      composite_descriptors.set_uniform("bloomStrength", &bloomStrength);
+      composite_descriptors.set_uniform("vignetteParams", &vignetteParams);
 
       update_camera();
     }
@@ -1140,67 +1233,91 @@ struct Renderer::Impl {
       }
 
       // The sky pass and every post pass cover their target completely, so
-      // no buffer clear is needed.
+      // no color clear is needed. The geometry pass clears depth to 0.0f,
+      // exactly like the old per-frame clear_depth.
+      //
+      // Attachments are snapshotted when a command is recorded and
+      // render() receives a new BGRA target every frame, so the whole
+      // main/post chain is reset and recorded fresh per frame, then
+      // submitted synchronously. The HDR, bloom and scene data live in
+      // stable Impl members and never move.
+      commands.reset();
 
-      constexpr ::gl::PipelineState no_depth {
-        ::gl::Cull::None, false, false
-      };
-      constexpr ::gl::PipelineState geometry {
-        ::gl::Cull::Back, true, true
-      };
+      auto hdr_view = ::gl::ImageView::rgba32(
+          width, height,
+          reinterpret_cast<float (*)[4]>(hdr_color.data()));
 
       // Sky first. It writes no depth, so it never occludes geometry.
-      context.set_target(width, height, buffer, (float (*)[4])hdr_color.data());
-      context.draw_fullscreen(skyProgram, no_depth);
+      commands.begin_rendering(hdr_view, ::gl::DepthView{},
+                               ::gl::LoadOp::Load, ::gl::LoadOp::Load);
+      commands.bind_pipeline(*sky_pipeline);
+      commands.bind_descriptor_set(sky_descriptors);
+      commands.draw_fullscreen();
+      commands.end_rendering();
 
-      context.clear_depth();
+      // Geometry over the sky's HDR target, with the depth cleared.
+      commands.begin_rendering(hdr_view,
+                               ::gl::DepthView{width, height,
+                                               main_depth.data()},
+                               ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
       for (size_t m=0; m<MATERIAL_COUNT; ++m)
-        if (ranges[m].count)
-          context.draw(programs[m], TRIANGLES_PER_TASK, geometry);
-
-      if (!post_bound) {
-        down2.uniform.set("source", &sceneSampler);
-        down2.uniform.set("texelSize", &sceneTexel);
-        down2.uniform.set("threshold", &bloomThreshold);
-        down2.uniform.set("fireflies", &bloomFireflies);
-        down2.uniform.set("invHighlight", &bloomInvHighlight);
-        composite.uniform.set("source", &sceneSampler);
-        composite.uniform.set("bloom", &bloomSamplers[0]);
-        composite.uniform.set("bloomStrength", &bloomStrength);
-        composite.uniform.set("vignetteParams", &vignetteParams);
-        post_bound = true;
-      }
+        if (ranges[m].count) {
+          commands.bind_pipeline(*pipelines[m]);
+          commands.bind_descriptor_set(descriptors[m]);
+          commands.draw(TRIANGLES_PER_TASK);
+        }
+      commands.end_rendering();
 
       // level 0: 512 -> 384 (threshold + fireflies)
-      context.set_target(bloom_w[0], bloom_h[0], buffer,
-                         (float (*)[4])bloom_data[0].data());
-      context.draw_fullscreen(down2, no_depth);
+      commands.begin_rendering(
+          ::gl::ImageView::rgba32(::std::size_t(bloom_w[0]),
+                                  ::std::size_t(bloom_h[0]),
+                                  reinterpret_cast<float (*)[4]>(
+                                      bloom_data[0].data())),
+          ::gl::DepthView{}, ::gl::LoadOp::Load, ::gl::LoadOp::Load);
+      commands.bind_pipeline(*down2_pipeline);
+      commands.bind_descriptor_set(down2_descriptors);
+      commands.draw_fullscreen();
+      commands.end_rendering();
 
       // levels 1..5: 9-tap downsample
       for (int l=1; l<BLOOM_LEVELS; ++l) {
-        down9.uniform.set("source", &bloomSamplers[l-1]);
-        down9.uniform.set("texelSize", &bloomTexel[l-1]);
-        context.set_target(bloom_w[l], bloom_h[l], buffer,
-                           (float (*)[4])bloom_data[l].data());
-        context.draw_fullscreen(down9, no_depth);
+        commands.begin_rendering(
+            ::gl::ImageView::rgba32(::std::size_t(bloom_w[l]),
+                                    ::std::size_t(bloom_h[l]),
+                                    reinterpret_cast<float (*)[4]>(
+                                        bloom_data[l].data())),
+            ::gl::DepthView{}, ::gl::LoadOp::Load, ::gl::LoadOp::Load);
+        commands.bind_pipeline(*down9_pipeline);
+        commands.bind_descriptor_set(down9_descriptors[l - 1]);
+        commands.draw_fullscreen();
+        commands.end_rendering();
       }
 
       // upsample: additive 4-tap from level l into level l-1
       for (int l=BLOOM_LEVELS-1; l>=1; --l) {
-        upsample.uniform.set("source", &bloomSamplers[l]);
-        upsample.uniform.set("base", &bloomSamplers[l-1]);
-        bloomResolution = ::gl::lane::vec4(
-          ::gl::lane::f(0.0f), ::gl::lane::f(0.0f),
-          ::gl::lane::f(1.0f / float(bloom_w[l-1])),
-          ::gl::lane::f(1.0f / float(bloom_h[l-1])));
-        upsample.uniform.set("resolution", &bloomResolution);
-        context.set_target(bloom_w[l-1], bloom_h[l-1], buffer,
-                           (float (*)[4])bloom_data[l-1].data());
-        context.draw_fullscreen(upsample, no_depth);
+        commands.begin_rendering(
+            ::gl::ImageView::rgba32(::std::size_t(bloom_w[l - 1]),
+                                    ::std::size_t(bloom_h[l - 1]),
+                                    reinterpret_cast<float (*)[4]>(
+                                        bloom_data[l - 1].data())),
+            ::gl::DepthView{}, ::gl::LoadOp::Load, ::gl::LoadOp::Load);
+        commands.bind_pipeline(*upsample_pipeline);
+        commands.bind_descriptor_set(upsample_descriptors[l - 1]);
+        commands.draw_fullscreen();
+        commands.end_rendering();
       }
 
-      context.set_target(width, height, buffer, nullptr);
-      context.draw_fullscreen(composite, no_depth);
+      // Final composite into the caller's BGRA8 target.
+      commands.begin_rendering(::gl::ImageView::bgra8(width, height, buffer),
+                               ::gl::DepthView{},
+                               ::gl::LoadOp::Load, ::gl::LoadOp::Load);
+      commands.bind_pipeline(*composite_pipeline);
+      commands.bind_descriptor_set(composite_descriptors);
+      commands.draw_fullscreen();
+      commands.end_rendering();
+
+      queue.submit(commands);
     }
 };
 

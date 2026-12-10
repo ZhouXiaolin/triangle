@@ -359,9 +359,18 @@ struct Renderer::Impl {
   int grid;
 
   meshlet::ClusterMesh clusters;
-  std::unique_ptr<ClusterProgram> cluster_program;
-  std::unique_ptr<PrimitiveProgram> primitive_program;
-  ::gl::Context context;
+
+  // The two pipelines own the two programs, each with its own descriptor
+  // set. The command buffer records the pass against the caller's
+  // attachments every frame; the queue replays it. The depth pixels live
+  // here and the caller owns the color pixels.
+  std::unique_ptr<::gl::GraphicsPipeline<ClusterProgram>> cluster_pipeline;
+  std::unique_ptr<::gl::GraphicsPipeline<PrimitiveProgram>> primitive_pipeline;
+  ::gl::DescriptorSet<ClusterProgram> cluster_descriptors;
+  ::gl::DescriptorSet<PrimitiveProgram> primitive_descriptors;
+  ::gl::CommandBuffer commands;
+  ::gl::Queue queue;
+  std::vector<float> depth;
 
   std::size_t clusters_per_instance = 0;
   std::size_t instances = 0;
@@ -411,12 +420,6 @@ struct Renderer::Impl {
     total_clusters = clusters_per_instance * instances;
     total_triangles = clusters.primitives() * instances;
 
-    // Cap the work queue at one mesh workgroup per cluster and one per
-    // primitive. The task shader emits fewer when culling rejects items.
-    cluster_program = std::make_unique<ClusterProgram>(total_clusters, instances);
-    primitive_program = std::make_unique<PrimitiveProgram>(
-        total_clusters * std::size_t(kMaxClusterPrimitives), instances);
-
     visible_counts.assign(instances, 0);
     visible_counts_ptr = visible_counts.data();
 
@@ -429,8 +432,12 @@ struct Renderer::Impl {
     });
     cluster_count = unsigned(clusters_per_instance);
 
+    // Every vector keeps this size for the life of the renderer, so the
+    // descriptor addresses below never dangle. update() only writes
+    // elements and never resizes.
     models.resize(instances);
     mvps.resize(instances);
+    depth.resize(std::size_t(width) * std::size_t(height));
 
     clusters_ptr = clusters.clusters.data();
     vertices_ptr = clusters.vertices.data();
@@ -439,24 +446,40 @@ struct Renderer::Impl {
     mvps_ptr = mvps.data();
     planes_ptr = planes.data();
 
-    auto bind_uniforms = [&](auto& program) {
-      program.uniform.set("clusters", &clusters_ptr);
-      program.uniform.set("vertices", &vertices_ptr);
-      program.uniform.set("indices", &indices_ptr);
-      program.uniform.set("models", &models_ptr);
-      program.uniform.set("mvps", &mvps_ptr);
-      program.uniform.set("planes", &planes_ptr);
-      program.uniform.set("camera", &camera);
-      program.uniform.set("culling", &culling);
-      program.uniform.set("cluster_count", &cluster_count);
-      program.uniform.set("visible_out", &visible_counts_ptr);
+    // Cap the work queue at one mesh workgroup per cluster and one per
+    // primitive. The task shader emits fewer when culling rejects items.
+    // Both programs stay dynamic and emitting; the draw stays indirect.
+    ::gl::PipelineState state;
+    state.cull = ::gl::Cull::Back;
+    cluster_pipeline = std::make_unique<::gl::GraphicsPipeline<ClusterProgram>>(
+        ClusterProgram(total_clusters, instances), state);
+    primitive_pipeline = std::make_unique<::gl::GraphicsPipeline<PrimitiveProgram>>(
+        PrimitiveProgram(total_clusters * std::size_t(kMaxClusterPrimitives),
+                         instances),
+        state);
+
+    // Every set binds the full uniform interface: the shared bindings, the
+    // task-stage bindings and the mesh-stage bindings. The addresses are the
+    // stable members and pointer variables above; bind_descriptor_set
+    // snapshots them when the frame is recorded.
+    auto bind_uniforms = [&](auto& set) {
+      set.set_uniform("clusters", &clusters_ptr);
+      set.set_uniform("vertices", &vertices_ptr);
+      set.set_uniform("indices", &indices_ptr);
+      set.set_uniform("models", &models_ptr);
+      set.set_uniform("mvps", &mvps_ptr);
+      set.set_uniform("planes", &planes_ptr);
+      set.set_uniform("camera", &camera);
+      set.set_uniform("culling", &culling);
+      set.set_uniform("cluster_count", &cluster_count);
+      set.set_uniform("visible_out", &visible_counts_ptr);
     };
 
-    bind_uniforms(*cluster_program);
-    bind_uniforms(*primitive_program);
+    bind_uniforms(cluster_descriptors);
+    bind_uniforms(primitive_descriptors);
 
-    cluster_program->uniform.set("primitive_mode", &cluster_mode);
-    primitive_program->uniform.set("primitive_mode", &primitive_mode);
+    cluster_descriptors.set_uniform("primitive_mode", &cluster_mode);
+    primitive_descriptors.set_uniform("primitive_mode", &primitive_mode);
   }
 
   void
@@ -504,30 +527,43 @@ struct Renderer::Impl {
 
     update(dt);
 
+    std::fill(visible_counts.begin(), visible_counts.end(), 0u);
+
     std::uint32_t* pixels = reinterpret_cast<std::uint32_t*>(bgra);
     std::fill(pixels, pixels + std::size_t(width) * height, std::uint32_t(0xFF2A2418));
 
-    context.set_target(std::size_t(width), std::size_t(height), bgra);
-    context.clear_depth();
-
-    ::gl::PipelineState state;
-    state.cull = ::gl::Cull::Back;
-
-    std::fill(visible_counts.begin(), visible_counts.end(), 0u);
+    // The command buffer snapshots the attachments at record time, so the
+    // pass is recorded fresh against the caller's current target every
+    // frame and the depth pixels clear with the pass. The indirect records
+    // live in the dispatch vector, which keeps its storage until the
+    // renderer dies; the rasterizer reads them in order and never copies
+    // them. The dynamic values travel through the descriptor pointers, so
+    // re-recording never bakes in a stale camera or model matrix.
+    commands.reset();
+    commands.begin_rendering(
+        ::gl::ImageView::bgra8(std::size_t(width), std::size_t(height), bgra),
+        ::gl::DepthView{std::size_t(width), std::size_t(height), depth.data()},
+        ::gl::LoadOp::Load, ::gl::LoadOp::Clear);
 
     if (mode == 0) {
-      context.draw_indirect(*cluster_program, dispatch.data(), dispatch.size(), state);
+      commands.bind_pipeline(*cluster_pipeline);
+      commands.bind_descriptor_set(cluster_descriptors);
     } else {
-      context.draw_indirect(*primitive_program, dispatch.data(), dispatch.size(), state);
+      commands.bind_pipeline(*primitive_pipeline);
+      commands.bind_descriptor_set(primitive_descriptors);
     }
+    commands.draw_indirect(dispatch.data(), dispatch.size());
+    commands.end_rendering();
+
+    queue.submit(commands);
 
     stats.visible_clusters = 0;
     for (unsigned count : visible_counts)
       stats.visible_clusters += count;
 
     stats.visible_triangles = mode == 0
-      ? cluster_program->rendered_triangles()
-      : primitive_program->rendered_triangles();
+      ? cluster_pipeline->rendered_triangles()
+      : primitive_pipeline->rendered_triangles();
 
     auto const end = ::std::chrono::high_resolution_clock::now();
     stats.frame_ms = ::std::chrono::duration<double, ::std::milli>(end - begin).count();
