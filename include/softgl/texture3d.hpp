@@ -348,6 +348,174 @@ private:
   int count_ = 0;
 };
 
+// Read-only packed view of an RGBA8 volume. The eight corners of every
+// trilinear cell live in one 32-byte span, so a sample reads a single block
+// instead of eight scattered texels. Sampling matches sample_rgba8: the same
+// corner conversion, the same x-y-z interpolation order and the same mip
+// blend. Edge texels repeat, and a level without data reads as zero.
+class Texture3DRgba8 {
+public:
+  void
+  build(Texture3D const& source) {
+    if (source.format == TextureFormat::RGBA32F)
+      throw ::std::invalid_argument("Texture3DRgba8 needs an 8-bit source");
+    count_ = ::std::clamp(source.levels, 1, int(levels_.size()));
+    for (int l=0; l<count_; ++l) {
+      auto& level = levels_[l];
+      level.width = ::std::max(::std::size_t(1), source.width >> l);
+      level.height = ::std::max(::std::size_t(1), source.height >> l);
+      level.depth = ::std::max(::std::size_t(1), source.depth >> l);
+      // The second x column of a row repeats the last texel, so the 32-byte
+      // span of the last column stays inside the row.
+      level.row_width = level.width + 1;
+      auto data = static_cast<unsigned char const*>(l ? source.mip[l] : source.data);
+      level.cells.clear();
+      if (!source.data || !data || !source.width || !source.height || !source.depth)
+        continue;
+      level.cells.resize(16 * level.row_width * level.height * level.depth);
+      for (::std::size_t z=0; z<level.depth; ++z)
+        for (::std::size_t y=0; y<level.height; ++y) {
+          auto dy = y + 1 < level.height ? level.width : 0;
+          auto dz = z + 1 < level.depth ? level.width * level.height : 0;
+          auto row = z * level.height + y;
+          for (::std::size_t x=0; x<level.row_width; ++x) {
+            auto offset = row * level.width + ::std::min(x, level.width - 1);
+            auto* cell = level.cells.data() + 16 * (row * level.row_width + x);
+            // Each cell stores the four yz corners at its own texel; the
+            // x+1 corners are the next cell's.
+            for (int corner=0; corner<4; ++corner) {
+              auto index = offset + (corner & 1 ? dy : 0) + (corner & 2 ? dz : 0);
+              ::std::memcpy(cell + 4 * corner, data + 4 * index, 4);
+            }
+          }
+        }
+    }
+  }
+
+  int levels() const { return count_; }
+
+  // uvw is clamped to [0, 1] and mip names the two levels to blend, as in
+  // the volume sampler.
+  ::gl::vec4
+  sample(::gl::vec3 uvw, detail::texture3d::MipBlend mip) const {
+    uvw = min(max(uvw, 0.0f), 1.0f);
+    auto value = detail::texture3d::sample_mips(
+      [&](int level) { return sample_level(levels_[level], uvw); }, mip);
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    return value.rgba();
+#else
+    return value;
+#endif
+  }
+
+private:
+  struct Level {
+    ::std::size_t width = 0, height = 0, depth = 0, row_width = 0;
+    ::std::vector<unsigned char> cells;
+  };
+
+  // The pixel expression, floor and weight of sample_axis, so the weights
+  // round identically. The base is returned unclamped; the caller clamps the
+  // cell column and repeats the low corner when the base is negative, as
+  // sample_axis clamps lo and hi onto the same first texel.
+  static ::std::pair<int, float>
+  axis_coords(float uv, ::std::size_t size) {
+    float pixel = uv * float(size) - 0.5f;
+    int base = int(::std::floor(pixel));
+    return { base, pixel - float(base) };
+  }
+
+#if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+  detail::texture3d::RgbaSimd
+  sample_level(Level const& level, ::gl::vec3 uvw) const {
+    if (level.cells.empty())
+      return {};
+    auto x = axis_coords(uvw.x, level.width);
+    auto y = axis_coords(uvw.y, level.height);
+    auto z = axis_coords(uvw.z, level.depth);
+    // A negative base puts lo and hi on the same first texel, so the high
+    // corner repeats the low one; the duplicated last column, row and slice
+    // already cover a base at the top edge.
+    auto x0 = ::std::max(x.first, 0);
+    auto y0 = ::std::max(y.first, 0);
+    auto z0 = ::std::max(z.first, 0);
+    int hdx = x.first < 0 ? 0 : 1;
+    int hdy = y.first < 0 ? 0 : 1;
+    int hdz = z.first < 0 ? 0 : 1;
+    auto row = ::std::size_t(z0) * level.height + ::std::size_t(y0);
+    auto cell = level.cells.data()
+              + 16 * (row * level.row_width + ::std::size_t(x0));
+    // The span holds exactly the eight corners; all zero reads as zero,
+    // so skip the conversion and the lerp.
+    __m128i block = _mm_or_si128(
+        _mm_loadu_si128(reinterpret_cast<__m128i const*>(cell)),
+        _mm_loadu_si128(reinterpret_cast<__m128i const*>(cell) + 1));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_setzero_si128())) == 0xffff)
+      return {};
+    auto corner = [&](int dx, int dy, int dz) {
+      int rgba;
+      ::std::memcpy(&rgba, cell + (dx * 4 + dy + dz * 2) * 4, sizeof(rgba));
+      auto bytes = _mm_cvtsi32_si128(rgba);
+      auto words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+      auto channels = _mm_unpacklo_epi16(words, _mm_setzero_si128());
+      return detail::texture3d::RgbaSimd{
+        _mm_mul_ps(_mm_cvtepi32_ps(channels), _mm_set1_ps(1.0f / 255.0f))};
+    };
+    auto row_lerp = [&](int dy, int dz) {
+      auto lo = corner(0, dy, dz);
+      auto hi = corner(hdx, dy, dz);
+      return lo + (hi - lo) * x.second;
+    };
+    auto slice = [&](int dz) {
+      auto lo = row_lerp(0, dz);
+      auto hi = row_lerp(hdy, dz);
+      return lo + (hi - lo) * y.second;
+    };
+    auto lo = slice(0);
+    auto hi = slice(hdz);
+    return lo + (hi - lo) * z.second;
+  }
+#else
+  ::gl::vec4
+  sample_level(Level const& level, ::gl::vec3 uvw) const {
+    if (level.cells.empty())
+      return {};
+    auto x = axis_coords(uvw.x, level.width);
+    auto y = axis_coords(uvw.y, level.height);
+    auto z = axis_coords(uvw.z, level.depth);
+    auto x0 = ::std::max(x.first, 0);
+    auto y0 = ::std::max(y.first, 0);
+    auto z0 = ::std::max(z.first, 0);
+    int hdx = x.first < 0 ? 0 : 1;
+    int hdy = y.first < 0 ? 0 : 1;
+    int hdz = z.first < 0 ? 0 : 1;
+    auto row = ::std::size_t(z0) * level.height + ::std::size_t(y0);
+    auto cell = level.cells.data()
+              + 16 * (row * level.row_width + ::std::size_t(x0));
+    auto corner = [&](int dx, int dy, int dz) {
+      auto p = reinterpret_cast<unsigned char const*>(cell) + (dx * 4 + dy + dz * 2) * 4;
+      return ::gl::vec4(p[0], p[1], p[2], p[3]) / 255.0f;
+    };
+    auto row_lerp = [&](int dy, int dz) {
+      auto lo = corner(0, dy, dz);
+      auto hi = corner(hdx, dy, dz);
+      return lo + (hi - lo) * x.second;
+    };
+    auto slice = [&](int dz) {
+      auto lo = row_lerp(0, dz);
+      auto hi = row_lerp(hdy, dz);
+      return lo + (hi - lo) * y.second;
+    };
+    auto lo = slice(0);
+    auto hi = slice(hdz);
+    return lo + (hi - lo) * z.second;
+  }
+#endif
+
+  ::std::array<Level,8> levels_;
+  int count_ = 0;
+};
+
 namespace lane {
 
 // Per-lane trilinear sampling. One lane may sit on a different mip level.

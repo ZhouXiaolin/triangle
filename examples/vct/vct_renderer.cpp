@@ -44,7 +44,6 @@ orthogonal(::gl::vec3 u) {
 
 using ::gl::detail::texture3d::MipBlend;
 using ::gl::detail::texture3d::mip_blend;
-using ::gl::detail::texture3d::sample_rgba8;
 
 struct ConeStep {
   float distance;
@@ -78,7 +77,7 @@ make_cone_schedule(float voxel, int last_mip) {
 
 // One diffuse cone accumulates radiance over the reference march.
 inline ::gl::vec3
-trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
+trace_cone(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& from,
            ::gl::vec3 const& direction, ::gl::vec3 const& lo,
            ::gl::vec3 const& inv, ConeSchedule const& schedule) {
   ::gl::vec4 acc(0.0f);
@@ -101,7 +100,7 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
     }
 
     if (weight > 0.0f) {
-      ::gl::vec4 s = sample_rgba8(volume, uv, step.mip);
+      ::gl::vec4 s = volume.sample(uv, step.mip);
       float occlusion = 1.0f - s.w;
       acc += s * (step.weight * weight * occlusion * occlusion);
     }
@@ -118,7 +117,7 @@ trace_cone(::gl::Texture3D const& volume, ::gl::vec3 const& from,
 // Nine diffuse cones: the normal, four at an angle and four corners. Each cone
 // starts a little along its own axis, which keeps the cone bases apart.
 inline ::gl::vec3
-trace_indirect(::gl::Texture3D const& volume, ::gl::vec3 const& p,
+trace_indirect(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& lo,
                ::gl::vec3 const& inv, float voxel,
                ConeSchedule const& schedule) {
@@ -175,7 +174,7 @@ make_specular_schedule(float diffusion, float voxel, int last_mip) {
 // One specular cone. The reflection blurs with the material's specular
 // diffusion, so a rough surface reads a coarser mip.
 inline ::gl::vec3
-trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
+trace_specular(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& direction,
                ::gl::vec3 const& lo, ::gl::vec3 const& inv,
                float diffusion, float voxel,
@@ -194,7 +193,7 @@ trace_specular(::gl::Texture3D const& volume, ::gl::vec3 const& p,
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
-    ::gl::vec4 s = sample_rgba8(volume, uv, step.mip);
+    ::gl::vec4 s = volume.sample(uv, step.mip);
 
     float weight = 0.25f * (1.0f + diffusion) * (1.0f - acc.w);
     acc.x += s.x * s.w * weight;
@@ -599,7 +598,7 @@ struct ShadeShader {
   UNIFORM(giOn, bool);
   UNIFORM(glossyOn, bool);
   UNIFORM(bounceOn, bool);
-  UNIFORM(volume, ::gl::Texture3D);
+  UNIFORM(volume, ::gl::Texture3DRgba8 const*);
   UNIFORM(opacity, ::gl::Texture3DAlpha8 const*);
   UNIFORM(shadowSteps, ShadowSteps const*);
   UNIFORM(coneSteps, ConeSchedule const*);
@@ -654,13 +653,13 @@ struct ShadeShader {
 
       vec3 color(0.0f);
       if (giOn && kd * (1.0f - transparency) > 0.01f)
-        color += trace_indirect(volume, p, n, voxelMin, voxelInvSize,
+        color += trace_indirect(*volume, p, n, voxelMin, voxelInvSize,
                                 voxelSize, *coneSteps)
                * (alb + vec3(0.001f)) * kd;
 
       vec3 reflected = ::gl::normalize(::gl::reflect(wi, n));
       if (glossyOn && reflectivity * (1.0f - transparency) > 0.01f)
-        color += trace_specular(volume, p, n, reflected, voxelMin,
+        color += trace_specular(*volume, p, n, reflected, voxelMin,
                                 voxelInvSize, diffusion, voxelSize,
                                 specularSteps[id])
                * alb * reflectivity;
@@ -672,7 +671,7 @@ struct ShadeShader {
           vec3 middle = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
           vec3 glass_tint = alb + (middle - alb) * transparency;
           vec3 transmitted = trace_specular(
-            volume, p, n, refracted, voxelMin, voxelInvSize, diffusion,
+            *volume, p, n, refracted, voxelMin, voxelInvSize, diffusion,
             voxelSize, specularSteps[id]) * glass_tint;
           color = color + (transmitted - color) * transparency;
         }
@@ -753,10 +752,12 @@ struct Renderer::Impl {
   ::gl::Tracing scene{};
 
   vct::Volume volume;
+  ::gl::Texture3DRgba8 volume_packed;
   ::gl::Texture3DAlpha8 opacity;
   ConeSchedule cone_schedule;
   SpecularSchedule specular_schedule[MATERIAL_COUNT];
   ShadowSteps shadow_schedule;
+  ::gl::Texture3DRgba8 const* volume_packed_ptr = &volume_packed;
   ::gl::Texture3DAlpha8 const* opacity_ptr = &opacity;
   ConeSchedule const* cone_schedule_ptr = &cone_schedule;
   SpecularSchedule const* specular_schedule_ptr = specular_schedule;
@@ -906,7 +907,7 @@ Renderer::Impl::build() {
   shade_descriptors.set_uniform("giOn", &gi);
   shade_descriptors.set_uniform("glossyOn", &glossy);
   shade_descriptors.set_uniform("bounceOn", &bounce);
-  shade_descriptors.set_uniform("volume", &volume.texture);
+  shade_descriptors.set_uniform("volume", &volume_packed_ptr);
   shade_descriptors.set_uniform("opacity", &opacity_ptr);
   shade_descriptors.set_uniform("shadowSteps", &shadow_steps_ptr);
   shade_descriptors.set_uniform("coneSteps", &cone_schedule_ptr);
@@ -980,6 +981,7 @@ Renderer::Impl::build_volume() {
     queue.submit(commands);
   }
 
+  volume_packed.build(volume.texture);
   opacity.build(volume.texture);
   shadow_schedule = shadow_steps(opacity.levels(), voxel_size_plain);
 
