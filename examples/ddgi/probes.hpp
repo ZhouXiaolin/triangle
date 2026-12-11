@@ -126,12 +126,17 @@ struct ProbeGrid {
                  * dim + unsigned(base[0]) + x;
       if (!probes[i].active)
         continue;
-      vec3 to_probe = position(i) - p;
+      // The same position as position(i), without the modulo and division
+      // chain. base[a] plus the corner bit is the voxel index component.
+      vec3 probe_position =
+        lo + vec3(float(base[0] + x), float(base[1] + y),
+                  float(base[2] + z)) * spacing;
+      vec3 to_probe = probe_position - p;
       float d = ::gl::length(to_probe);
       float facing = d > 1e-6f ? ::gl::dot(to_probe / d, n) : 1.0f;
       float wrap = (facing + 1.0f) * 0.5f;
       float weight = wrap * wrap + 0.05f;
-      vec3 from_probe = biased - position(i);
+      vec3 from_probe = biased - probe_position;
       float distance = ::gl::length(from_probe);
       if (distance > 1e-6f)
         weight *= visibility(probes[i].distance.sample(from_probe), distance);

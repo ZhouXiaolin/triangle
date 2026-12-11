@@ -45,32 +45,84 @@ orthogonal(::gl::vec3 u) {
 using ::gl::detail::texture3d::MipBlend;
 using ::gl::detail::texture3d::mip_blend;
 
+// ---------------------------------------------------------------------------
+// Opacity correction. Crassin et al. 2011, section 5, stores geometry
+// visibility (the blocked-ray percentage of one voxel), not a density. A sample
+// covers a world step ds along the ray, while the stored alpha is the opacity of
+// one mip voxel of world width d_mip. Rescale the stored alpha to that step:
+//
+//   alpha' = 1 - (1 - alpha)^(ds / d_mip)
+//
+// The premultiplied rgb scales by alpha' / alpha, so the un-premultiplied
+// radiance is unchanged. alpha == 0 gives rgb 0. This is a coverage rescale, not
+// a Beer-Lambert sigma integral, and the exponent ds / d_mip is a ratio of two
+// lengths, never a density.
+// ---------------------------------------------------------------------------
+
+// Rescale one visibility alpha to a world step. `a` is in [0, 1], ds and d_mip
+// are positive world lengths.
+inline float
+opacity_for_step(float a, float ds, float d_mip) {
+  a = ::std::clamp(a, 0.0f, 1.0f);
+  if (a <= 0.0f)
+    return 0.0f;
+  return 1.0f - ::std::pow(1.0f - a, ds / d_mip);
+}
+
+// Rescale a premultiplied RGBA sample to a world step. rgb scales by
+// alpha' / alpha; alpha 0 returns zero rgb.
+inline ::gl::vec4
+correct_opacity(::gl::vec4 s, float ds, float d_mip) {
+  float a = ::std::clamp(s.w, 0.0f, 1.0f);
+  if (a <= 0.0f)
+    return ::gl::vec4(0.0f);
+  float alpha_corr = opacity_for_step(s.w, ds, d_mip);
+  float scale = alpha_corr / a;
+  return ::gl::vec4(s.x * scale, s.y * scale, s.z * scale, alpha_corr);
+}
+
+// Sample one mip level of a packed volume and correct it for the step. A
+// MipBlend with weight 0 reads exactly that level, so per-level correction does
+// not add sampling work over the internal blend.
+inline ::gl::vec4
+sample_corrected(::gl::Texture3DRgba8 const& volume, ::gl::vec3 uv, int level,
+                 float ds, float voxel) {
+  ::gl::vec4 s = volume.sample(uv, MipBlend{level, 0.0f});
+  return correct_opacity(s, ds, voxel * ::std::pow(2.0f, float(level)));
+}
+
 struct ConeStep {
   float distance;
   MipBlend mip;
-  float weight;
-  float inverse_radius;
+  float ds;              // world step to the next sample, capped at the cutoff
+  float inverse_radius;  // 2 / cone footprint diameter
 };
 
 struct ConeSchedule {
   ::std::array<ConeStep,40> steps{};
   unsigned count = 0;
+  float voxel = 0.0f;    // base world voxel width, for the mip alpha correction
 };
 
 ConeSchedule
 make_cone_schedule(float voxel, int last_mip) {
   constexpr float spread = 0.325f;
+  constexpr float cutoff = 1.414213f;
   ConeSchedule result;
+  result.voxel = voxel;
   float distance = voxel * 12.5f;
-  while (result.count < result.steps.size() && distance < 1.414213f) {
-    float level = ::std::log2(1.0f + spread * distance / voxel);
-    float advance = (level + 1.0f) * (level + 1.0f);
+  while (result.count < result.steps.size() && distance < cutoff) {
+    // The cone footprint diameter at this distance. The step never exceeds it,
+    // so the centre line has no gap between samples, and the last step is
+    // truncated to the cutoff.
+    float diameter = spread * distance;
+    float level = ::std::log2(1.0f + diameter / voxel);
+    float ds = ::std::min(diameter, cutoff - distance);
     result.steps[result.count++] = {
       distance, mip_blend(::std::min(level, 5.4f), last_mip),
-      0.075f * advance,
-      2.0f / (spread * distance)
+      ds, 2.0f / diameter
     };
-    distance += advance * voxel * 2.0f;
+    distance += ds;
   }
   return result;
 }
@@ -100,85 +152,102 @@ trace_cone(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& from,
     }
 
     if (weight > 0.0f) {
-      ::gl::vec4 s = volume.sample(uv, step.mip);
-      float occlusion = 1.0f - s.w;
-      acc += s * (step.weight * weight * occlusion * occlusion);
+      // Correct each mip level for the step length, then blend the corrected
+      // samples. The correction is nonlinear in alpha, so it does not commute
+      // with the mip lerp: blending first and correcting once would be wrong.
+      MipBlend mip = step.mip;
+      ::gl::vec4 s = sample_corrected(volume, uv, mip.level, step.ds,
+                                      schedule.voxel);
+      if (mip.weight > 0.0f) {
+        ::gl::vec4 hi =
+            sample_corrected(volume, uv, mip.level + 1, step.ds, schedule.voxel);
+        s = s + (hi - s) * mip.weight;
+      }
+      // Front-to-back premultiplied compositing. The overlap weight scales the
+      // whole corrected sample, RGBA alike.
+      acc += s * ((1.0f - acc.w) * weight);
     }
   }
 
-  // `pow(x, 1.5)` is `x * sqrt(x)`, and the sum is never negative here.
-  ::gl::vec3 x = ::gl::vec3(::std::max(acc.x * 2.0f, 0.0f),
-                            ::std::max(acc.y * 2.0f, 0.0f),
-                            ::std::max(acc.z * 2.0f, 0.0f));
-  return ::gl::vec3(x.x * ::std::sqrt(x.x), x.y * ::std::sqrt(x.y),
-                    x.z * ::std::sqrt(x.z));
+  // Linear radiance. The march composites corrected premultiplied samples, so
+  // the accumulated rgb is already the estimate; no contrast curve is applied.
+  return ::gl::vec3(acc.x, acc.y, acc.z);
 }
 
-// Nine diffuse cones: the normal, four at an angle and four corners. Each cone
-// starts a little along its own axis, which keeps the cone bases apart.
+// Nine cosine-weighted hemisphere directions, equal-probability Fibonacci
+// stratification. For i in 0..8: u=(i+0.5)/9, r=sqrt(u), z=sqrt(1-u),
+// phi=i*2.39996323, local=(r cos phi, r sin phi, z). Precomputed constants;
+// the per-pixel work is only the basis transform, never sin/cos.
+const ::std::array<::gl::vec3, 9> kHemisphereDir = {{
+  ::gl::vec3(0.235702261f, 0.0f, 0.971825302f),
+  ::gl::vec3(-0.301029593f, 0.275767744f, 0.912870944f),
+  ::gl::vec3(0.0460774042f, -0.525028229f, 0.849836588f),
+  ::gl::vec3(0.379428297f, 0.494897008f, 0.781735957f),
+  ::gl::vec3(-0.696297586f, -0.123165242f, 0.707106769f),
+  ::gl::vec3(0.65959388f, -0.419579625f, 0.623609543f),
+  ::gl::vec3(-0.220621243f, 0.82069999f, 0.527046263f),
+  ::gl::vec3(-0.420748621f, -0.810125887f, 0.408248305f),
+  ::gl::vec3(0.912856221f, 0.333373636f, 0.235702261f),
+}};
+
+// Nine diffuse cones sample the hemisphere around n with the quadrature above.
+// Every cone starts at the same point a few voxels off the surface. The old
+// per-axis offset (-0.01) shifted cone bases off their sampled direction, so
+// it is removed as a non-quadrature offset. Each cone carries weight 1/9.
 inline ::gl::vec3
 trace_indirect(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& lo,
                ::gl::vec3 const& inv, float voxel,
                ConeSchedule const& schedule) {
-  // The cones start a few voxels off the surface. The offset removes artifacts
-  // from the dark voxels that hold the surface itself.
   ::gl::vec3 from = p + n * (voxel * 3.828427f);
   ::gl::vec3 o = orthogonal(n);
   ::gl::vec3 o2 = ::gl::normalize(::gl::cross(o, n));
 
-  // The corner axes are half the length of the side axes, as in the reference.
-  ::gl::vec3 corner = (o + o2) * 0.5f;
-  ::gl::vec3 corner2 = (o - o2) * 0.5f;
-
-  const float mix = 0.5f;
-  const float offset = -0.01f;
-
-  ::gl::vec3 const axis[8] = { o, -o, o2, -o2, corner, -corner, corner2, -corner2 };
-
-  ::gl::vec3 acc = trace_cone(volume, from + n * offset, n, lo, inv, schedule);
-
-  for (int i=0; i<8; ++i) {
-    ::gl::vec3 direction = ::gl::normalize(n + axis[i] * mix);
-    acc += trace_cone(volume, from + axis[i] * offset, direction, lo, inv,
-                      schedule);
+  ::gl::vec3 acc(0.0f);
+  for (unsigned i=0; i<9; ++i) {
+    ::gl::vec3 const& local = kHemisphereDir[i];
+    ::gl::vec3 direction = local.x * o + local.y * o2 + local.z * n;
+    acc += trace_cone(volume, from, direction, lo, inv, schedule);
   }
 
-  return acc * 0.52f;
+  // Equal-weight cosine-hemisphere quadrature. sum/9 approximates E/pi, the
+  // cosine-weighted mean incident radiance (incident diffuse before albedo).
+  return acc * (1.0f / 9.0f);
 }
 
 struct SpecularStep {
   float distance;
   MipBlend mip;
+  float ds;  // world step to the next sample, capped at the cutoff
 };
 
 struct SpecularSchedule {
   ::std::array<SpecularStep,160> steps{};
   unsigned count = 0;
-  float gain;
 };
 
 SpecularSchedule
 make_specular_schedule(float diffusion, float voxel, int last_mip) {
   SpecularSchedule result;
-  result.gain = ::std::pow(diffusion + 1.0f, 0.8f);
   float distance = voxel * 8.0f;
   while (result.count < result.steps.size() && distance < 2.5f) {
     float level = 0.1f * diffusion * ::std::log2(1.0f + distance / voxel);
-    result.steps[result.count++] = {distance, mip_blend(::std::min(level, 5.4f), last_mip)};
-    distance += voxel * (1.0f + 0.125f * level);
+    float advance = voxel * (1.0f + 0.125f * level);
+    float ds = ::std::min(advance, 2.5f - distance);
+    result.steps[result.count++] = {distance,
+      mip_blend(::std::min(level, 5.4f), last_mip), ds};
+    distance += advance;
   }
   return result;
 }
 
-// One specular cone. The reflection blurs with the material's specular
-// diffusion, so a rough surface reads a coarser mip.
+// One specular cone over the precomputed reflection schedule. The schedule
+// carries the roughness: a rough material reads a coarser mip there.
 inline ::gl::vec3
 trace_specular(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& p,
                ::gl::vec3 const& n, ::gl::vec3 const& direction,
                ::gl::vec3 const& lo, ::gl::vec3 const& inv,
-               float diffusion, float voxel,
-               SpecularSchedule const& schedule) {
+               float voxel, SpecularSchedule const& schedule) {
   ::gl::vec3 from = p + n * (voxel * 8.0f);
   ::gl::vec4 acc(0.0f);
 
@@ -193,22 +262,30 @@ trace_specular(::gl::Texture3DRgba8 const& volume, ::gl::vec3 const& p,
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
-    ::gl::vec4 s = volume.sample(uv, step.mip);
+    // Correct each mip level for the step length, then blend. The step-length
+    // alpha correction replaces the old per-step artistic decay.
+    MipBlend mip = step.mip;
+    ::gl::vec4 s = sample_corrected(volume, uv, mip.level, step.ds, voxel);
+    if (mip.weight > 0.0f) {
+      ::gl::vec4 hi = sample_corrected(volume, uv, mip.level + 1, step.ds, voxel);
+      s = s + (hi - s) * mip.weight;
+    }
 
-    float weight = 0.25f * (1.0f + diffusion) * (1.0f - acc.w);
-    acc.x += s.x * s.w * weight;
-    acc.y += s.y * s.w * weight;
-    acc.z += s.z * s.w * weight;
-    acc.w += 0.25f * s.w * (1.0f - acc.w);
+    // Standard front-to-back premultiplied compositing.
+    acc += s * (1.0f - acc.w);
   }
 
-  return ::gl::vec3(acc.x, acc.y, acc.z) * schedule.gain;
+  // Linear premultiplied radiance. No artistic gain: the composite is already
+  // bounded by the field, so a rough or smooth surface cannot amplify it.
+  return ::gl::vec3(acc.x, acc.y, acc.z);
 }
 
 struct ShadowStep {
   struct Tap { int level; float weight; };
 
   float distance;
+  float ds;  // world step to the next sample, capped at the cutoff;
+             // trace_shadow truncates it at stop
   ::std::array<Tap,4> taps;
   unsigned count = 0;
 
@@ -240,17 +317,24 @@ shadow_steps(int levels, float voxel) {
     if (distance >= 2.5f)
       break;
     float sq = distance * distance;
+    // The march integrates opacity out to the 2.5 world cutoff. The step is
+    // the advance truncated to the remaining distance, so no alpha correction
+    // extends past the cutoff, and the march advances by the actual step.
+    float advance = 0.9f * voxel * (1.0f + 0.05f * sq);
+    float ds = ::std::min(advance, 2.5f - distance);
     step.distance = distance;
+    step.ds = ds;
     step.add_lod(1.0f + 0.75f * sq, levels - 1, 0.062f);
     step.add_lod(4.5f * sq, levels - 1, 0.135f);
-    distance += 0.9f * voxel * (1.0f + 0.05f * sq);
+    distance += ds;
   }
   return result;
 }
 
 // One shadow cone, as in the reference. It marches from the surface toward the
 // light. Each step reads two mip levels along the cone, so translucent voxels
-// blend into a soft shadow.
+// blend into a soft shadow. Every tap alpha is rescaled to the step length at
+// that tap's mip voxel width before the tap weight is applied.
 inline float
 trace_shadow(::gl::Texture3DAlpha8 const& volume,
              ShadowSteps const& steps, ::gl::vec3 const& p,
@@ -270,9 +354,15 @@ trace_shadow(::gl::Texture3DAlpha8 const& volume,
         uv.z < 0.0f || uv.z > 1.0f)
       break;
 
+    // The target stop can cut the last step short.
+    float ds = ::std::min(step.ds, stop - step.distance);
+
     float s = 0.0f;
-    for (unsigned i=0; i<step.count; ++i)
-      s += step.taps[i].weight * volume.sample(step.taps[i].level, uv);
+    for (unsigned i=0; i<step.count; ++i) {
+      float a = volume.sample(step.taps[i].level, uv);
+      float d_mip = voxel * ::std::pow(2.0f, float(step.taps[i].level));
+      s += step.taps[i].weight * opacity_for_step(a, ds, d_mip);
+    }
     acc += (1.0f - acc) * s;
     // The response clamps once the accumulated opacity reaches this value.
     if (acc * 1.4f >= 1.0f)
@@ -461,7 +551,7 @@ struct InjectShader {
   BUFFER(keys, unsigned const*);
   BUFFER(radiance, unsigned char*);
 
-  GROUP_MAIN() {
+  void main() {
     unsigned start = gl_GlobalInvocationID.x * 64u;
     unsigned end = ::std::min(start + 64u, voxelCount);
 
@@ -528,7 +618,7 @@ struct InjectShader {
       }
     }
 
-    co_return;
+    return;
   }
 };
 
@@ -546,7 +636,7 @@ struct MipShader {
   UNIFORM(dstCount, unsigned);
   BUFFER(volume, unsigned char*);
 
-  GROUP_MAIN() {
+  void main() {
     unsigned start = gl_GlobalInvocationID.x * 64u;
     unsigned end = ::std::min(start + 64u, dstCount);
 
@@ -576,7 +666,7 @@ struct MipShader {
         volume[dst + c] = (unsigned char)((acc[c] + 4u) / 8u);
     }
 
-    co_return;
+    return;
   }
 };
 
@@ -607,7 +697,7 @@ struct ShadeShader {
 
   static constexpr unsigned pixels_per_invocation = 16;
 
-  GROUP_MAIN() {
+  void main() {
     // One invocation takes a run of pixels, so the dispatch of a full frame
     // stays small.
     unsigned start = gl_GlobalInvocationID.x * pixels_per_invocation;
@@ -660,8 +750,7 @@ struct ShadeShader {
       vec3 reflected = ::gl::normalize(::gl::reflect(wi, n));
       if (glossyOn && reflectivity * (1.0f - transparency) > 0.01f)
         color += trace_specular(*volume, p, n, reflected, voxelMin,
-                                voxelInvSize, diffusion, voxelSize,
-                                specularSteps[id])
+                                voxelInvSize, voxelSize, specularSteps[id])
                * alb * reflectivity;
 
       vec3 refracted(0.0f);
@@ -671,8 +760,8 @@ struct ShadeShader {
           vec3 middle = (alb + vec3(1.0f, 1.0f, 1.0f)) * 0.5f;
           vec3 glass_tint = alb + (middle - alb) * transparency;
           vec3 transmitted = trace_specular(
-            *volume, p, n, refracted, voxelMin, voxelInvSize, diffusion,
-            voxelSize, specularSteps[id]) * glass_tint;
+            *volume, p, n, refracted, voxelMin, voxelInvSize, voxelSize,
+            specularSteps[id]) * glass_tint;
           color = color + (transmitted - color) * transparency;
         }
       }
@@ -684,18 +773,25 @@ struct ShadeShader {
         : 0.0f;
       float specular_angle = ::std::max(reflection_angle, refractive_angle);
       float shadow = 1.0f;
+      // Trace only when a direct diffuse or specular/refractive term actually
+      // contributes, so a pure specular material (kd = 0) is still shadowed.
       if (shadowOn && distance > 1e-6f &&
-          diffuse_angle * (1.0f - transparency) > 0.0f)
+          (diffuse_angle * kd * (1.0f - transparency) +
+           specular_angle * reflectivity) > 0.0f)
         shadow = trace_shadow(*opacity, *shadowSteps, p, n, light_dir,
                               distance, voxelMin, voxelInvSize, voxelSize);
 
-      diffuse_angle = ::std::min(shadow, diffuse_angle);
-      specular_angle = ::std::min(shadow, specular_angle);
+      // Shadow is a visibility factor in [0, 1]. It scales the direct light,
+      // it does not clamp the angle.
+      diffuse_angle *= shadow;
       float falloff = distance * 1.1f;
       float attenuation = 1.0f / (1.0f + falloff * falloff);
       float light = lightRadiance * attenuation * 0.96f;
       float phong = 1.0f / (1.0f + 0.25f * diffusion);
+      // The specular lobe takes the unoccluded angle; shadow scales the result
+      // instead of shrinking the angle before the pow.
       float glint = 4.0f * ::std::pow(specular_angle, phong * 65.0f);
+      glint *= shadow;
       float direct_diffuse = diffuse_angle * (1.0f - transparency);
       color += light * alb * (kd * direct_diffuse + reflectivity * glint);
 
@@ -712,7 +808,7 @@ struct ShadeShader {
       dst[3] = 0xFFu;
     }
 
-    co_return;
+    return;
   }
 };
 
@@ -796,7 +892,7 @@ struct Renderer::Impl {
   Camera camera;
   vec3 voxel_lo;
   vec3 voxel_inv;
-  float voxel_size_plain = 1.0f / 64.0f;
+  float voxel_size_plain = 0.0f; // world voxel size, set in build()
   vec3 light_center_plain;
   float light_radiance_plain = 1.0f;
 
@@ -883,7 +979,11 @@ Renderer::Impl::build() {
 
   voxel_lo = volume.lo;
   voxel_inv = volume.inv_size;
-  voxel_size_plain = 1.0f / float(voxel_dim);
+  // World voxel size: the largest bounds axis over dim. Schedule distances,
+  // cone radii and shadow cutoffs are world space, so this must match the
+  // bounds, not 1/dim. For non-cubic bounds it is a conservative scalar: the
+  // largest axis, not each axis's exact length.
+  voxel_size_plain = volume.cell;
   cone_schedule = make_cone_schedule(voxel_size_plain, volume.levels - 1);
   for (std::uint32_t m=0; m<MATERIAL_COUNT; ++m)
     specular_schedule[m] = make_specular_schedule(

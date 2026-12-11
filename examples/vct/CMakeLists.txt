@@ -7,3 +7,12 @@ target_link_libraries(vct_view PRIVATE vct_renderer minifb::minifb)
 
 add_executable(vct_bench bench.cpp)
 target_link_libraries(vct_bench PRIVATE vct_renderer)
+
+# Numerical checks include the renderer source directly, so this target links
+# only softgl and needs no assets or GPU.
+add_executable(vct_check check.cpp)
+target_link_libraries(vct_check PRIVATE softgl)
+
+if (BUILD_TESTING)
+  add_test(NAME vct_check COMMAND vct_check)
+endif()

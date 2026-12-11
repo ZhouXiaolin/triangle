@@ -266,21 +266,21 @@ struct TraceProbes {
   BUFFER(probeHasGeometry, unsigned char const*);
   BUFFER(samples, RaySample*);
 
-  GROUP_MAIN() {
+  void main() {
     unsigned i = gl_GlobalInvocationID.x;
     unsigned probe = i / rayCount;
     if (probe >= lighting.grid.count())
-      co_return;
+      return;
     samples[i] = RaySample();
     if (!previous[probe].active || !probeHasGeometry[probe])
-      co_return;
+      return;
     vec3 origin = lighting.grid.position(probe);
     vec3 direction = directions[i % rayCount];
     // Back faces close the distance field but contribute no radiance.
     unsigned light_offset = (i % rayCount) % (LIGHT_SAMPLES / 4) * 4;
     samples[i].radiance = lighting.radiance(previous, origin, direction, true, light_offset,
                                             &samples[i].distance);
-    co_return;
+    return;
   }
 };
 
@@ -295,13 +295,13 @@ struct BlendProbes {
   BUFFER(samples, RaySample const*);
   BUFFER(weights, float const*);
 
-  GROUP_MAIN() {
+  void main() {
     unsigned p = gl_GlobalInvocationID.x;
     if (p >= probeCount)
-      co_return;
+      return;
     next[p].active = previous[p].active;
     if (!next[p].active)
-      co_return;
+      return;
     auto blend = [&]<unsigned N, typename V>(OctMap<N, V> const& old,
                                               OctMap<N, V>& output,
                                               unsigned offset, auto read) {
@@ -316,7 +316,7 @@ struct BlendProbes {
           [](RaySample const& s) { return s.radiance; });
     blend(previous[p].distance, next[p].distance, IRRADIANCE_RES * IRRADIANCE_RES,
           [](RaySample const& s) { return vec2(s.distance, s.distance * s.distance); });
-    co_return;
+    return;
   }
 };
 
@@ -341,7 +341,7 @@ struct Shade {
   UNIFORM(historyAge, unsigned);
   static constexpr unsigned pixels_per_invocation = 8;
 
-  GROUP_MAIN() {
+  void main() {
     unsigned start = gl_GlobalInvocationID.x * pixels_per_invocation;
     unsigned end = std::min(start + pixels_per_invocation, camera.width * camera.height);
     for (unsigned i = start; i < end; ++i) {
@@ -368,7 +368,7 @@ struct Shade {
       }
       write_color(color + i * 4, value);
     }
-    co_return;
+    return;
   }
 };
 

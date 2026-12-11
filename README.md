@@ -675,6 +675,10 @@ volume.
   the reference does. The attenuation is bounded: `1 / (1 + (1.1 d)^2)`. The
   volume is RGBA8, so each channel is clamped to [0, 1]. The pass writes
   premultiplied radiance and opacity at the reference light strength of one.
+  This direct injection stays a reference approximation: it applies the light
+  without an occlusion test, so the injected light bleeds. Geometric
+  visibility comes from the voxel shadow cone that the shading pass marches
+  toward the light.
 - `mip` builds a 2x2x2 box filtered chain with rounded averages, so the
   premultiplied sum stays valid at every level.
 
@@ -688,11 +692,19 @@ The shading pass adds these traces:
   mip reads per step widen with distance. The reference weights and response
   keep the soft penumbra and the layered translucent shadow. The injector maps
   material transparency to voxel alpha with `pow(1 - transparency, 4)`.
-- Nine diffuse cones for the indirect light. They start a little apart along
-  their own directions; a shared start point leaves bands that point away from
-  the light. Each step adds `0.075 * step^2 * (1 - a)^2`, scaled by 0.52.
-  Outside the volume, the sample fades over one cone radius. This limits how
-  much a cone can gather from the edge voxels.
+- Nine diffuse cones for the indirect light. They sample nine cosine weighted
+  hemisphere directions around the normal, and every cone carries weight 1/9.
+  All nine cones start at the same point a few voxels off the surface. The
+  march steps by the cone footprint diameter, so the centre line has no gap
+  between samples, and the last step truncates at the cutoff. Each sample is
+  premultiplied RGBA and composites front to back. Its alpha rescales to the
+  actual world step ds with `alpha' = 1 - (1 - alpha)^(ds / d_mip)`, where
+  d_mip is the world width of the mip voxel at that level; the premultiplied
+  rgb scales by `alpha' / alpha`, so the radiance is unchanged. Each mip
+  level is corrected for the step before the levels blend, because the
+  correction does not commute with the lerp. Outside the volume, the sample
+  fades over one cone radius. This limits how much a cone can gather from
+  the edge voxels.
 - One specular cone along the mirror direction for the dragon.
 - One specular cone along the mirror direction for the bunny. A rough surface
   gathers light over a wide cone, and the march reads that spread.

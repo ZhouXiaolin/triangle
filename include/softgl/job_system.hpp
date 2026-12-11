@@ -9,15 +9,32 @@
 //
 //   parallel_for()  independent index ranges
 //   Task            one callable with an opaque argument
+//
+// Contracts:
+//   - Task::run must not throw: an exception escaping a worker calls
+//     std::terminate, like std::thread. parallel_for wraps f and delivers
+//     its exceptions to the waiting caller.
+//   - parallel_for records the first exception, lets every published helper
+//     exit, then rethrows. A throwing helper abandons its current chunk, so
+//     work may be only partially done.
+//   - submit publishes nothing when it throws; the queued count rolls back.
+//   - ~JobSystem drains queued work. Submitting during destruction is not
+//     supported.
+//   - Wake: submit raises queued_ before publishing and notifies after;
+//     workers sleep on queued_.wait(0), which rechecks before blocking, so
+//     no notification is lost. The destructor's sentinel is a count no pop
+//     consumes; the idle path checks stop_ before spinning.
+//   - record_error locks a mutex on failing paths only. If that lock fails,
+//     the pool is not supported and may terminate.
 
 #include "detail/work_stealing_dequeue.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -45,7 +62,7 @@ public:
   };
 
   explicit JobSystem(::std::size_t threads = 0)
-    : stop_(false), queued_(0), mutex_(), wake_() {
+    : stop_(false), queued_(0) {
     if (threads == 0) {
       threads = ::std::thread::hardware_concurrency();
       // The calling thread helps too, so leave one core for it.
@@ -72,11 +89,11 @@ public:
   }
 
   ~JobSystem() {
-    {
-      ::std::lock_guard lock(mutex_);
-      stop_ = true;
-    }
-    wake_.notify_all();
+    stop_.store(true, ::std::memory_order_release);
+    // Sentinel: wakes workers that have not blocked yet at wait(0)'s entry
+    // check; notify_all covers the blocked ones. No pop consumes it.
+    queued_.fetch_add(1, ::std::memory_order_relaxed);
+    queued_.notify_all();
 
     for (auto &worker : workers_)
       worker->thread.join();
@@ -111,13 +128,38 @@ public:
 
     ForData<F> data {f, count, chunk, helpers};
 
-    for (::std::size_t i=0; i<helpers; ++i)
-      submit(Task {&ForData<F>::entry, &data});
+    // `submitted` counts helpers that were published. A failing submit
+    // publishes nothing, so the unpublished remainder is subtracted once.
+    ::std::size_t submitted = 0;
+    try {
+      for (::std::size_t i=0; i<helpers; ++i) {
+        submit(Task {&ForData<F>::entry, &data});
+        ++submitted;
+      }
+    } catch (...) {
+      data.remaining.fetch_sub(helpers - submitted,
+                               ::std::memory_order_acq_rel);
+      data.record_error();
+    }
 
-    data.run();
+    // The caller's share: record a throw instead of unwinding past helpers
+    // that may still reference `data`.
+    try {
+      data.run();
+    } catch (...) {
+      data.record_error();
+    }
+
+    // Every published helper decrements remaining exactly once, and
+    // finish() is its last access to `data`.
     wait_until([&data] {
       return data.remaining.load(::std::memory_order_acquire) == 0;
     });
+
+    // The acq_rel finishes pair with these acquire loads, so every
+    // record_error() that preceded a finish() is visible here.
+    if (data.error)
+      ::std::rethrow_exception(data.error);
   }
 
   void
@@ -125,20 +167,28 @@ public:
     if (!task.run)
       return;
 
+    // The count lands before the task becomes visible.
     queued_.fetch_add(1, ::std::memory_order_relaxed);
 
-    int index = worker_system == this ? worker_index : -1;
-    bool pushed;
-    if (index < 0) {
-      ::std::lock_guard lock(submit_mutex_);
-      pushed = submit_->queue.try_push(task);
-    } else {
-      pushed = workers_[::std::size_t(index)]->queue.try_push(task);
+    try {
+      int index = worker_system == this ? worker_index : -1;
+      bool pushed;
+      if (index < 0) {
+        ::std::lock_guard lock(submit_mutex_);
+        pushed = submit_->queue.try_push(task);
+      } else {
+        pushed = workers_[::std::size_t(index)]->queue.try_push(task);
+      }
+      if (!pushed)
+        spill_.push(task);
+    } catch (...) {
+      // Nothing was published: roll the count back.
+      queued_.fetch_sub(1, ::std::memory_order_relaxed);
+      throw;
     }
-    if (!pushed)
-      spill_.push(task);
 
-    wake_.notify_one();
+    // The task is visible; wake a worker.
+    queued_.notify_one();
   }
 
   template<typename Pred>
@@ -206,6 +256,9 @@ private:
     ::std::size_t const chunk;
     ::std::atomic<::std::size_t> next {0};
     ::std::atomic<::std::size_t> remaining;
+    // First exception wins. Only failing paths touch these.
+    ::std::mutex error_mutex;
+    ::std::exception_ptr error;
 
     ForData(F const &f, ::std::size_t count, ::std::size_t chunk,
             ::std::size_t helpers)
@@ -223,6 +276,15 @@ private:
     }
 
     void
+    record_error() noexcept {
+      // Fail fast: throwing from here could unwind past helpers that still
+      // reference the ForData.
+      ::std::lock_guard lock(error_mutex);
+      if (!error)
+        error = ::std::current_exception();
+    }
+
+    void
     finish() {
       remaining.fetch_sub(1, ::std::memory_order_acq_rel);
     }
@@ -230,7 +292,13 @@ private:
     static void
     entry(void *p) {
       auto &self = *static_cast<ForData *>(p);
-      self.run();
+      try {
+        self.run();
+      } catch (...) {
+        // Record and keep going: remaining must still reach zero.
+        self.record_error();
+      }
+      // finish() is the last access to the ForData.
       self.finish();
     }
   };
@@ -336,8 +404,13 @@ private:
         continue;
       }
 
-      // Spin briefly. Consecutive stages usually submit work again before the
-      // worker pays a condition-variable wake.
+      // Idle path: check stop_ before spinning, so the destructor's
+      // sentinel cannot trap a worker in a ready spin.
+      if (stop_.load(::std::memory_order_acquire))
+        return;
+
+      // Spin briefly. Consecutive stages usually submit work again before
+      // the worker pays an atomic wait.
       bool ready = false;
       for (int spin=0; spin<2000; ++spin) {
         if (queued_.load(::std::memory_order_acquire) > 0) {
@@ -349,12 +422,9 @@ private:
       if (ready)
         continue;
 
-      ::std::unique_lock lock(mutex_);
-      wake_.wait(lock, [this] {
-        return stop_ || queued_.load(::std::memory_order_acquire) > 0;
-      });
-      if (stop_)
-        return;
+      // Sleep until work is published or the pool stops; wait(0) rechecks
+      // the value before blocking.
+      queued_.wait(0);
     }
   }
 
@@ -364,9 +434,9 @@ private:
   ::std::mutex submit_mutex_;
   Spill spill_;
   ::std::atomic<bool> stop_;
+  // Work count and sleep word. Raised before publish, lowered on pop;
+  // the destructor's sentinel is never consumed.
   ::std::atomic<::std::size_t> queued_;
-  ::std::mutex mutex_;
-  ::std::condition_variable wake_;
 };
 
 inline JobSystem &
