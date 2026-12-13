@@ -31,10 +31,10 @@
 #include <utility>
 #include <vector>
 
-#include "math.hpp"
-
+#include "image.hpp"
 #include "job_system.hpp"
 #include "lane.hpp"
+#include "math.hpp"
 
 namespace gl {
   // Task emission. A task shader calls EmitMeshTasks, which copies the
@@ -224,9 +224,10 @@ namespace gl {
     template<size_t N>
     fixed_string(char const (&)[N]) -> fixed_string<N>;
 
-    template<fixed_string S>
+    template<fixed_string S, bool Flat=false>
     struct KEY {
       static constexpr auto VALUE = S;
+      static constexpr bool FLAT = Flat;
     };
 
     template<typename N, typename V>
@@ -382,7 +383,10 @@ namespace gl {
         auto f = [&](auto field) {
           using V = typename decltype(field)::TYPE;
           auto *p = (V *)(ptr[i++]);
-          p[dst] = p[a] + (p[b] - p[a]) * t;
+          if constexpr (decltype(field)::NAME::FLAT)
+            p[dst] = p[a];
+          else
+            p[dst] = p[a] + (p[b] - p[a]) * t;
         };
         (f(F()),...);
       }
@@ -504,8 +508,71 @@ namespace gl {
       }
     };
 
+    template<typename FIELDS, typename... M>
+    struct IMAGE_BINDING : BINDING<FIELDS, M...> {
+      template<size_t N, typename V>
+      inline
+      void
+      set(char const (&name)[N], V *p) {
+        set(name, p, FIELDS{});
+      }
 
-    enum class kind { uniform, attribute, varying, shared, storage };
+      template<size_t N, typename V, typename... F>
+      inline
+      void
+      set(char const (&name)[N], V *p, LIST<F...>) {
+        bool found = false, mismatch = false;
+
+        auto f = [&](auto field) {
+          using Member = decltype(field);
+          using Key = typename Member::NAME;
+          if (!found && ::std::strcmp(name, Key::VALUE.data) == 0) {
+            if constexpr (::std::is_same_v<typename Member::TYPE*, V>)
+              this->data.ptr[INDEX_OF<Key, typename F::NAME...>] = p;
+            else
+              mismatch = true;
+            found = true;
+          }
+        };
+
+        (f(F()),...);
+
+        if (!found)
+          throw ::std::runtime_error("unknown shader member");
+        if (mismatch)
+          throw ::std::runtime_error("shader member type mismatch");
+      }
+
+      template<typename Field, typename T, typename... L>
+      inline
+      void
+      bind_one(T *x, LIST<L...>) const {
+        ::std::size_t const index =
+          INDEX_OF<typename Field::NAME, typename L::NAME...>;
+        auto *const slot =
+          static_cast<typename Field::TYPE **>(this->data.ptr[index]);
+        if (slot == nullptr || *slot == nullptr || !(*slot)->valid())
+          throw ::std::runtime_error("the image descriptor is invalid");
+        x->*(Field::POINTER) = *slot;
+      }
+
+      template<typename T, typename... L>
+      inline
+      void
+      bind(T *x, size_t n, LIST<L...>) const {
+        (bind_one<L, T>(x, LIST<L...>{}), ...);
+      }
+
+      template<typename T, typename L = LOOKUP_T<T, LIST<M...>>>
+      inline
+      void
+      bind(T *v, size_t n=0) const {
+        bind(v, n, L());
+      }
+    };
+
+
+    enum class kind { uniform, attribute, varying, shared, storage, image };
 
     template<kind, typename, size_t>
     struct Counter {
@@ -535,45 +602,69 @@ namespace gl {
 
     template<typename Program, typename... M>
     struct INTERPOLATION {
-      alignas(::gl::lane::vec<4>) char buf[(0 + ... + sizeof(typename M::TYPE))];
+      template<typename U>
+      static constexpr size_t stride =
+        ((sizeof(typename U::TYPE) + alignof(::gl::lane::vec<4>) - 1)
+         / alignof(::gl::lane::vec<4>)) * alignof(::gl::lane::vec<4>);
 
-      INTERPOLATION(typename Program::vec3 const& P, decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
+      alignas(::gl::lane::vec<4>) char buf[(0 + ... + stride<M>)];
+
+      INTERPOLATION(typename Program::vec3 const& P, decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2)
+        : INTERPOLATION(P, data, i0, i1, i2, i0) {}
+
+      INTERPOLATION(typename Program::vec3 const& P, decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2, size_t provoking) {
         char *p = buf;
 
-        auto f = [&p,&P](size_t size, auto*x, auto*y, auto*z){
-          *((decltype(x))p) = ::gl::interpolate(P, *x, *y, *z);
-          p += size;
+        auto f = [&p,&P,&data,&provoking,&i0,&i1,&i2](auto m){
+          using Field = decltype(m);
+          if constexpr (Field::NAME::FLAT) {
+            auto *s = data.template lookup<Field>(provoking);
+            *reinterpret_cast<typename Field::TYPE *>(p) = *s;
+          } else {
+            auto *x = data.template lookup<Field>(i0);
+            auto *y = data.template lookup<Field>(i1);
+            auto *z = data.template lookup<Field>(i2);
+            *reinterpret_cast<typename Field::TYPE *>(p)
+              = ::gl::interpolate(P, *x, *y, *z);
+          }
+          p += stride<Field>;
         };
 
-        (f(sizeof(typename M::TYPE),
-           data.template lookup<M>(i0),
-           data.template lookup<M>(i1),
-           data.template lookup<M>(i2)),...);
+        (f(M{}),...);
       }
 
-      INTERPOLATION(typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
+      INTERPOLATION(typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2)
+        : INTERPOLATION(P, data, i0, i1, i2, i0) {}
+
+      INTERPOLATION(typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2, size_t provoking) {
         char *p = buf;
-        (assign<M>(p, P, data, i0, i1, i2),...);
+        (assign<M>(p, P, data, i0, i1, i2, provoking),...);
       }
 
     private:
       template<typename U>
       static
       void
-      assign(char *&p, typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2) {
-        using V = ::gl::plain_t<typename U::TYPE>;
+      assign(char *&p, typename Program::vec3 const (&P)[lane::width], decltype(Program::varying.data)& data, size_t i0, size_t i1, size_t i2, size_t provoking) {
+        if constexpr (U::NAME::FLAT) {
+          auto *s = data.template lookup<U>(provoking);
+          *reinterpret_cast<typename U::TYPE *>(p) = *s;
+          p += stride<U>;
+        } else {
+          using V = ::gl::plain_t<typename U::TYPE>;
 
-        auto x = data.template lookup_typed<U, V>(i0);
-        auto y = data.template lookup_typed<U, V>(i1);
-        auto z = data.template lookup_typed<U, V>(i2);
+          auto x = data.template lookup_typed<U, V>(i0);
+          auto y = data.template lookup_typed<U, V>(i1);
+          auto z = data.template lookup_typed<U, V>(i2);
 
-        V q[lane::width];
-        for (int i=0; i<lane::width; ++i)
-          q[i] = ::gl::interpolate(P[i], *x, *y, *z);
+          V q[lane::width];
+          for (int i=0; i<lane::width; ++i)
+            q[i] = ::gl::interpolate(P[i], *x, *y, *z);
 
-        *reinterpret_cast<typename U::TYPE *>(p) = ::gl::pack_lanes(q);
+          *reinterpret_cast<typename U::TYPE *>(p) = ::gl::pack_lanes(q);
 
-        p += sizeof(typename U::TYPE);
+          p += stride<U>;
+        }
       }
 
     public:
@@ -587,7 +678,7 @@ namespace gl {
           p += size;
         };
 
-        (f(sizeof(typename M::TYPE), M::POINTER),...);
+        (f(stride<M>, M::POINTER),...);
       }
 
     };
@@ -607,6 +698,22 @@ namespace gl {
 
     template<typename T>
     struct mesh_writes_indices<T, ::std::void_t<decltype(T::gl_MaxPrimitives)>> : ::std::true_type {};
+
+    template<typename L>
+    struct list_has_flat : ::std::false_type {};
+
+    template<typename... U>
+    struct list_has_flat<LIST<U...>>
+      : ::std::bool_constant<(... || U::NAME::FLAT)> {};
+
+    // A fragment stage that declares an integer output. FRAGMENT_SHADER_UINT
+    // adds gl_FragUint and this marker; the rasterizer checks the pair with
+    // the target format at draw time.
+    template<typename T, typename = void>
+    struct fragment_writes_uint : ::std::false_type {};
+
+    template<typename T>
+    struct fragment_writes_uint<T, ::std::void_t<typename T::__uint_output>> : ::std::true_type {};
 
     template<typename T, typename = void>
     struct has_payload : ::std::false_type {};
@@ -652,12 +759,51 @@ namespace gl {
       static constexpr size_t VALUE = M::gl_MaxPrimitives;
     };
 
+    // Local size dimensions of a workgroup stage. A stage without the
+    // group macros runs one invocation; a group stage declares
+    // gl_LocalSizeX/Y/Z.
     template<typename T, typename = void>
-    struct local_size_of : ::std::integral_constant<size_t, 1> {};
+    struct local_dims_of {
+      static constexpr size_t x = 1;
+      static constexpr size_t y = 1;
+      static constexpr size_t z = 1;
+    };
 
     template<typename T>
-    struct local_size_of<T, ::std::void_t<decltype(T::gl_LocalSize)>>
-      : ::std::integral_constant<size_t, T::gl_LocalSize> {};
+    struct local_dims_of<T, ::std::void_t<decltype(T::gl_LocalSizeX)>> {
+      static constexpr size_t x = T::gl_LocalSizeX;
+      static constexpr size_t y = T::gl_LocalSizeY;
+      static constexpr size_t z = T::gl_LocalSizeZ;
+    };
+
+    // True when a workgroup size (X, Y, Z) is legal: every dimension >= 1 and
+    // the product X*Y*Z <= 1024. The product is never formed, so a huge
+    // compile-time constant cannot wrap past the check. For positive
+    // dimensions X*Y*Z <= 1024 is equivalent to Z <= (1024 / X) / Y, tested
+    // here by division. The X >= 1 and Y >= 1 terms short-circuit first, so
+    // the divisions never divide by zero; a zero dimension is reported by the
+    // caller's dimension assert instead.
+    inline constexpr bool
+    local_size_in_range(size_t x, size_t y, size_t z) {
+      return x >= 1 && y >= 1 && z >= 1 && z <= (1024 / x) / y;
+    }
+
+    // Boundary cases of the range check, verified in every build: the
+    // exact 1024 product passes, zero dimensions and oversized products
+    // fail, and products that would wrap to zero or a small value on a
+    // naive multiply stay rejected because the check divides only.
+    static_assert(local_size_in_range(1, 1, 1), "unit workgroup");
+    static_assert(local_size_in_range(32, 32, 1), "1024 workgroup");
+    static_assert(local_size_in_range(1, 1, 1024), "z-only workgroup");
+    static_assert(!local_size_in_range(0, 1, 1), "zero x");
+    static_assert(!local_size_in_range(1, 0, 1), "zero y");
+    static_assert(!local_size_in_range(1, 1, 0), "zero z");
+    static_assert(!local_size_in_range(1025, 1, 1), "oversized x");
+    static_assert(!local_size_in_range(32, 32, 2), "product above 1024");
+    static_assert(!local_size_in_range(1u << 22, 1u << 22, 1u << 22),
+                  "wrap-to-zero product");
+    static_assert(!local_size_in_range(1u << 21, 1u << 11, 1u << 20),
+                  "wrap-to-small product");
 
     template<typename T, typename = void>
     struct workgroup_stage : ::std::false_type {};
@@ -833,17 +979,39 @@ namespace gl {
 
       static constexpr bool dynamic = task_emits_tasks<Task>::value;
       static constexpr bool indexed = mesh_writes_indices<Mesh>::value;
+      static constexpr bool has_flat_varyings = list_has_flat<mesh_varyings>::value;
       static constexpr bool task_group = workgroup_stage<Task>::value;
       static constexpr bool mesh_group = workgroup_stage<Mesh>::value;
-      static constexpr size_t task_local_size = local_size_of<Task>::value;
-      static constexpr size_t mesh_local_size = local_size_of<Mesh>::value;
+      static constexpr size_t task_local_size_x = local_dims_of<Task>::x;
+      static constexpr size_t task_local_size_y = local_dims_of<Task>::y;
+      static constexpr size_t task_local_size_z = local_dims_of<Task>::z;
+      static constexpr size_t mesh_local_size_x = local_dims_of<Mesh>::x;
+      static constexpr size_t mesh_local_size_y = local_dims_of<Mesh>::y;
+      static constexpr size_t mesh_local_size_z = local_dims_of<Mesh>::z;
       static constexpr size_t task_shared_bytes = shared_bytes_of<task_shared>::VALUE;
       static constexpr size_t mesh_shared_bytes = shared_bytes_of<mesh_shared>::VALUE;
 
-      static_assert(task_local_size >= 1 && task_local_size <= 1024,
+      // Validate before forming the products: the 1..1024 bound is proven by
+      // division, never by a product that could wrap, so a huge constant is
+      // rejected instead of passing. The products are defined only after the
+      // checks, where they cannot overflow.
+      static_assert(task_local_size_x >= 1 && task_local_size_y >= 1
+                    && task_local_size_z >= 1,
+                    "task local size dimensions must be positive");
+      static_assert(local_size_in_range(task_local_size_x, task_local_size_y,
+                                        task_local_size_z),
                     "task local size is outside 1..1024");
-      static_assert(mesh_local_size >= 1 && mesh_local_size <= 1024,
+      static_assert(mesh_local_size_x >= 1 && mesh_local_size_y >= 1
+                    && mesh_local_size_z >= 1,
+                    "mesh local size dimensions must be positive");
+      static_assert(local_size_in_range(mesh_local_size_x, mesh_local_size_y,
+                                        mesh_local_size_z),
                     "mesh local size is outside 1..1024");
+
+      static constexpr size_t task_local_size =
+        task_local_size_x * task_local_size_y * task_local_size_z;
+      static constexpr size_t mesh_local_size =
+        mesh_local_size_x * mesh_local_size_y * mesh_local_size_z;
 
       static_assert(!dynamic || has_payload<Task>::value,
                     "an emitting task shader needs TASK_PAYLOAD");
@@ -889,6 +1057,7 @@ namespace gl {
       unsigned *gl_TriangleCount;
       unsigned *gl_Triangles;
       unsigned *gl_TaskCount;
+      ::std::vector<unsigned> gl_ProvokingVertex;
 
       struct EmitInfo {
         unsigned id[3];
@@ -921,6 +1090,9 @@ namespace gl {
         gl_Triangles = (unsigned *)::std::malloc(sizeof(unsigned) * invocations * slab_triangles * 3);
         gl_TaskCount = (unsigned *)::std::malloc(sizeof(unsigned) * tasks);
         varying.data.alloc(invocations * slab_vertices);
+
+        if constexpr (has_flat_varyings)
+          gl_ProvokingVertex.resize(invocations * slab_triangles);
 
         for (size_t i=0; i<invocations; ++i) {
           gl_VertexCount[i] = 0;
@@ -962,6 +1134,7 @@ namespace gl {
           gl_VertexBase(other.gl_VertexBase), gl_PrimitiveBase(other.gl_PrimitiveBase),
           gl_TriangleCount(other.gl_TriangleCount), gl_Triangles(other.gl_Triangles),
           gl_TaskCount(other.gl_TaskCount),
+          gl_ProvokingVertex(::std::move(other.gl_ProvokingVertex)),
           emit_info(::std::move(other.emit_info)),
           task_group_id(::std::move(other.task_group_id)),
           task_draw_id(::std::move(other.task_draw_id)),
@@ -1113,8 +1286,13 @@ namespace gl {
       fix_varying(Mesh *v, T const *w, size_t n, LIST<U...>) {
         (void)w;
         for (size_t k=0; k<n; ++k) {
-          auto f = [k,w](auto *p){ p[k] = p[k] * w[k]; };
-          (f(v->*(U::POINTER)),...);
+          auto f = [k,w,v]<typename Field>(){
+            if constexpr (!Field::NAME::FLAT) {
+              auto *p = v->*(Field::POINTER);
+              p[k] = p[k] * w[k];
+            }
+          };
+          (f.template operator()<U>(),...);
         }
       }
 
@@ -1135,6 +1313,20 @@ namespace gl {
       template<typename L=fragment_varyings>
       inline
       auto
+      interpolate(vec3 const& P, size_t i0, size_t i1, size_t i2, size_t provoking) {
+        return interpolate(P, i0, i1, i2, provoking, L());
+      }
+
+      template<typename... U>
+      inline
+      auto
+      interpolate(vec3 const& P, size_t i0, size_t i1, size_t i2, size_t provoking, LIST<U...>) {
+        return INTERPOLATION<RenderProgram, U...>(P, varying.data, i0, i1, i2, provoking);
+      }
+
+      template<typename L=fragment_varyings>
+      inline
+      auto
       interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2) {
         return interpolate(P, i0, i1, i2, L());
       }
@@ -1144,6 +1336,20 @@ namespace gl {
       auto
       interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, LIST<U...>) {
         return INTERPOLATION<RenderProgram, U...>(P, varying.data, i0, i1, i2);
+      }
+
+      template<typename L=fragment_varyings>
+      inline
+      auto
+      interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, size_t provoking) {
+        return interpolate(P, i0, i1, i2, provoking, L());
+      }
+
+      template<typename... U>
+      inline
+      auto
+      interpolate(vec3 const (&P)[lane::width], size_t i0, size_t i1, size_t i2, size_t provoking, LIST<U...>) {
+        return INTERPOLATION<RenderProgram, U...>(P, varying.data, i0, i1, i2, provoking);
       }
 
       void
@@ -1180,20 +1386,33 @@ namespace gl {
 
       using uniforms = MEMBERS<kind::uniform, Shader>;
       using buffers = MEMBERS<kind::storage, Shader>;
+      using images = MEMBERS<kind::image, Shader>;
       using shared = MEMBERS<kind::shared, Shader>;
 
       // Binding table types. gl::DescriptorSet reuses these aliases.
       using uniform_binding_type = BINDING<MAKE_PAIR_LIST<uniforms>, PAIR<Shader, uniforms>>;
       using buffer_binding_type = BINDING<MAKE_PAIR_LIST<buffers>, PAIR<Shader, buffers>>;
+      using image_binding_type = IMAGE_BINDING<MAKE_PAIR_LIST<images>, PAIR<Shader, images>>;
 
       uniform_binding_type uniform;
       buffer_binding_type buffer;
+      image_binding_type image;
 
-      static constexpr size_t local_size = local_size_of<Shader>::value;
+      static constexpr size_t local_size_x = Shader::gl_LocalSizeX;
+      static constexpr size_t local_size_y = Shader::gl_LocalSizeY;
+      static constexpr size_t local_size_z = Shader::gl_LocalSizeZ;
       static constexpr size_t shared_bytes = shared_bytes_of<shared>::VALUE;
 
-      static_assert(local_size >= 1 && local_size <= 1024,
+      // Validate before forming the product: the 1..1024 bound is proven by
+      // division, never by a product that could wrap, so a huge constant is
+      // rejected instead of passing. The product is defined only after the
+      // checks, where it cannot overflow.
+      static_assert(local_size_x >= 1 && local_size_y >= 1 && local_size_z >= 1,
+                    "compute local size dimensions must be positive");
+      static_assert(local_size_in_range(local_size_x, local_size_y,
+                                        local_size_z),
                     "compute local size is outside 1..1024");
+      static constexpr size_t local_size = local_size_x * local_size_y * local_size_z;
       static_assert(::std::is_void_v<decltype(::std::declval<Shader&>().main())>
                     || ::std::is_same_v<decltype(::std::declval<Shader&>().main()),
                                          ::gl::detail::WorkgroupTask>,
@@ -1287,10 +1506,20 @@ namespace gl {
       buffer_.set(name, p);
     }
 
+    // Binds one image member with the address of the caller's gl::Image2D*
+    // variable, like set_buffer binds a pointer variable. The image object
+    // must stay alive through Queue::submit; the set keeps the address.
+    template<::std::size_t N, typename V>
+    void
+    set_image(char const (&name)[N], V *p) {
+      image_.set(name, p);
+    }
+
     void
     clear() {
       uniform_ = {};
       buffer_ = {};
+      image_ = {};
     }
 
   private:
@@ -1298,6 +1527,7 @@ namespace gl {
 
     typename Program::uniform_binding_type uniform_;
     typename Program::buffer_binding_type buffer_;
+    typename Program::image_binding_type image_;
 
     friend class CommandBuffer;
   };
@@ -1384,7 +1614,7 @@ namespace gl {
   }
 }
 
-#define _VAR(k, v, ...)                                                 \
+#define _VAR_QUALIFIED(k, v, flat, ...)                                 \
   union {                                                               \
     struct {                                                            \
       ::std::add_lvalue_reference_t< __VA_ARGS__ > v;                   \
@@ -1392,23 +1622,27 @@ namespace gl {
     ::std::add_pointer_t< __VA_ARGS__ > _ptr_##v;                       \
   };                                                                    \
   friend constexpr ::gl::shader::MEMBER<                                \
-    ::gl::shader::KEY<#v>, __CLASS__, __VA_ARGS__,                      \
+    ::gl::shader::KEY<#v, flat>, __CLASS__, __VA_ARGS__,                \
     &__CLASS__::_ptr_##v> *                                             \
   gl_shader_member_probe(                                               \
     ::gl::shader::Counter<k, __CLASS__,                                 \
       __COUNTER__ - __CLASS__::__counter_base>,                         \
     __CLASS__ *) { return nullptr; }
 
+#define _VAR(k, v, ...) _VAR_QUALIFIED(k, v, false, __VA_ARGS__)
 
-#define _VAR_OUT(k, v, ...)                                             \
+
+#define _VAR_OUT_QUALIFIED(k, v, flat, ...)                             \
   ::std::add_pointer_t< __VA_ARGS__ > v;                                \
   friend constexpr ::gl::shader::MEMBER<                                \
-    ::gl::shader::KEY<#v>, __CLASS__, __VA_ARGS__,                      \
+    ::gl::shader::KEY<#v, flat>, __CLASS__, __VA_ARGS__,                \
     &__CLASS__::v> *                                                    \
   gl_shader_member_probe(                                               \
     ::gl::shader::Counter<k, __CLASS__,                                 \
       __COUNTER__ - __CLASS__::__counter_base>,                         \
     __CLASS__ *) { return nullptr; }
+
+#define _VAR_OUT(k, v, ...) _VAR_OUT_QUALIFIED(k, v, false, __VA_ARGS__)
 
 
 #define UNIFORM(v, ...) _VAR(::gl::shader::kind::uniform, v, __VA_ARGS__)
@@ -1417,6 +1651,13 @@ namespace gl {
 #define ATTRIBUTE_IN(v, ...) _VAR_OUT(::gl::shader::kind::attribute, v, __VA_ARGS__)
 #define VARYING(v, ...) _VAR(::gl::shader::kind::varying, v, __VA_ARGS__)
 #define VARYING_OUT(v, ...) _VAR_OUT(::gl::shader::kind::varying, v, __VA_ARGS__)
+#define FLAT_VARYING(v, ...) _VAR_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
+#define FLAT_VARYING_OUT(v, ...) _VAR_OUT_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
+// A compute image binding. IMAGE(view, gl::Image2D) declares one image
+// member; the descriptor set binds the address of a gl::Image2D* variable
+// with set_image, exactly like a BUFFER binds a pointer variable. The image
+// is a caller-owned view: it must stay alive through Queue::submit.
+#define IMAGE(v, ...) _VAR(::gl::shader::kind::image, v, __VA_ARGS__)
 
 // Workgroup shared memory. The name is a reference to an array with N
 // elements. Every invocation of one workgroup sees the same storage, and the
@@ -1515,33 +1756,47 @@ namespace gl {
 // GROUP_MAIN replaces void main(), and the body ends with co_return.
 #define GROUP_MAIN() ::gl::detail::WorkgroupTask main()
 
-#define TASK_SHADER_GROUP(T,F,N)                                        \
+// The group macros declare the workgroup dimensions X, Y and Z, the same
+// Vulkan local_size_x/y/z values as COMPUTE_SHADER. A 1D workgroup is
+// (N, 1, 1). Local IDs linearize x first.
+#define TASK_SHADER_GROUP(T,F,X,Y,Z)                                    \
   TASK_SHADER_EMIT(T,F);                                                \
   using __workgroup = void;                                             \
-  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  static constexpr ::std::size_t gl_LocalSizeX = X;                     \
+  static constexpr ::std::size_t gl_LocalSizeY = Y;                     \
+  static constexpr ::std::size_t gl_LocalSizeZ = Z;                     \
   unsigned gl_LocalInvocationIndex;                                     \
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
-#define MESH_SHADER_GROUP(T,F,N)                                        \
+#define MESH_SHADER_GROUP(T,F,X,Y,Z)                                    \
   MESH_SHADER(T,F);                                                     \
   using __workgroup = void;                                             \
-  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  static constexpr ::std::size_t gl_LocalSizeX = X;                     \
+  static constexpr ::std::size_t gl_LocalSizeY = Y;                     \
+  static constexpr ::std::size_t gl_LocalSizeZ = Z;                     \
   unsigned gl_LocalInvocationIndex;                                     \
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
-#define MESH_SHADER_INDEXED_GROUP(T,F,N)                                \
+#define MESH_SHADER_INDEXED_GROUP(T,F,X,Y,Z)                            \
   MESH_SHADER_INDEXED(T,F);                                             \
   using __workgroup = void;                                             \
-  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  static constexpr ::std::size_t gl_LocalSizeX = X;                     \
+  static constexpr ::std::size_t gl_LocalSizeY = Y;                     \
+  static constexpr ::std::size_t gl_LocalSizeZ = Z;                     \
   unsigned gl_LocalInvocationIndex;                                     \
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
 // Every compute shader uses GROUP_MAIN(). co_return completes an invocation.
 // co_await barrier() suspends it until the workgroup completes the phase.
-#define COMPUTE_SHADER(T,F,N)                                           \
+// The three dimensions are the Vulkan workgroup size local_size_x/y/z; a
+// 1D workgroup is COMPUTE_SHADER(Name, T, N, 1, 1). The runtime linearizes
+// the local IDs x first: gl_LocalInvocationIndex is
+// x + y*sizeX + z*sizeX*sizeY, and gl_GlobalInvocationID is
+// gl_WorkGroupID * gl_WorkGroupSize + gl_LocalInvocationID.
+#define COMPUTE_SHADER(T,F,X,Y,Z)                                       \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
   using vec2 = ::gl::vec<2,F>;                                          \
@@ -1550,7 +1805,9 @@ namespace gl {
   using vec4 = ::gl::vec<4,F>;                                          \
   using mat4 = ::gl::mat<4,4,F>;                                        \
   using __workgroup = void;                                             \
-  static constexpr ::std::size_t gl_LocalSize = N;                      \
+  static constexpr ::std::size_t gl_LocalSizeX = X;                     \
+  static constexpr ::std::size_t gl_LocalSizeY = Y;                     \
+  static constexpr ::std::size_t gl_LocalSizeZ = Z;                     \
   uvec3 gl_WorkGroupID;                                                 \
   uvec3 gl_LocalInvocationID;                                           \
   unsigned gl_LocalInvocationIndex;                                     \
@@ -1584,3 +1841,17 @@ namespace gl {
     };                                                                  \
     vec4* _ptr_gl_FragCoord;                                            \
   }
+
+// A fragment stage with an integer output: it adds gl_FragUint, one u32
+// per lane, stored unchanged into an R32_UINT target. The pair is checked
+// strictly: gl_FragUint output needs R32_UINT and vice versa; a mismatch
+// or a blend state throws instead of writing a wrong result silently.
+#define FRAGMENT_SHADER_UINT(T, F)                                      \
+  FRAGMENT_SHADER(T, F);                                                 \
+  using __uint_output = void;                                            \
+  union {                                                               \
+    struct {                                                            \
+      ::gl::lane::u32& gl_FragUint;                                     \
+    };                                                                  \
+    ::gl::lane::u32* _ptr_gl_FragUint;                                  \
+  };

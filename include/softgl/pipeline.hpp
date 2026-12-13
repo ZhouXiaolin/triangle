@@ -1,8 +1,8 @@
 #pragma once
 
-// Fixed raster state: culling, blending and the mesh-task indirect record.
-// A draw call takes the state by value; the rasterizer reads it and never
-// stores it.
+// Fixed raster state: culling, blending, depth comparison and the mesh-task
+// indirect record. A draw call takes the state by value; the rasterizer reads
+// it and never stores it.
 
 #include <cstddef>
 #include <utility>
@@ -16,6 +16,22 @@ namespace gl {
     None,
     Back,
     Front
+  };
+
+  // The depth comparison, the VkCompareOp values. The test compares the
+  // fragment window z, in [0, 1], against the stored depth: Less passes
+  // while z < stored. The comparison runs only while the depth test is
+  // enabled; Always passes the comparison and still follows the depth
+  // write state, unlike a disabled test, which skips it entirely.
+  enum class DepthCompare {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    NotEqual,
+    Always
   };
 
   enum class BlendFactor {
@@ -52,9 +68,18 @@ namespace gl {
 
   struct PipelineState {
     Cull cull = Cull::Back;
+    // The two enable flags are independent, as in Vulkan: a disabled test
+    // skips the comparison and passes every fragment, while a disabled
+    // write keeps the stored depth untouched. Always is a comparison that
+    // passes, not a replacement for the enable flag.
     bool depth_test = true;
     bool depth_write = true;
+    DepthCompare depth_compare = DepthCompare::Less;
     BlendState blend;
+    bool depth_bias = false;
+    float depth_bias_constant_factor = 0.0f;
+    float depth_bias_slope_factor = 0.0f;
+    float depth_bias_clamp = 0.0f;
   };
 
   // One mesh-task indirect record. task_count is the number of 1D task
@@ -63,6 +88,18 @@ namespace gl {
   struct MeshTasksIndirect {
     unsigned task_count = 0;
     unsigned base_instance = 0;
+  };
+
+  // One compute dispatch indirect record, the VkDispatchIndirectCommand
+  // layout: one u32 per workgroup dimension. CommandBuffer::dispatch_indirect
+  // is the vkCmdDispatchIndirect equivalent: it reads the current values
+  // from the caller-owned record at submit, so a compute command earlier in
+  // the same recording can write them. The record must stay alive through
+  // Queue::submit.
+  struct DispatchIndirect {
+    unsigned x = 0;
+    unsigned y = 0;
+    unsigned z = 0;
   };
 
   // Owns one graphics program and the fixed pipeline state. The program is

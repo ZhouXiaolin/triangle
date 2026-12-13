@@ -540,7 +540,7 @@ void voxelize_scene(::gl::Tracing const& scene, Volume& volume) {
 // and opacity as RGBA8.
 template<typename T>
 struct InjectShader {
-  COMPUTE_SHADER(InjectShader, T, 64);
+  COMPUTE_SHADER(InjectShader, T, 64, 1, 1);
 
   UNIFORM(voxelCount, unsigned);
   UNIFORM(voxelMin, vec3);
@@ -627,7 +627,7 @@ struct InjectShader {
 // so the 8-bit storage does not drift toward zero with every level.
 template<typename T>
 struct MipShader {
-  COMPUTE_SHADER(MipShader, T, 64);
+  COMPUTE_SHADER(MipShader, T, 64, 1, 1);
 
   UNIFORM(srcDim, unsigned);
   UNIFORM(dstDim, unsigned);
@@ -675,7 +675,7 @@ struct MipShader {
 
 template<typename T>
 struct ShadeShader {
-  COMPUTE_SHADER(ShadeShader, T, 64);
+  COMPUTE_SHADER(ShadeShader, T, 64, 1, 1);
 
   UNIFORM(camera, Camera);
   UNIFORM(scene, ::gl::Tracing);
@@ -1161,7 +1161,7 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
   std::size_t const pixels = ::std::size_t(im.width) * im.height;
   im.color_ptr = &bgra[0][0];
 
-  constexpr unsigned group_pixels = ShadeShader<T>::gl_LocalSize
+  constexpr unsigned group_pixels = ShadeShader<T>::gl_LocalSizeX
                                   * ShadeShader<T>::pixels_per_invocation;
   auto const shade_start = ::std::chrono::steady_clock::now();
   // Record fresh every frame: the color buffer, the camera and the flags

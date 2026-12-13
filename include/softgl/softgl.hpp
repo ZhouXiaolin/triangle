@@ -11,6 +11,7 @@
 //   tracing.hpp  BVH builder, gl::Tracing and shader ray queries
 //   shader.hpp   shader macros, gl::RenderProgram, gl::ComputeProgram and
 //                gl::DescriptorSet
+//   image.hpp    gl::Image2D compute images, imageLoad and imageStore
 //   pipeline.hpp fixed raster state, gl::GraphicsPipeline and
 //                gl::ComputePipeline
 //   command_buffer.hpp  ImageView/DepthView attachments, gl::CommandBuffer
@@ -22,6 +23,7 @@
 #include "math.hpp"
 #include "pipeline.hpp"
 #include "shader.hpp"
+#include "image.hpp"
 #include "command_buffer.hpp"
 #include "texture.hpp"
 #include "texture3d.hpp"

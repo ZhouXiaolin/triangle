@@ -69,7 +69,7 @@ extract_planes(mat4 const& m, vec4* planes) {
 // identity into the mesh queue.
 template<typename T>
 struct TaskStage {
-  TASK_SHADER_GROUP(TaskStage, T, 32);
+  TASK_SHADER_GROUP(TaskStage, T, 32, 1, 1);
   TASK_PAYLOAD(meshlet::MeshPayload);
 
   static constexpr unsigned kMaxVisible = 256;
@@ -97,7 +97,7 @@ struct TaskStage {
 
     for (unsigned cluster_id = local;
          cluster_id < cluster_count && cluster_id < kMaxVisible;
-         cluster_id += unsigned(gl_LocalSize)) {
+         cluster_id += unsigned(gl_LocalSizeX)) {
       meshlet::Cluster const& cluster = clusters[cluster_id];
 
       vec3 center = vec3(model * vec4(vec3(cluster.bound_sphere), T(1)));
@@ -179,7 +179,7 @@ struct TaskStage {
 // sees a triangle list only after clipping.
 template<typename T>
 struct MeshStage {
-  MESH_SHADER_INDEXED_GROUP(MeshStage, T, 8);
+  MESH_SHADER_INDEXED_GROUP(MeshStage, T, 8, 1, 1);
   MESH_PAYLOAD(meshlet::MeshPayload);
 
   static constexpr std::size_t gl_MaxVertices = kMaxClusterVertices;
@@ -219,7 +219,7 @@ struct MeshStage {
     mat4 mvp = mvps[instance];
     vec3 color = palette(cluster_id);
 
-    for (unsigned v = local; v < vertex_count; v += unsigned(gl_LocalSize)) {
+    for (unsigned v = local; v < vertex_count; v += unsigned(gl_LocalSizeX)) {
       meshlet::ClusterVertex const& cv = vertices[cluster.base_vertex + v];
 
       vec4 position = cv.position;
@@ -231,7 +231,7 @@ struct MeshStage {
       vColor[v] = color;
     }
 
-    for (unsigned p = local; p < primitive_count; p += unsigned(gl_LocalSize)) {
+    for (unsigned p = local; p < primitive_count; p += unsigned(gl_LocalSizeX)) {
       unsigned const* words = indices + cluster.base_index + (p >> 2) * 3;
       unsigned base = (p & 3) * 3;
       unsigned local_index[3];

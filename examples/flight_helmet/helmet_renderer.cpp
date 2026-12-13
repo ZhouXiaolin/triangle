@@ -820,8 +820,8 @@ struct Renderer::Impl {
 
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
-    // Depth of the main pass. Cleared to 0.0f at the start of every
-    // geometry pass, exactly like the old per-frame clear_depth.
+    // Depth of the main pass. Cleared to the far plane 1.0f at the start
+    // of every geometry pass, the standard Less clear value.
     ::std::vector<float> main_depth;
     // The shadow pass is recorded once in the constructor; the main/post
     // chain is reset and re-recorded every frame because render() receives
@@ -1130,10 +1130,11 @@ struct Renderer::Impl {
 
         std::size_t pixels = std::size_t(SHADOW_SIZE) * SHADOW_SIZE;
         shadow_pixels.assign(pixels * 4, 1e30f);
-        shadow_depth.assign(pixels, 0.0f);
+        shadow_depth.assign(pixels, 1.0f);
 
         // The color load keeps the 1e30 sentinel for every pixel the
-        // shadow pass never touches; the depth buffer starts at zero.
+        // shadow pass never touches; the depth buffer starts at the far
+        // plane 1.0, the standard Less clear value.
         // Record once and submit once: the
         // attachments and the pipelines are static.
         shadow_commands.begin_rendering(
@@ -1233,8 +1234,8 @@ struct Renderer::Impl {
       }
 
       // The sky pass and every post pass cover their target completely, so
-      // no color clear is needed. The geometry pass clears depth to 0.0f,
-      // exactly like the old per-frame clear_depth.
+      // no color clear is needed. The geometry pass clears depth to the far
+      // plane 1.0f, the standard Less clear value.
       //
       // Attachments are snapshotted when a command is recorded and
       // render() receives a new BGRA target every frame, so the whole

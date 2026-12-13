@@ -14,9 +14,10 @@
 // the uniform slots. A draw or dispatch only runs the rasterizer
 // against the state the earlier commands built. Push values and
 // descriptor binding addresses are snapshotted at recording time. The
-// bound pipeline object, the indirect record array, the attachment
-// pixels and the bound buffer pointees are caller owned and must remain
-// alive through Queue::submit. The same pipeline must not be submitted
+// bound pipeline object, the indirect record array, the dispatch record,
+// the attachment pixels, the bound buffer pointees and the bound image
+// objects are caller owned and must remain alive through Queue::submit.
+// The same pipeline must not be submitted
 // by concurrent submits: Queue::submit is synchronous and takes no
 // locks, so callers serialize access themselves. gl::Queue::submit runs
 // the recorded commands synchronously, in order, against
@@ -45,12 +46,10 @@
 #include "shader.hpp"
 
 namespace gl {
-  // Attachment pixel formats. BGRA8 stores one unsigned byte per channel;
-  // RGBA32 stores four floats per pixel.
-  enum class ImageFormat {
-    BGRA8_UNORM,
-    RGBA32_SFLOAT
-  };
+  // Attachment pixel formats live in image.hpp, shared with the compute
+  // image formats: BGRA8_UNORM stores one unsigned byte per channel,
+  // RGBA32_SFLOAT stores four floats per pixel and R32_UINT stores one
+  // unsigned int.
 
   // A non-owning color attachment. The command buffer copies the view by
   // value at recording and never allocates or frees the pixels.
@@ -80,6 +79,17 @@ namespace gl {
       return view;
     }
 
+    // One caller-owned uint32 per pixel, in row order.
+    static ImageView r32uint(::std::size_t width, ::std::size_t height,
+                             unsigned *pixels) {
+      ImageView view;
+      view.width = width;
+      view.height = height;
+      view.format = ImageFormat::R32_UINT;
+      view.pixels = pixels;
+      return view;
+    }
+
     bool valid() const {
       return width > 0 && height > 0 && pixels != nullptr;
     }
@@ -104,7 +114,19 @@ namespace gl {
 
   struct ClearValue {
     float color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float depth = 0.0f;
+    // The standard depth clear value: 1.0 is the far plane, so a Less
+    // test passes every fragment until geometry writes a nearer z.
+    float depth = 1.0f;
+    // The color clear value of an R32_UINT target: one u32 per pixel.
+    // color[4] is ignored for that format. r32uint builds the integer
+    // clear value; the float helpers keep their meaning.
+    unsigned color_u32 = 0;
+
+    static ClearValue r32uint(unsigned value) {
+      ClearValue clear;
+      clear.color_u32 = value;
+      return clear;
+    }
   };
 
   namespace detail {
@@ -174,9 +196,16 @@ namespace gl {
     void draw_fullscreen();
     void draw_indirect(MeshTasksIndirect const *records, ::std::size_t count);
 
-    // Records one compute dispatch outside every render pass.
-    void dispatch(unsigned groups_x, unsigned groups_y = 1,
-                  unsigned groups_z = 1);
+    // Records one compute dispatch outside every render pass, the
+    // vkCmdDispatch workgroup counts x, y and z. A zero count is a no-op.
+    void dispatch(unsigned x, unsigned y = 1, unsigned z = 1);
+
+    // Records one indirect compute dispatch outside every render pass, the
+    // vkCmdDispatchIndirect record. The record is caller owned: submit
+    // reads its current values, so a compute command earlier in the same
+    // recording can write them. The record must remain alive through submit
+    // and must not be null.
+    void dispatch_indirect(DispatchIndirect const *record);
 
   private:
     enum class DrawKind {
@@ -230,6 +259,8 @@ namespace gl {
                                  ::std::size_t, PipelineState const&);
     using DispatchExecute = void (*)(CommandBuffer&, void const*,
                                      unsigned, unsigned, unsigned);
+    using DispatchIndirectExecute = void (*)(CommandBuffer&, void const*,
+                                             DispatchIndirect const*);
     using ValidatePushIndex = ::std::size_t (*)(void const*, char const*,
                                                 ::std::type_info const&,
                                                 ::std::size_t);
@@ -242,6 +273,7 @@ namespace gl {
     PipelineState pipeline_state_;
     DrawExecute draw_execute_ = nullptr;
     DispatchExecute dispatch_execute_ = nullptr;
+    DispatchIndirectExecute dispatch_indirect_execute_ = nullptr;
     ValidatePushIndex validate_push_index_ = nullptr;
     ::std::size_t uniform_count_ = 0;
     ::std::size_t total_fields_ = 0;
@@ -294,8 +326,11 @@ namespace gl {
 
     template<typename P>
     static void execute_dispatch(CommandBuffer& cb, void const* pipeline,
-                                 unsigned groups_x, unsigned groups_y,
-                                 unsigned groups_z);
+                                 unsigned x, unsigned y, unsigned z);
+
+    template<typename P>
+    static void execute_dispatch_indirect(CommandBuffer& cb, void const* pipeline,
+                                          DispatchIndirect const* record);
 
     template<typename P>
     static ::std::size_t validate_push_index_graphics(
@@ -417,6 +452,7 @@ namespace gl {
     pipeline_state_ = {};
     draw_execute_ = nullptr;
     dispatch_execute_ = nullptr;
+    dispatch_indirect_execute_ = nullptr;
     validate_push_index_ = nullptr;
     uniform_count_ = 0;
     total_fields_ = 0;
@@ -435,36 +471,68 @@ namespace gl {
                                  ClearValue clear) {
     if (recording_rendering_)
       throw ::std::runtime_error("rendering passes cannot nest");
-    if (!color.valid())
+
+    bool const color_absent =
+      color.width == 0 && color.height == 0 && color.pixels == nullptr;
+    bool const depth_absent =
+      depth.width == 0 && depth.height == 0 && depth.pixels == nullptr;
+
+    if (!color_absent && !color.valid())
       throw ::std::runtime_error("the color attachment is invalid");
-    if (depth_load == LoadOp::Clear && !depth.valid())
+    if (!depth_absent && !depth.valid())
+      throw ::std::runtime_error("the depth attachment is invalid");
+    if (color_absent && depth_absent)
+      throw ::std::runtime_error("a render pass needs a color or depth attachment");
+
+    if (color.valid()
+        && color.format != ImageFormat::BGRA8_UNORM
+        && color.format != ImageFormat::RGBA32_SFLOAT
+        && color.format != ImageFormat::R32_UINT)
+      throw ::std::runtime_error("unsupported color attachment format");
+
+    if (color_load == LoadOp::Clear && color_absent)
+      throw ::std::runtime_error("clearing color requires a color attachment");
+    if (depth_load == LoadOp::Clear && depth_absent)
       throw ::std::runtime_error("clearing depth requires a depth attachment");
-    if (depth.valid()
+
+    if (color.valid() && depth.valid()
         && (depth.width != color.width || depth.height != color.height))
       throw ::std::runtime_error("color and depth dimensions differ");
 
     enqueue([color, depth, color_load, depth_load, clear](CommandBuffer& cb) {
       unsigned char (*target_color)[4] = nullptr;
       float (*hdr)[4] = nullptr;
+      unsigned *uint_target = nullptr;
 
-      if (color.format == ImageFormat::RGBA32_SFLOAT)
-        hdr = static_cast<float (*)[4]>(color.pixels);
-      else
-        target_color = static_cast<unsigned char (*)[4]>(color.pixels);
+      if (color.valid()) {
+        switch (color.format) {
+          case ImageFormat::RGBA32_SFLOAT:
+            hdr = static_cast<float (*)[4]>(color.pixels);
+            break;
+          case ImageFormat::R32_UINT:
+            uint_target = static_cast<unsigned *>(color.pixels);
+            break;
+          case ImageFormat::BGRA8_UNORM:
+            target_color = static_cast<unsigned char (*)[4]>(color.pixels);
+            break;
+        }
+      }
 
       float* depth_pixels = depth.valid() ? depth.pixels : nullptr;
 
-      cb.rasterizer_.set_target(color.width, color.height,
-                                target_color, hdr, depth_pixels);
+      ::std::size_t const target_width =
+        color.valid() ? color.width : depth.width;
+      ::std::size_t const target_height =
+        color.valid() ? color.height : depth.height;
 
-      if (color_load == LoadOp::Clear)
+      cb.rasterizer_.set_target(target_width, target_height,
+                                target_color, hdr, uint_target, depth_pixels);
+
+      if (color.valid() && color_load == LoadOp::Clear)
         clear_pixels(color, clear);
 
-      if (depth_load == LoadOp::Clear) {
-        if (!depth_pixels)
-          throw ::std::runtime_error("clearing depth requires a depth attachment");
+      if (depth.valid() && depth_load == LoadOp::Clear)
         cb.rasterizer_.clear_depth(clear.depth);
-      }
 
       cb.active_ = true;
     });
@@ -485,6 +553,15 @@ namespace gl {
         pixels[i][1] = c[1];
         pixels[i][2] = c[2];
         pixels[i][3] = c[3];
+      }, 4096);
+    } else if (color.format == ImageFormat::R32_UINT) {
+      // One u32 per pixel. color_u32 is the only clear input of the
+      // format; there is no float conversion on this path.
+      unsigned value = clear.color_u32;
+      unsigned *pixels = static_cast<unsigned *>(color.pixels);
+
+      parallel_for(n, [pixels,value](::std::size_t i) {
+        pixels[i] = value;
       }, 4096);
     } else {
       // BGRA8 stores the channels in blue, green, red, alpha order.
@@ -550,6 +627,7 @@ namespace gl {
     pipeline_state_ = pipeline.state();
     draw_execute_ = &execute_draw<P>;
     dispatch_execute_ = nullptr;
+    dispatch_indirect_execute_ = nullptr;
     validate_push_index_ = &validate_push_index_graphics<P>;
     uniform_count_ = uniforms;
     total_fields_ = uniforms + tasks + meshes;
@@ -563,17 +641,19 @@ namespace gl {
 
     ::std::size_t const uniforms = P::uniform_binding_type::field_count;
     ::std::size_t const buffers = P::buffer_binding_type::field_count;
+    ::std::size_t const images = P::image_binding_type::field_count;
 
     ComputePipeline<P> const* bound = &pipeline;
     enqueue([bound](CommandBuffer& cb) {
       auto& program = bound->program_;
       clear_binding(program.uniform);
       clear_binding(program.buffer);
+      clear_binding(program.image);
       cb.uniform_slots_ = program.uniform.data.ptr;
       cb.push_overrides_.assign(P::uniform_binding_type::field_count, nullptr);
     });
 
-    bound_.assign(uniforms + buffers, 0);
+    bound_.assign(uniforms + buffers + images, 0);
     pushed_.assign(uniforms, 0);
     pipeline_ = &pipeline;
     pipeline_type_ = &typeid(P);
@@ -582,9 +662,10 @@ namespace gl {
     pipeline_state_ = {};
     draw_execute_ = nullptr;
     dispatch_execute_ = &execute_dispatch<P>;
+    dispatch_indirect_execute_ = &execute_dispatch_indirect<P>;
     validate_push_index_ = &validate_push_index_compute<P>;
     uniform_count_ = uniforms;
-    total_fields_ = uniforms + buffers;
+    total_fields_ = uniforms + buffers + images;
   }
 
   template<typename P>
@@ -618,6 +699,8 @@ namespace gl {
           program.uniform.data.ptr[i] = set.uniform_.data.ptr[i];
         for (::std::size_t i = 0; i < P::buffer_binding_type::field_count; ++i)
           program.buffer.data.ptr[i] = set.buffer_.data.ptr[i];
+        for (::std::size_t i = 0; i < P::image_binding_type::field_count; ++i)
+          program.image.data.ptr[i] = set.image_.data.ptr[i];
 
         // Push overrides win over the descriptor uniform slots.
         for (::std::size_t i = 0; i < P::uniform_binding_type::field_count; ++i)
@@ -650,6 +733,8 @@ namespace gl {
         bound_[offset] = set.uniform_.data.ptr[i] != nullptr;
       for (::std::size_t i = 0; i < P::buffer_binding_type::field_count; ++i, ++offset)
         bound_[offset] = set.buffer_.data.ptr[i] != nullptr;
+      for (::std::size_t i = 0; i < P::image_binding_type::field_count; ++i, ++offset)
+        bound_[offset] = set.image_.data.ptr[i] != nullptr;
     } else {
       for (::std::size_t i = 0; i < P::uniform_binding_type::field_count; ++i, ++offset)
         bound_[offset] = set.uniform_.data.ptr[i] != nullptr;
@@ -765,18 +850,39 @@ namespace gl {
   }
 
   inline void
-  CommandBuffer::dispatch(unsigned groups_x, unsigned groups_y,
-                          unsigned groups_z) {
+  CommandBuffer::dispatch(unsigned x, unsigned y, unsigned z) {
     require_no_rendering();
     require_compute_pipeline();
     require_all_bound();
 
     DispatchExecute execute = dispatch_execute_;
     void const* pipeline = pipeline_;
-    enqueue([execute, pipeline, groups_x, groups_y, groups_z](CommandBuffer& cb) {
+    enqueue([execute, pipeline, x, y, z](CommandBuffer& cb) {
       if (cb.active_)
         throw ::std::runtime_error("dispatch inside a rendering pass");
-      execute(cb, pipeline, groups_x, groups_y, groups_z);
+      execute(cb, pipeline, x, y, z);
+    });
+  }
+
+  inline void
+  CommandBuffer::dispatch_indirect(DispatchIndirect const *record) {
+    require_no_rendering();
+    require_compute_pipeline();
+
+    if (record == nullptr)
+      throw ::std::runtime_error(
+        "dispatch_indirect requires a record");
+
+    require_all_bound();
+
+    DispatchIndirectExecute execute = dispatch_indirect_execute_;
+    void const* pipeline = pipeline_;
+    enqueue([execute, pipeline, record](CommandBuffer& cb) {
+      if (cb.active_)
+        throw ::std::runtime_error("dispatch inside a rendering pass");
+      // The record is read here, not at record time: an earlier compute
+      // command of the same submission may have written it.
+      execute(cb, pipeline, record);
     });
   }
 
@@ -792,9 +898,10 @@ namespace gl {
              indirect_count, state](CommandBuffer& cb) {
       if (!cb.active_)
         throw ::std::runtime_error("draw outside a rendering pass");
-      if (!cb.rasterizer_.buffer && !cb.rasterizer_.hdr_buffer)
-        throw ::std::runtime_error("draw requires a color attachment");
-      if ((state.depth_test || state.depth_write) && !cb.rasterizer_.depth)
+      if (!cb.rasterizer_.buffer && !cb.rasterizer_.hdr_buffer
+          && !cb.rasterizer_.uint_buffer && !cb.rasterizer_.depth)
+        throw ::std::runtime_error("draw requires a color or depth attachment");
+      if ((state.depth_test || state.depth_write || state.depth_bias) && !cb.rasterizer_.depth)
         throw ::std::runtime_error("draw requires a depth attachment");
       execute(cb, pipeline, kind, triangles_per_task, indirect,
               indirect_count, state);
@@ -855,15 +962,29 @@ namespace gl {
   template<typename P>
   inline void
   CommandBuffer::execute_dispatch(CommandBuffer& cb, void const* pipeline,
-                                  unsigned groups_x, unsigned groups_y,
-                                  unsigned groups_z) {
+                                  unsigned x, unsigned y, unsigned z) {
     static_assert(detail::ComputeProgram<P>,
                   "CommandBuffer dispatch requires a compute program");
 
     auto const* bound = static_cast<ComputePipeline<P> const*>(pipeline);
     auto& program = bound->program_;
 
-    cb.rasterizer_.dispatch(program, groups_x, groups_y, groups_z);
+    cb.rasterizer_.dispatch(program, x, y, z);
+  }
+
+  template<typename P>
+  inline void
+  CommandBuffer::execute_dispatch_indirect(CommandBuffer& cb, void const* pipeline,
+                                           DispatchIndirect const* record) {
+    static_assert(detail::ComputeProgram<P>,
+                  "CommandBuffer dispatch requires a compute program");
+
+    auto const* bound = static_cast<ComputePipeline<P> const*>(pipeline);
+    auto& program = bound->program_;
+
+    // vkCmdDispatchIndirect reads the record at execution, not at record
+    // time: an earlier compute command may have written it.
+    cb.rasterizer_.dispatch(program, record->x, record->y, record->z);
   }
 
   template<typename P>

@@ -258,7 +258,7 @@ struct RaySample {
 
 template<typename T>
 struct TraceProbes {
-  COMPUTE_SHADER(TraceProbes, T, 32);
+  COMPUTE_SHADER(TraceProbes, T, 32, 1, 1);
   UNIFORM(lighting, Lighting);
   UNIFORM(rayCount, unsigned);
   BUFFER(previous, Probe const*);
@@ -286,7 +286,7 @@ struct TraceProbes {
 
 template<typename T>
 struct BlendProbes {
-  COMPUTE_SHADER(BlendProbes, T, 32);
+  COMPUTE_SHADER(BlendProbes, T, 32, 1, 1);
   UNIFORM(probeCount, unsigned);
   UNIFORM(rayCount, unsigned);
   UNIFORM(hysteresis, float);
@@ -331,7 +331,7 @@ void write_color(unsigned char* dst, vec3 color) {
 
 template<typename T>
 struct Shade {
-  COMPUTE_SHADER(Shade, T, 32);
+  COMPUTE_SHADER(Shade, T, 32, 1, 1);
   UNIFORM(camera, Camera);
   UNIFORM(lighting, Lighting);
   BUFFER(probes, Probe const*);
@@ -689,7 +689,7 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   im.shade_probes_ptr = im.previous_ptr;
   im.lighting.frame_count = im.temporal && !im.camera_dirty && !im.auto_rotate ? HISTORY_FRAMES : 1;
   im.lighting.frame_slot = im.shade_age % im.lighting.frame_count;
-  constexpr unsigned group_pixels = Shade<float>::gl_LocalSize * Shade<float>::pixels_per_invocation;
+  constexpr unsigned group_pixels = Shade<float>::gl_LocalSizeX * Shade<float>::pixels_per_invocation;
   auto shade_start = Clock::now();
   // Record fresh every frame: the bgra buffer, the depth state and the
   // camera change per frame. A compute dispatch runs outside render passes.

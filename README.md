@@ -12,8 +12,9 @@ perspective-correct interpolation, tile binning and parallel rasterization.
 ## Features
 
 - **Shader language in C++.** `TASK_SHADER`, `MESH_SHADER` and `FRAGMENT_SHADER`
-  declare stages; `UNIFORM`, `ATTRIBUTE_IN`, `VARYING_OUT` and `VARYING` declare
-  their interfaces. Names and types are checked when the program is linked.
+  declare stages; `UNIFORM`, `ATTRIBUTE_IN`, `VARYING_OUT`, `VARYING`,
+  `FLAT_VARYING_OUT` and `FLAT_VARYING` declare their interfaces. Names and
+  types are checked when the program is linked.
 - **Task, mesh and fragment stages.** A task shader culls work and emits mesh
   workgroups through a payload queue. A mesh shader writes vertices plus
   triangle indices, or a plain triangle list. A fragment shader runs once per
@@ -29,13 +30,16 @@ perspective-correct interpolation, tile binning and parallel rasterization.
   exposes read-only or read-write storage buffers, and `atomicAdd`, `atomicMin`,
   `atomicMax` and the other atomics operate on them. `dispatch` records a
   compute launch as workgroup counts and `Queue::submit` runs it.
+  `COMPUTE_SHADER` declares the three workgroup dimensions
+  `gl_LocalSizeX/Y/Z`, and `dispatch_indirect` reads a
+  `VkDispatchIndirectCommand`-style `DispatchIndirect` record at submit.
 - **Indirect mesh tasks.** `CommandBuffer::draw_indirect` reads
   `MeshTasksIndirect` records. Each record supplies a task count and a base
   instance. The record array is caller owned and lives through submit.
   `gl_DrawID` and `gl_BaseInstance` reach the task and mesh stages.
 - **Blending.** Each pipeline owns a `PipelineState`: culling, depth
-  test/write and blending. The blend state selects source and destination
-  factors and the operation for color and alpha.
+  test/write, the depth comparison and blending. The blend state selects
+  source and destination factors and the operation for color and alpha.
 - **Record and submit.** `CommandBuffer` records render passes, pipeline and
   descriptor binds, push constants, draws and dispatches. `Queue::submit`
   replays the recording synchronously; `reset` discards it.
@@ -311,6 +315,11 @@ lane::f covered = gtf(gl_CoverageMask, lane::f(0.5f));
 The uncovered lanes still run. They stay active so `dFdx` and `dFdy` can read
 their neighbours in the same block.
 
+A fragment stage can also declare an integer output. `FRAGMENT_SHADER_UINT`
+adds `gl_FragUint`, one u32 per lane, which an R32_UINT target stores
+unchanged; the format and the output are checked against each other and a
+mismatch throws.
+
 Link the stages into a program, wrap the program in a pipeline, and fill one
 descriptor set:
 
@@ -365,10 +374,13 @@ queue.submit(commands);
 `LoadOp` for each attachment. `LoadOp::Load` leaves the pixels untouched and
 `LoadOp::Clear` writes the `ClearValue`. `ClearValue::color` is RGBA in float
 order; a BGRA8 target stores the clear value in blue, green, red, alpha byte
-order. `ClearValue::depth` defaults to `0.0f`. Clearing depth requires a
+order. `ClearValue::depth` defaults to `1.0f`, the far plane of the standard
+window depth range. Clearing depth requires a
 depth attachment, and both attachments must share the dimensions.
 `ImageView::bgra8` wraps a byte target with one byte per channel;
-`ImageView::rgba32` wraps a float target with four floats per pixel. The
+`ImageView::rgba32` wraps a float target with four floats per pixel;
+`ImageView::r32uint` wraps an integer target with one u32 per pixel and is
+cleared with `ClearValue::r32uint`. The
 command buffer never allocates the pixels: they stay caller owned and must
 live through `Queue::submit`. One recording can hold several passes in
 sequence; each pass names its own attachments.
@@ -436,7 +448,7 @@ struct Item { unsigned instance; };
 
 template<typename T>
 struct Task {
-  TASK_SHADER_GROUP(Task, T, 32);       // 32 local invocations
+  TASK_SHADER_GROUP(Task, T, 32, 1, 1); // 32 local invocations
   TASK_PAYLOAD(Item);                   // the mesh stage declares the same type
   SHARED(scratch, 32, unsigned);
 
@@ -455,8 +467,10 @@ struct Task {
 };
 ```
 
-`gl_LocalInvocationIndex` is the invocation number. `gl_LocalSize` is the
-declared size. `barrier()` suspends until every invocation arrives. The
+`gl_LocalInvocationIndex` is the linear invocation number, x first. The
+group macros declare the workgroup dimensions `gl_LocalSizeX/Y/Z`, the same
+Vulkan `local_size_x/y/z` values as `COMPUTE_SHADER`; a 1D workgroup is
+`(N, 1, 1)`. `barrier()` suspends until every invocation arrives. The
 scheduler then releases all of them together. The meshlet example uses the
 same pattern to cull clusters, compact a shared list, and emit the survivors.
 A mesh stage uses `MESH_SHADER_INDEXED_GROUP` or `MESH_SHADER_GROUP`.
@@ -476,7 +490,7 @@ A compute shader declares a workgroup. Every compute shader uses the same
 ```cpp
 template<typename T>
 struct Scale {
-  COMPUTE_SHADER(Scale, T, 64);
+  COMPUTE_SHADER(Scale, T, 64, 1, 1);
 
   UNIFORM(count, unsigned);
   BUFFER(input, float const *);
@@ -499,7 +513,7 @@ suspends the invocation and returns the worker to the pool, so no worker blocks:
 ```cpp
 template<typename T>
 struct Reduce {
-  COMPUTE_SHADER(Reduce, T, 64);
+  COMPUTE_SHADER(Reduce, T, 64, 1, 1);
 
   UNIFORM(count, unsigned);
   BUFFER(input, float const *);
@@ -549,9 +563,61 @@ read-only; a `float *` binding is read-write. `atomicAdd`, `atomicMin`,
 each workgroup. The local size is the declared workgroup size. A submitted
 dispatch finishes before `Queue::submit` returns.
 
-A `GraphicsPipeline` owns its `PipelineState`: culling, depth test/write and
-blending. Every draw in a pass uses the state of its bound pipeline. Set the
-blend fields before the pipeline is built:
+`COMPUTE_SHADER(Name, T, X, Y, Z)` declares the three workgroup dimensions
+`gl_LocalSizeX/Y/Z`, the Vulkan `local_size_x/y/z` values; a 1D workgroup is
+`(N, 1, 1)`. Their product is the invocation count of one workgroup and must
+stay within 1024. The runtime linearizes the local IDs x-first:
+`gl_LocalInvocationIndex = x + y * sizeX + z * sizeX * sizeY`, and
+`gl_GlobalInvocationID = gl_WorkGroupID * gl_WorkGroupSize +
+gl_LocalInvocationID`.
+
+`CommandBuffer::dispatch` takes the `vkCmdDispatch` workgroup counts x, y
+and z. `CommandBuffer::dispatch_indirect` takes the `vkCmdDispatchIndirect`
+record: a caller-owned `DispatchIndirect { unsigned x, y, z; }`, read at
+submit instead of record time, so a compute command earlier in the same
+recording can write it. Zero counts are a no-op; an overflowing product
+throws.
+
+`IMAGE(name, gl::Image2D)` declares a compute image binding and
+`DescriptorSet::set_image` binds the address of the caller's `gl::Image2D*`
+variable, like a `BUFFER` binds a pointer variable. `gl::Image2D` is a
+caller-owned, non-owning 2D image with the formats `R32_SFLOAT`, `R32_UINT`,
+`D32_SFLOAT` and `RGBA8_UNORM`; `D32_SFLOAT` is read-only. Every mip level is a separate
+caller-owned array of `max(1, base >> level)` texels per side, and the level
+count must stay within the complete mip chain `floor(log2(max(width,
+height))) + 1`; two levels may not share one pointer. The image never
+allocates, copies or generates a level, and render passes and compute
+dispatches of one recording read and write the same caller-owned pixels
+directly.
+
+```cpp
+float level0[64 * 64], level1[32 * 32];
+void *levels[] = {level0, level1};
+gl::Image2D image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                        64, 64, 2, levels);
+gl::Image2D *image_ptr = &image;
+descriptors.set_image("view", &image_ptr);
+```
+
+`imageLoad<T>(image, level, x, y)` and `imageStore(image, level, x, y, v)`
+take integer coordinates and an explicit level. The texel type is strict:
+`float` for `R32_SFLOAT` and `D32_SFLOAT`, `unsigned` for `R32_UINT` and
+`vec<4,float>` for `RGBA8_UNORM`. An `RGBA8_UNORM` texel is four unsigned
+chars in R, G, B, A order; a load divides each stored byte by 255 and a
+store clamps each channel to [0, 1] and quantizes it to a byte with
+round-half-up. A format mismatch, an out-of-bounds coordinate, an invalid
+level, a null or invalid descriptor or a store to `D32_SFLOAT` throws
+`std::runtime_error`; nothing wraps or clips silently.
+
+A `GraphicsPipeline` owns its `PipelineState`: culling, depth test/write,
+the depth comparison and blending. Every draw in a pass uses the state of its
+bound pipeline. The depth states follow Vulkan: `depth_test` enables the
+comparison, `depth_write` enables the write, and `depth_compare` selects the
+`DepthCompare` operation over the window z in [0, 1]. The two enables are
+independent: a disabled test passes every fragment without comparing, while
+`DepthCompare::Always` passes the comparison and still follows the write
+state. The default is test on, write on, `Less`, and the depth clear value
+is 1.0. Set the blend fields before the pipeline is built:
 
 ```cpp
 gl::PipelineState state;
@@ -561,6 +627,16 @@ state.blend.dst_color = gl::BlendFactor::OneMinusSrcAlpha;
 
 gl::GraphicsPipeline<Program> pipeline{Program(1, 1), state};
 ```
+
+Depth bias is off by default. `depth_bias`, `depth_bias_constant_factor`,
+`depth_bias_slope_factor` and `depth_bias_clamp` follow the Vulkan D32 rule:
+the bias is `m * slope + r * constant`, where `m` is the largest absolute
+screen-space depth slope of the primitive and `r` is `2^(e-23)` for the
+primitive's window-depth exponent `e`. A positive clamp keeps `min(bias,
+clamp)`, a negative clamp keeps `max(bias, clamp)`, and zero or NaN clamps
+nothing. The offset is added to the interpolated window z before the depth
+test and write, and `gl_FragCoord.z` carries the same offset value. A draw
+that enables bias requires a depth attachment.
 
 `Texture2D` holds one resource with a runtime `TextureFormat`:
 
@@ -794,7 +870,15 @@ several primitives is projected and interpolated once.
 blocks within its clipped tile bounds. Edge tests reject empty blocks before
 perspective interpolation. The top-left fill rule assigns shared edges to
 one triangle. One coverage mask controls the fragment output for a block.
-Depth is perspective-correct and strictly greater-wins.
+Window depth is already perspective-divided into [0, 1], so the fragment
+interpolates it screen-linearly like gl_FragCoord.w; varyings stay
+perspective-correct. The test compares against the stored depth with the
+pipeline's `DepthCompare`, and the write follows the depth write state.
+
+**Flat varyings.** `FLAT_VARYING_OUT` and `FLAT_VARYING` declare a flat
+varying. The rasterizer does not interpolate it. Every fragment of one
+primitive reads the value of the provoking vertex. Clipping copies the value
+to the new vertices. The flat value skips the interpolation weight product.
 
 **Ray queries.** The builder bins each axis into 16 buckets and keeps the split
 with the lowest surface area cost. The primitives are partitioned in place, so a
@@ -830,10 +914,10 @@ cluster path is about two and a half times as fast as the primitive path,
 because it transforms each shared vertex once and enters binning once per
 cluster. The task emission cost is part of the measurement.
 
-**Workgroup execution.** A task, mesh or compute stage can declare a local size
-N. Each invocation is a coroutine. A workgroup runs in phases. An invocation
-runs until it reaches a barrier or returns. The next phase starts after the
-current phase has ended for every invocation.
+**Workgroup execution.** A task, mesh or compute stage can declare a local
+size X, Y and Z. Each invocation is a coroutine. A workgroup runs in phases.
+An invocation runs until it reaches a barrier or returns. The next phase
+starts after the current phase has ended for every invocation.
 
 Small graphics workgroups run on the calling worker. A compute dispatch with
 enough workgroups to fill the pool also runs each group on one worker.

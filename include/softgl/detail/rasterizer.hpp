@@ -13,7 +13,9 @@
 #include <concepts>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -107,6 +109,8 @@ namespace gl {
       p.gl_TriangleCount;
       p.gl_Triangles;
       p.gl_TaskCount;
+      { P::has_flat_varyings } -> ::std::convertible_to<bool>;
+      p.gl_ProvokingVertex;
       p.mesh_group_count();
       p.active_group(n, n);
       p.emitted(n);
@@ -115,6 +119,7 @@ namespace gl {
       p.varying;
       { P::fix_varying(&v, w, n) };
       p.interpolate(q, n, n, n);
+      p.interpolate(q, n, n, n, n);
     };
 
     template<typename P>
@@ -122,8 +127,12 @@ namespace gl {
       requires (P &p, typename P::Shader *s, void *base) {
       typename P::Shader;
       { P::local_size } -> ::std::convertible_to<::std::size_t>;
+      { P::local_size_x } -> ::std::convertible_to<::std::size_t>;
+      { P::local_size_y } -> ::std::convertible_to<::std::size_t>;
+      { P::local_size_z } -> ::std::convertible_to<::std::size_t>;
       { P::shared_bytes } -> ::std::convertible_to<::std::size_t>;
       p.buffer;
+      p.image;
       p.bind_shared(s, base);
     };
 
@@ -158,6 +167,26 @@ namespace gl {
       }
 
       return s;
+    }
+
+    // The Vulkan depth comparison. ref is the fragment window z in [0, 1]
+    // and stored is the depth attachment value. Never passes no fragment,
+    // Always passes every fragment; the enable flags decide separately
+    // whether the comparison runs and whether a pass writes.
+    inline bool
+    depth_pass(DepthCompare op, float ref, float stored) {
+      switch (op) {
+        case DepthCompare::Never: return false;
+        case DepthCompare::Less: return ref < stored;
+        case DepthCompare::Equal: return ref == stored;
+        case DepthCompare::LessEqual: return ref <= stored;
+        case DepthCompare::Greater: return ref > stored;
+        case DepthCompare::GreaterEqual: return ref >= stored;
+        case DepthCompare::NotEqual: return ref != stored;
+        case DepthCompare::Always: return true;
+      }
+
+      return false;
     }
 
     // Combines one fragment with the value already in the target. src and dst
@@ -210,7 +239,7 @@ namespace gl {
 
     template<GraphicsProgram Prog>
     void
-    draw_triangle(Rasterizer& rasterizer, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
+    draw_triangle(Rasterizer& rasterizer, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2, ::std::size_t provoking,
                   ::std::size_t col_begin, ::std::size_t col_end,
                   ::std::size_t row_begin, ::std::size_t row_end,
                   PipelineState const& state);
@@ -228,6 +257,9 @@ namespace gl {
       ::std::size_t width = 0, height = 0;
       unsigned char (*buffer)[4] = nullptr;
       float (*hdr_buffer)[4] = nullptr;
+      // One u32 per pixel, for an R32_UINT target. The three color pointers
+      // are exclusive: at most one is set by set_target.
+      unsigned *uint_buffer = nullptr;
       float *depth = nullptr;
       ::std::vector<Bin> local_bins;
       ::std::size_t tiles_x = 0, tiles_y = 0, slices = 1;
@@ -236,15 +268,17 @@ namespace gl {
       Rasterizer() = default;
 
       // Points the rasterizer at a w-by-h target. The color pixels are BGRA8,
-      // or RGBA32F when an hdr pointer is supplied. depth_pixels is caller
-      // owned. The bin storage is reused when the new target is not larger.
+      // or RGBA32F when an hdr pointer is supplied, or R32_UINT when a uint
+      // pointer is supplied. depth_pixels is caller owned. The bin storage is
+      // reused when the new target is not larger.
       void
       set_target(::std::size_t w, ::std::size_t h, unsigned char (*color)[4],
-                 float (*hdr)[4], float *depth_pixels) {
+                 float (*hdr)[4], unsigned *uint_color, float *depth_pixels) {
         width = w;
         height = h;
         buffer = color;
         hdr_buffer = hdr;
+        uint_buffer = uint_color;
         depth = depth_pixels;
         tiles_x = (w + bin_tile_size - 1) / bin_tile_size;
         tiles_y = (h + bin_tile_size - 1) / bin_tile_size;
@@ -255,14 +289,44 @@ namespace gl {
           local_bins.resize(bins);
       }
 
-      // Resets the depth pixels before a new frame. The tile bins are
+      // Resets the depth pixels before a new frame. The default 1.0 is the
+      // far plane of the [0, 1] window depth range. The tile bins are
       // cleared by draw() itself.
       void
-      clear_depth(float value = 0.0f) {
+      clear_depth(float value = 1.0f) {
         ::std::size_t const n = width * height;
         parallel_for(n, [this,value](::std::size_t i) {
           depth[i] = value;
         }, 4096);
+      }
+
+      // Validates one draw against the bound target before any work runs.
+      // The output and the format must agree: gl_FragUint output needs
+      // R32_UINT and vice versa. Blending has no integer definition, so an
+      // enabled blend state is rejected on R32_UINT. The depth test and the
+      // depth compare run on the window z in [0, 1] everywhere.
+      template<GraphicsProgram P>
+      void
+      check_draw_target(PipelineState const& state) const {
+        constexpr bool writes_uint =
+          ::gl::shader::fragment_writes_uint<typename P::Fragment>::value;
+        bool const uint_target = uint_buffer != nullptr;
+
+        if (!buffer && !hdr_buffer && !uint_buffer && depth)
+          return;
+
+        if (uint_target && state.blend.enable)
+          throw ::std::runtime_error(
+            "blending is not defined for an R32_UINT target");
+        if (uint_target != writes_uint) {
+          if (uint_target)
+            throw ::std::runtime_error(
+              "an R32_UINT target requires a fragment shader that writes "
+              "gl_FragUint");
+          throw ::std::runtime_error(
+            "a fragment shader that writes gl_FragUint requires an R32_UINT "
+            "target");
+        }
       }
 
       // Dynamic draw. The task shader emits mesh workgroups, and every emitted
@@ -305,41 +369,61 @@ namespace gl {
         draw_impl(p, 0, tasks, state);
       }
 
-      // Compute dispatch. Independent workgroups run on the graphics job pool.
+      // Compute dispatch, the vkCmdDispatch workgroup counts x, y and z.
+      // Independent workgroups run on the graphics job pool. The workgroup
+      // size comes from the shader's gl_LocalSizeX/Y/Z. Local IDs
+      // linearize x first; every global ID is workGroupID * workGroupSize
+      // + localInvocationID. Zero counts are a no-op; an overflowing group
+      // product throws instead of wrapping.
       template<ComputeProgram P>
       void
-      dispatch(P& p, unsigned groups_x, unsigned groups_y = 1, unsigned groups_z = 1) {
+      dispatch(P& p, unsigned x, unsigned y = 1, unsigned z = 1) {
         using Shader = typename P::Shader;
-        constexpr ::std::size_t local = P::local_size;
+        // static: the lambda reads these as constants, so no capture is needed.
+        static constexpr ::std::size_t local_x = P::local_size_x;
+        static constexpr ::std::size_t local_y = P::local_size_y;
+        static constexpr ::std::size_t local_z = P::local_size_z;
+        static constexpr ::std::size_t local = P::local_size;
 
-        if (!groups_x || !groups_y || !groups_z)
+        if (!x || !y || !z)
           return;
 
-        ::std::size_t groups = ::std::size_t(groups_x) * groups_y * groups_z;
+        if (x > ::std::size_t(-1) / y
+            || ::std::size_t(x) * y > ::std::size_t(-1) / z)
+          throw ::std::runtime_error("dispatch group counts overflow");
+
+        ::std::size_t groups = ::std::size_t(x) * y * z;
 
         // Independent groups can fill the pool without queuing every invocation.
         bool serial = groups >= 4 * (job_system().threads() + 1);
-        parallel_for(groups, [&p,groups_x,groups_y,groups_z,local,serial](::std::size_t group) {
+        parallel_for(groups, [&p,x,y,z,serial](::std::size_t group) {
           StageStorage<Shader, local, P::shared_bytes> storage;
           auto stages = storage.stages;
 
-          unsigned gx = unsigned(group % groups_x);
-          unsigned gy = unsigned((group / groups_x) % groups_y);
-          unsigned gz = unsigned(group / (::std::size_t(groups_x) * groups_y));
+          unsigned gx = unsigned(group % x);
+          unsigned gy = unsigned((group / x) % y);
+          unsigned gz = unsigned(group / (::std::size_t(x) * y));
 
           for (::std::size_t j=0; j<local; ++j) {
             Shader *s = stages + j;
 
+            unsigned lx = unsigned(j % local_x);
+            unsigned ly = unsigned((j / local_x) % local_y);
+            unsigned lz = unsigned(j / (local_x * local_y));
+
             s->gl_WorkGroupID = ::gl::vec<3,unsigned>(gx, gy, gz);
-            s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+            s->gl_LocalInvocationID = ::gl::vec<3,unsigned>(lx, ly, lz);
             s->gl_LocalInvocationIndex = unsigned(j);
             s->gl_GlobalInvocationID = ::gl::vec<3,unsigned>(
-              gx * unsigned(local) + unsigned(j), gy, gz);
-            s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(groups_x, groups_y, groups_z);
-            s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(unsigned(local), 1u, 1u);
+              gx * unsigned(local_x) + lx, gy * unsigned(local_y) + ly,
+              gz * unsigned(local_z) + lz);
+            s->gl_NumWorkGroups = ::gl::vec<3,unsigned>(x, y, z);
+            s->gl_WorkGroupSize = ::gl::vec<3,unsigned>(
+              unsigned(local_x), unsigned(local_y), unsigned(local_z));
 
             p.uniform.bind(s);
             p.buffer.bind(s);
+            p.image.bind(s);
 
             if constexpr (P::shared_bytes > 0)
               p.bind_shared(s, storage.shared);
@@ -366,6 +450,7 @@ namespace gl {
       void
       draw_impl(P& p, ::std::size_t triangles_per_task, ::std::size_t task_count,
                 PipelineState const& state) {
+        check_draw_target<P>(state);
         run_tasks(p, task_count);
 
         if (++bin_generation == 0) {
@@ -445,7 +530,11 @@ namespace gl {
 
             for (auto offset : bin.items) {
               auto idx = p.gl_Triangles + offset;
-              draw_triangle(*this, p, idx[0], idx[1], idx[2], x0, x1, y0, y1, state);
+              ::std::size_t provoking = idx[0];
+              if constexpr (P::has_flat_varyings)
+                provoking = p.gl_ProvokingVertex[offset / 3];
+              draw_triangle(*this, p, idx[0], idx[1], idx[2], provoking,
+                            x0, x1, y0, y1, state);
             }
           }
         });
@@ -457,6 +546,7 @@ namespace gl {
       template<GraphicsProgram P>
       void
       draw_fullscreen(P& p, PipelineState const& state = {}) {
+        check_draw_target<P>(state);
         if constexpr (P::dynamic)
           p.reset_task_draws();
         run_tasks(p, p.tasks);
@@ -490,7 +580,10 @@ namespace gl {
 
             for (::std::size_t t=0; t<count; ++t) {
               unsigned const *idx = p.gl_Triangles + tri_base + 3*t;
-              draw_triangle(*this, p, idx[0], idx[1], idx[2],
+              ::std::size_t provoking = idx[0];
+              if constexpr (P::has_flat_varyings)
+                provoking = p.gl_ProvokingVertex[(tri_base + 3*t) / 3];
+              draw_triangle(*this, p, idx[0], idx[1], idx[2], provoking,
                             x0, x1, y0, y1, state);
             }
           }
@@ -512,6 +605,8 @@ namespace gl {
       run_task(P& p, ::std::size_t i) {
         using Task = typename P::Task;
         constexpr ::std::size_t local = P::task_local_size;
+        constexpr ::std::size_t local_x = P::task_local_size_x;
+        constexpr ::std::size_t local_y = P::task_local_size_y;
 
         StageStorage<Task, local, P::task_shared_bytes> storage;
         auto tasks = storage.stages;
@@ -533,7 +628,9 @@ namespace gl {
 
           if constexpr (P::task_group) {
             t->gl_LocalInvocationIndex = unsigned(j);
-            t->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+            t->gl_LocalInvocationID = ::gl::vec<3,unsigned>(
+              unsigned(j % local_x), unsigned((j / local_x) % local_y),
+              unsigned(j / (local_x * local_y)));
           }
 
           if constexpr (P::dynamic)
@@ -559,6 +656,8 @@ namespace gl {
         constexpr ::std::size_t slab = P::slab_vertices;
         constexpr ::std::size_t slab_triangles = P::slab_triangles;
         constexpr ::std::size_t local = P::mesh_local_size;
+        constexpr ::std::size_t local_x = P::mesh_local_size_x;
+        constexpr ::std::size_t local_y = P::mesh_local_size_y;
 
         StageStorage<Mesh, local, P::mesh_shared_bytes> storage;
         auto meshes = storage.stages;
@@ -599,7 +698,9 @@ namespace gl {
 
           if constexpr (P::mesh_group) {
             m->gl_LocalInvocationIndex = unsigned(j);
-            m->gl_LocalInvocationID = ::gl::vec<3,unsigned>(unsigned(j), 0u, 0u);
+            m->gl_LocalInvocationID = ::gl::vec<3,unsigned>(
+              unsigned(j % local_x), unsigned((j / local_x) % local_y),
+              unsigned(j / (local_x * local_y)));
           }
 
           p.uniform.bind(m);
@@ -636,9 +737,13 @@ namespace gl {
         constexpr ::std::size_t clip_capacity = 2 * max_primitives;
         unsigned *triangles = p.gl_Triangles + tri_base + max_primitives * 3;
 
-        auto add_triangle = [&](::std::size_t a, ::std::size_t b, ::std::size_t c) {
+        auto add_triangle = [&](::std::size_t a, ::std::size_t b, ::std::size_t c, ::std::size_t provoking) {
           if (out_triangles >= clip_capacity)
             return;
+
+          if constexpr (P::has_flat_varyings)
+            p.gl_ProvokingVertex[(tri_base + max_primitives * 3) / 3 + out_triangles]
+              = unsigned(provoking);
 
           triangles[3 * out_triangles + 0] = unsigned(a);
           triangles[3 * out_triangles + 1] = unsigned(b);
@@ -669,7 +774,7 @@ namespace gl {
           bool ina = wa > eps, inb = wb > eps, inc = wc > eps;
 
           if (ina && inb && inc) {
-            add_triangle(ia, ib, ic);
+            add_triangle(ia, ib, ic, ia);
             continue;
           }
 
@@ -705,7 +810,7 @@ namespace gl {
           }
 
           for (int f=1; f+1<n; ++f)
-            add_triangle(poly[0], poly[f], poly[f+1]);
+            add_triangle(poly[0], poly[f], poly[f+1], ia);
         }
 
         // Divide by w and map to pixels. The varyings are premultiplied by 1/w
@@ -736,7 +841,7 @@ namespace gl {
     // once per tile that the triangle touches.
     template<GraphicsProgram Prog>
     void
-    draw_triangle(Rasterizer& rasterizer, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2,
+    draw_triangle(Rasterizer& rasterizer, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2, ::std::size_t provoking,
                   ::std::size_t col_begin, ::std::size_t col_end,
                   ::std::size_t row_begin, ::std::size_t row_end,
                   PipelineState const& state) {
@@ -789,9 +894,33 @@ namespace gl {
       bool tl1 = e1x > 0 || (e1x == 0 && e1y > 0);
       bool tl2 = e2x > 0 || (e2x == 0 && e2y > 0);
 
-      // Depth is interpolated 1/w. Its plane steps with the pixels.
-      T dax = e0x * v0.w + e1x * v1.w + e2x * v2.w;
-      T day = e0y * v0.w + e1y * v1.w + e2y * v2.w;
+      T z0 = prog.gl_Position[i0].z;
+      T z1 = prog.gl_Position[i1].z;
+      T z2 = prog.gl_Position[i2].z;
+      T iw0 = v0.w, iw1 = v1.w, iw2 = v2.w;
+
+      T dax = e0x * iw0 + e1x * iw1 + e2x * iw2;
+      T day = e0y * iw0 + e1y * iw1 + e2y * iw2;
+      T zax = e0x * z0 + e1x * z1 + e2x * z2;
+      T zay = e0y * z0 + e1y * z1 + e2y * z2;
+
+      T bias = T(0);
+      if (state.depth_bias) {
+        T m = ::std::max(::std::abs(zax * inv_area), ::std::abs(zay * inv_area));
+        float max_depth = ::std::max({::std::abs(float(z0)),
+                                      ::std::abs(float(z1)),
+                                      ::std::abs(float(z2))});
+        int exponent = -126;
+        if (max_depth >= ::std::numeric_limits<float>::min())
+          exponent = ::std::ilogb(max_depth);
+        float r = ::std::ldexp(1.0f, exponent - 23);
+        bias = T(m * state.depth_bias_slope_factor
+                 + T(r) * state.depth_bias_constant_factor);
+        if (state.depth_bias_clamp > 0.0f)
+          bias = ::std::min(bias, T(state.depth_bias_clamp));
+        else if (state.depth_bias_clamp < 0.0f)
+          bias = ::std::max(bias, T(state.depth_bias_clamp));
+      }
 
       int minx = ::std::max(int(col_begin), ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x})))));
       int miny = ::std::max(int(row_begin), int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
@@ -808,10 +937,15 @@ namespace gl {
       // One fragment call covers a 2-wide by `rows`-tall block of pixels.
       constexpr int rows = lane::width / 2;
 
+      constexpr bool writes_uint =
+        ::gl::shader::fragment_writes_uint<Fragment>::value;
       ::gl::lane::vec<4> color;
+      ::gl::lane::u32 frag_uint;
       ::gl::lane::f coverage;
       ::gl::lane::vec4 frag_coord;
       alignas(32) float covered[lane::width] = {};
+      alignas(32) float zpix[lane::width] = {};
+      alignas(32) float wpix[lane::width] = {};
 
       alignas(Fragment) char buf[sizeof(Fragment)];
       auto f = (Fragment *)buf;
@@ -826,7 +960,8 @@ namespace gl {
                     || r2 + mx2x + T(rows - 1) * mx2y < 0)
           return;
 
-        T rd = r0 * v0.w + r1 * v1.w + r2 * v2.w;
+        T rd = r0 * iw0 + r1 * iw1 + r2 * iw2;
+        T zd = r0 * z0 + r1 * z1 + r2 * z2;
 
         unsigned mask = 0;
 
@@ -837,6 +972,7 @@ namespace gl {
           T w1 = r1 + T(dx) * e1x + T(dy) * e1y;
           T w2 = r2 + T(dx) * e2x + T(dy) * e2y;
           T wd = rd + T(dx) * dax + T(dy) * day;
+          T zsum = zd + T(dx) * zax + T(dy) * zay;
 
           bool inside = (w0 > 0 || (w0 == 0 && tl0))
              && (w1 > 0 || (w1 == 0 && tl1))
@@ -847,18 +983,19 @@ namespace gl {
           covered[l] = 0.0f;
 
           if (inside && x1p <= r.x1 && y1p <= r.y1) {
-            T d = wd * inv_area;
+            T iw = wd * inv_area;
+            T d = zsum * inv_area;
+            if (state.depth_bias)
+              d += bias;
 
-            if (state.depth_test) {
-              float& depth = rasterizer.depth[y1p*rasterizer.width + x1p];
+            zpix[l] = float(d);
+            wpix[l] = float(iw);
 
-              if (d > depth) {
-                if (state.depth_write)
-                  depth = d;
-                mask |= 1u << l;
-                covered[l] = 1.0f;
-              }
-            } else {
+            bool pass = !state.depth_test
+                     || depth_pass(state.depth_compare, float(d),
+                                   rasterizer.depth[y1p*rasterizer.width + x1p]);
+
+            if (pass) {
               if (state.depth_write)
                 rasterizer.depth[y1p*rasterizer.width + x1p] = d;
               mask |= 1u << l;
@@ -891,13 +1028,12 @@ namespace gl {
           f->_ptr_gl_FragColor = &color;
           f->_ptr_gl_CoverageMask = &coverage;
           f->_ptr_gl_FragCoord = &frag_coord;
+          if constexpr (writes_uint)
+            f->_ptr_gl_FragUint = &frag_uint;
           prog.uniform.bind(f);
           bound = true;
         }
 
-        // gl_FragCoord carries the pixel centre with the origin at the lower
-        // left, so uv = gl_FragCoord.xy / size addresses the pixel in a texture
-        // that shares the target row order.
         {
           alignas(32) float fx[lane::width], fy[lane::width];
           alignas(32) float fz[lane::width], fw[lane::width];
@@ -905,8 +1041,8 @@ namespace gl {
           for (int l=0; l<lane::width; ++l) {
             fx[l] = float(x + (l & 1)) + 0.5f;
             fy[l] = float(rasterizer.height - 1 - (y + (l >> 1))) + 0.5f;
-            fz[l] = 0.0f;
-            fw[l] = 1.0f;
+            fz[l] = zpix[l];
+            fw[l] = wpix[l];
           }
 
           frag_coord = ::gl::lane::vec4(::gl::lane::pack(fx),
@@ -915,65 +1051,84 @@ namespace gl {
                                         ::gl::lane::pack(fw));
         }
 
-        auto input = prog.interpolate(P, i0, i1, i2);
+        auto input = prog.interpolate(P, i0, i1, i2, provoking);
         input.bind(f);
         f->main();
 
-        alignas(32) float cr[lane::width], cg[lane::width], cb[lane::width], ca[lane::width];
-        color.x.store(cr);
-        color.y.store(cg);
-        color.z.store(cb);
-        color.w.store(ca);
+        if (!rasterizer.buffer && !rasterizer.hdr_buffer
+            && !rasterizer.uint_buffer)
+          return;
 
-        for (int l=0; l<lane::width; ++l) {
-          if (!(mask >> l & 1))
-            continue;
+        if constexpr (writes_uint) {
+          // check_draw_target rejected a blend state here, so every
+          // covered lane stores its u32 unchanged.
+          alignas(32) unsigned cu[lane::width] = {};
+          frag_uint.store(cu);
+          for (int l=0; l<lane::width; ++l) {
+            if (!(mask >> l & 1))
+              continue;
 
-          int x1p = x + (l & 1), y1p = y + (l >> 1);
-          ::std::size_t index = (rasterizer.height-1-y1p)*rasterizer.width+x1p;
+            int x1p = x + (l & 1), y1p = y + (l >> 1);
+            ::std::size_t index = (rasterizer.height-1-y1p)*rasterizer.width+x1p;
+            rasterizer.uint_buffer[index] = cu[l];
+          }
+        } else {
+          alignas(32) float cr[lane::width], cg[lane::width], cb[lane::width], ca[lane::width];
+          color.x.store(cr);
+          color.y.store(cg);
+          color.z.store(cb);
+          color.w.store(ca);
 
-          if (state.blend.enable) {
-            float src[4] = {cr[l], cg[l], cb[l], ca[l]};
-            float dst[4];
-            float out[4];
+          for (int l=0; l<lane::width; ++l) {
+            if (!(mask >> l & 1))
+              continue;
 
-            if (rasterizer.hdr_buffer) {
-              float const (&rgba)[4] = rasterizer.hdr_buffer[index];
-              for (int k=0; k<4; ++k)
-                dst[k] = rgba[k];
-            } else {
-              unsigned char const (&xrgb)[4] = rasterizer.buffer[index];
-              dst[0] = float(xrgb[2]) / 255.0f;
-              dst[1] = float(xrgb[1]) / 255.0f;
-              dst[2] = float(xrgb[0]) / 255.0f;
-              dst[3] = float(xrgb[3]) / 255.0f;
-            }
+            int x1p = x + (l & 1), y1p = y + (l >> 1);
+            ::std::size_t index = (rasterizer.height-1-y1p)*rasterizer.width+x1p;
 
-            blend_color(state.blend, src, dst, out);
+            if (state.blend.enable) {
+              float src[4] = {cr[l], cg[l], cb[l], ca[l]};
+              float dst[4];
+              float out[4];
 
-            if (rasterizer.hdr_buffer) {
+              if (rasterizer.hdr_buffer) {
+                float const (&rgba)[4] = rasterizer.hdr_buffer[index];
+                for (int k=0; k<4; ++k)
+                  dst[k] = rgba[k];
+              } else {
+                unsigned char const (&xrgb)[4] = rasterizer.buffer[index];
+                dst[0] = float(xrgb[2]) / 255.0f;
+                dst[1] = float(xrgb[1]) / 255.0f;
+                dst[2] = float(xrgb[0]) / 255.0f;
+                dst[3] = float(xrgb[3]) / 255.0f;
+              }
+
+              blend_color(state.blend, src, dst, out);
+
+              if (rasterizer.hdr_buffer) {
+                float (&rgba)[4] = rasterizer.hdr_buffer[index];
+                for (int k=0; k<4; ++k)
+                  rgba[k] = out[k];
+              } else {
+                unsigned char (&xrgb)[4] = rasterizer.buffer[index];
+                xrgb[0] = unorm8(out[2]);
+                xrgb[1] = unorm8(out[1]);
+                xrgb[2] = unorm8(out[0]);
+                xrgb[3] = unorm8(out[3]);
+              }
+            } else if (rasterizer.hdr_buffer) {
               float (&rgba)[4] = rasterizer.hdr_buffer[index];
-              for (int k=0; k<4; ++k)
-                rgba[k] = out[k];
+              rgba[0] = cr[l];
+              rgba[1] = cg[l];
+              rgba[2] = cb[l];
+              rgba[3] = ca[l];
             } else {
               unsigned char (&xrgb)[4] = rasterizer.buffer[index];
-              xrgb[0] = unorm8(out[2]);
-              xrgb[1] = unorm8(out[1]);
-              xrgb[2] = unorm8(out[0]);
-              xrgb[3] = unorm8(out[3]);
+              xrgb[0] = unorm8(cb[l]);
+              xrgb[1] = unorm8(cg[l]);
+              xrgb[2] = unorm8(cr[l]);
+              xrgb[3] = unorm8(ca[l]);
             }
-          } else if (rasterizer.hdr_buffer) {
-            float (&rgba)[4] = rasterizer.hdr_buffer[index];
-            rgba[0] = cr[l];
-            rgba[1] = cg[l];
-            rgba[2] = cb[l];
-            rgba[3] = ca[l];
-          } else {
-            unsigned char (&xrgb)[4] = rasterizer.buffer[index];
-            xrgb[0] = unorm8(cb[l]);
-            xrgb[1] = unorm8(cg[l]);
-            xrgb[2] = unorm8(cr[l]);
-            xrgb[3] = unorm8(ca[l]);
           }
         }
       };

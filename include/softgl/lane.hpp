@@ -69,6 +69,12 @@ struct avx {
   static ireg shr(ireg a, int n) { return ireg{_mm256_srli_epi32(a.v, n)}; }
   static reg f_bits(ireg a) { return reg{_mm256_castsi256_ps(a.v)}; }
   static ireg i_bits(reg a) { return ireg{_mm256_castps_si256(a.v)}; }
+  static void store_i(unsigned *p, ireg a) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(p), a.v);
+  }
+  static ireg load_i(unsigned const *p) {
+    return ireg{_mm256_loadu_si256(reinterpret_cast<__m256i const *>(p))};
+  }
 };
 
 // SSE backend: 4 lanes.
@@ -124,6 +130,12 @@ struct sse {
   static ireg shr(ireg a, int n) { return ireg{_mm_srli_epi32(a.v, n)}; }
   static reg f_bits(ireg a) { return reg{_mm_castsi128_ps(a.v)}; }
   static ireg i_bits(reg a) { return ireg{_mm_castps_si128(a.v)}; }
+  static void store_i(unsigned *p, ireg a) {
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(p), a.v);
+  }
+  static ireg load_i(unsigned const *p) {
+    return ireg{_mm_loadu_si128(reinterpret_cast<__m128i const *>(p))};
+  }
 };
 
 #ifdef GL_LANE_AVX
@@ -323,6 +335,16 @@ struct scalar {
     for (int i=0; i<4; ++i) ::std::memcpy(&r.v[i], &a.v[i], 4);
     return r;
   }
+
+  static void store_i(unsigned *p, ireg a) {
+    for (int i=0; i<4; ++i) p[i] = unsigned(a.v[i]);
+  }
+
+  static ireg load_i(unsigned const *p) {
+    ireg r;
+    for (int i=0; i<4; ++i) r.v[i] = int(p[i]);
+    return r;
+  }
 };
 
 using backend = scalar;
@@ -345,6 +367,30 @@ struct f {
 inline f
 pack(float const (&a)[width]) {
   return f(backend::load(a));
+}
+
+// One unsigned integer per lane, stored to an R32_UINT target unchanged
+// with no float conversion. IDs reach a shader as uniforms or per-lane
+// values from pack_u32; integer varyings are not interpolated.
+struct u32 {
+  backend::ireg v;
+
+  u32(): v(backend::set1_i(0)) {}
+  // The modular conversion keeps every bit of x; set1_i takes int.
+  u32(unsigned x): v(backend::set1_i(int(x))) {}
+  u32(backend::ireg x): v(x) {}
+  unsigned operator[](int i) const {
+    alignas(32) unsigned a[width];
+    store(a);
+    return a[i];
+  }
+  void store(unsigned *p) const { backend::store_i(p, v); }
+};
+
+// Builds one u32 lane from one value per pixel.
+inline u32
+pack_u32(unsigned const (&a)[width]) {
+  return u32(backend::load_i(a));
 }
 
 inline f

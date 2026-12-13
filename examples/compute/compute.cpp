@@ -18,7 +18,7 @@ using uvec4 = ::gl::vec<4,unsigned>;
 
 template<typename T>
 struct ScaleShader {
-  COMPUTE_SHADER(ScaleShader, T, kLocal);
+  COMPUTE_SHADER(ScaleShader, T, kLocal, 1, 1);
 
   UNIFORM(count, unsigned);
   BUFFER(input, float const*);
@@ -64,7 +64,7 @@ struct ScaleShader {
 
 template<typename T>
 struct CoordShader {
-  COMPUTE_SHADER(CoordShader, T, kCoordLocal);
+  COMPUTE_SHADER(CoordShader, T, kCoordLocal, 1, 1);
 
   BUFFER(ids, uvec4*);
 
