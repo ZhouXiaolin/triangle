@@ -1,9 +1,3 @@
-// Offline frame of the reference scene: a Cornell box with a dragon, a bunny
-// and a glass monkey.
-//
-//   vct_bench [asset dir] [frames] [output.ppm] [voxel dim] [gi] [glossy]
-//             [bounce] [shadows] [cache] [box-voxelization]
-
 #include "vct_renderer.hpp"
 
 #include <cstdint>
@@ -32,7 +26,7 @@ write_ppm(char const *path, std::vector<unsigned char> const &buffer,
   std::fclose(file);
 }
 
-} // namespace
+}
 
 int
 main(int argc, char **argv) {

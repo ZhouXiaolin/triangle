@@ -49,7 +49,6 @@ struct ScaleShader {
       ::gl::atomicAdd(sum, s);
     }
 
-    // Read the next invocation before any invocation overwrites shared data.
     float next = tile[(gl_LocalInvocationIndex + 1) % kLocal];
     co_await barrier();
     tile[gl_LocalInvocationIndex] = next;
@@ -81,7 +80,7 @@ struct CoordShader {
   using ScaleProgram = ::gl::ComputeProgram<float, ScaleShader>;
   using CoordProgram = ::gl::ComputeProgram<float, CoordShader>;
 
-} // namespace
+}
 
 int
 main() {

@@ -1,12 +1,5 @@
 #pragma once
 
-// Voxel cone tracing over the softgl pipeline.
-//
-// The volume is built by compute passes: a triangle splat writes one packed
-// key per surface voxel, a second pass injects direct light, and a third pass
-// builds the mip chain. Each pixel queries the nearest triangle and shades
-// the hit with the diffuse cones, shadow cone, reflection and refraction.
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,11 +19,8 @@ namespace vct {
     Renderer(Renderer const&) = delete;
     Renderer& operator=(Renderer const&) = delete;
 
-    // Draws one frame into BGRA8 pixels. dt advances the auto rotation.
     void render(unsigned char (*bgra)[4], float dt);
 
-    // Repeats the last frame while the camera and the passes stay the same.
-    // A still view then costs one copy. Timing runs keep this off.
     void set_cache(bool on);
 
     void orbit(float dx, float dy);
@@ -42,15 +32,12 @@ namespace vct {
     void set_shadows(bool on);
     bool shadows() const;
 
-    // The glass refraction cone.
     void set_bounce(bool on);
     bool bounce() const;
 
-    // Voxel traced diffuse indirect light.
     void set_gi(bool on);
     bool gi() const;
 
-    // Voxel traced glossy reflection on the dragon and the bunny.
     void set_glossy(bool on);
     bool glossy() const;
 
@@ -68,14 +55,14 @@ namespace vct {
 
     struct Stats {
       double frame_ms = 0.0;
-      bool cached = false; // The last render repeated the cached frame.
-      double shade_ms = 0.0;    // Camera rays and lighting.
-      double load_ms = 0.0; // Object files and world space meshes.
+      bool cached = false;
+      double shade_ms = 0.0;
+      double load_ms = 0.0;
       double bvh_ms = 0.0;
       double build_ms = 0.0;
       double voxelize_ms = 0.0;
       double inject_ms = 0.0;
-      double mip_ms = 0.0;  // Mip generation and opacity packing.
+      double mip_ms = 0.0;
     };
 
     Stats stats() const;
@@ -85,4 +72,4 @@ namespace vct {
     ::std::unique_ptr<Impl> impl_;
   };
 
-} // namespace vct
+}

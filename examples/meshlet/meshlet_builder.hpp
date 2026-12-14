@@ -1,22 +1,5 @@
 #pragma once
 
-// Meshlet construction for the meshlet example.
-//
-// A source mesh is split into clusters of at most 64 vertices and 126
-// triangles, using the layout of the Tellusim SDK meshlet sample:
-//
-//   Cluster   12 words: counts, offsets, bounding sphere, normal cone
-//   Vertex    two vec4s: position, normal
-//   Indices   four triangles packed into three words of 8-bit local indices
-//
-// Clusters grow greedily over triangle adjacency, so each cluster covers a
-// contiguous patch of the surface. The bounding sphere and the normal cone
-// let the task shader reject a cluster before the mesh stage runs.
-//
-// The example mesh is a bumpy torus. It is smooth, closed and easy to
-// instance, and its clusters have narrow normal cones, so cone culling has
-// something to do.
-
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -70,8 +53,6 @@ struct ClusterMesh {
   }
 };
 
-// A torus whose ring radius, tube radius and height vary with the angles.
-// Finite differences give the normals, so position and normal always agree.
 inline SourceMesh
 make_torus(std::uint32_t around, std::uint32_t tube) {
   SourceMesh mesh;
@@ -127,7 +108,6 @@ make_torus(std::uint32_t around, std::uint32_t tube) {
 inline ClusterMesh
 build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
                std::uint32_t max_primitives) {
-  // Cluster local indices are stored in one byte.
   assert(max_vertices <= 255);
 
   ClusterMesh out;
@@ -138,8 +118,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
   std::size_t const num_verts = mesh.positions.size();
   std::uint32_t const none = ::std::numeric_limits<std::uint32_t>::max();
 
-  // Triangle adjacency over shared edges. An edge stores the first triangle
-  // and its edge slot; the second triangle links both sides.
   std::vector<std::array<std::uint32_t, 3>> adjacent(num_tris);
   for (auto& a : adjacent)
     a = {none, none, none};
@@ -203,8 +181,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
         if (stamp[mesh.indices[t * 3 + k]] != generation)
           ++added;
 
-      // A candidate that does not fit now cannot fit later, because only
-      // more vertices can be added.
       if (verts.size() + added > max_vertices)
         continue;
 
@@ -238,7 +214,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
       out.vertices.push_back(cv);
     }
 
-    // Four triangles fill three words, twelve bytes of local indices.
     for (std::size_t g = 0; g < prims.size(); g += 4) {
       std::uint32_t word[3] = {0, 0, 0};
       for (std::uint32_t k = 0; k < 4; ++k) {
@@ -256,7 +231,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
       out.indices.push_back(word[2]);
     }
 
-    // Bounding sphere.
     ::gl::vec3 lo = mesh.positions[verts[0]];
     ::gl::vec3 hi = lo;
     for (std::uint32_t v : verts) {
@@ -269,9 +243,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
       radius = ::std::max(radius, ::gl::length(mesh.positions[v] - center));
     cluster.bound_sphere = ::gl::vec4(center, radius + 1.0e-4f);
 
-    // Normal cone. The axis is the area weighted face normal sum. A cluster
-    // whose normals spread past 80 degrees would cull too eagerly near the
-    // silhouette, so its bound disables the test.
     ::gl::vec3 axis(0.0f);
     for (std::uint32_t t : prims) {
       ::gl::vec3 a = mesh.positions[mesh.indices[t * 3 + 0]];
@@ -297,9 +268,6 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
       axis = ::gl::vec3(0.0f);
     }
 
-    // Cull when the axis points away by more than 90 degrees plus the cone
-    // angle: every normal in the cone then faces away. The shader compares
-    // dot(view, axis) against this bound.
     float bound = -2.0f;
     if (min_cos > 0.1736482f)
       bound = -::std::sqrt(::std::max(0.0f, 1.0f - min_cos * min_cos));
@@ -311,4 +279,4 @@ build_clusters(SourceMesh const& mesh, std::uint32_t max_vertices,
   return out;
 }
 
-} // namespace meshlet
+}

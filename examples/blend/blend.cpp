@@ -58,7 +58,7 @@ struct FlatFragment {
 
 using Program = ::gl::RenderProgram<float, FullscreenTask, FullscreenMesh, FlatFragment>;
 
-} // namespace
+}
 
 int
 main() {
@@ -113,8 +113,6 @@ main() {
     unsigned(pixels[2]), unsigned(pixels[3])
   };
 
-  // Min and Max ignore the blend factors. A factor of Zero would erase the
-  // result if the implementation applied the factors first.
   ::std::memset(pixels, 0, sizeof(pixels));
 
   commands.reset();

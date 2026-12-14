@@ -16,7 +16,6 @@ public:
   Renderer& operator=(Renderer const&) = delete;
 
   void render(unsigned char (*bgra)[4], float dt);
-  // Update only the irradiance field. Useful for offscreen warmup.
   void update_probes();
   void reset_probes();
   void orbit(float dx, float dy);
@@ -64,4 +63,4 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ddgi
+}

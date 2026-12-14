@@ -1,12 +1,5 @@
 #pragma once
 
-// Scene loading shared by the VCT and DDGI examples.
-//
-// The reference scene keeps its models in object files and applies a transform
-// and a material to each one. This loader splits an object file at its `o` and
-// `g` lines, bakes the transform into world space, and appends the triangles to
-// one mesh per material.
-
 #include "../cornell_box/obj.hpp"
 #include "materials.hpp"
 
@@ -21,30 +14,26 @@
 
 namespace vct {
 
-// One corner of a triangle: an index into the vertex and normal arrays.
 struct Corner {
   unsigned vertex = 0;
   unsigned normal = 0;
 };
 
-// An object file split by object or group. Faces keep global indices.
 struct ObjParts {
   std::vector<::gl::vec3> position;
   std::vector<::gl::vec3> normal;
   std::vector<std::vector<Corner>> parts;
 };
 
-// An object, its transform and its material.
 struct Placement {
   char const *file = "";
-  int part = -1; // -1 selects the only part of a single object file.
+  int part = -1;
   unsigned material = WALL;
   ::gl::vec3 position = ::gl::vec3(0.0f);
   ::gl::vec3 rotation = ::gl::vec3(0.0f);
   ::gl::vec3 scale = ::gl::vec3(1.0f);
 };
 
-// Shared by the VCT and DDGI examples. The boxes in cornell.obj are omitted.
 inline Placement const REFERENCE_PLACEMENTS[] = {
   { "cornell.obj", 0, RED_WALL,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
   { "cornell.obj", 1, WALL,       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.995f, 0.995f, 0.995f } },
@@ -92,8 +81,6 @@ parse_float(char const *&p) {
   return v;
 }
 
-// Reads an object file. A new part starts at each `o` or `g` line that follows
-// geometry, so a file with one object has exactly one part.
 inline bool
 load_parts(std::string const &path, ObjParts &out) {
   std::ifstream in(path);
@@ -153,7 +140,6 @@ load_parts(std::string const &path, ObjParts &out) {
           }
         }
 
-        // A negative index counts back from the vertices already read.
         if (vertex > 0)
           c.vertex = unsigned(vertex - 1);
         else if (vertex < 0 && ::std::size_t(-vertex) <= out.position.size())
@@ -177,7 +163,6 @@ load_parts(std::string const &path, ObjParts &out) {
       if (count < 3)
         continue;
 
-      // Fan triangulation. A corner without a normal uses slot zero.
       for (unsigned k = 1; k + 1 < count; ++k) {
         out.parts.back().push_back(triangle[0]);
         out.parts.back().push_back(triangle[k]);
@@ -200,7 +185,6 @@ translation(::gl::vec3 p) {
 
 inline ::gl::mat4
 rotation_matrix(::gl::vec3 r) {
-  // Matches glm::quat(glm::vec3): X, then Y, then Z.
   ::gl::mat4 m(1.0f);
   m = ::gl::rotate(m, r.z, ::gl::vec3(0.0f, 0.0f, 1.0f));
   m = ::gl::rotate(m, r.y, ::gl::vec3(0.0f, 1.0f, 0.0f));
@@ -217,10 +201,8 @@ scaling(::gl::vec3 s) {
   return m;
 }
 
-} // namespace scene
+}
 
-// Appends every placement to the mesh of its material. The meshes must be
-// empty or already hold triangles of other placements of the same material.
 inline bool
 load_scene(std::string const &dir, Placement const *placements,
            std::size_t count, cbox::Mesh (&meshes)[MATERIAL_COUNT]) {
@@ -300,4 +282,4 @@ load_scene(std::string const &dir, Placement const *placements,
   return true;
 }
 
-} // namespace vct
+}

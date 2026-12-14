@@ -1,9 +1,5 @@
 #pragma once
 
-// Directional irradiance and distance moments, following Ray-Traced
-// Irradiance Fields (JCGT 2019): https://jcgt.org/published/0008/02/01/
-// Each octahedral map wraps its bilinear taps across the folded edges.
-
 #include <softgl/math.hpp>
 #include <algorithm>
 #include <array>
@@ -107,7 +103,6 @@ struct ProbeGrid {
   }
 
   vec3 sample(Probe const* probes, vec3 p, vec3 n, vec3 view) const {
-    // Bias only the visibility query. The normal selects the irradiance lobe.
     vec3 biased = p + (n * 0.18f + view * 0.06f) * spacing;
     vec3 grid = (biased - lo) / spacing;
     int base[3];
@@ -126,8 +121,6 @@ struct ProbeGrid {
                  * dim + unsigned(base[0]) + x;
       if (!probes[i].active)
         continue;
-      // The same position as position(i), without the modulo and division
-      // chain. base[a] plus the corner bit is the voxel index component.
       vec3 probe_position =
         lo + vec3(float(base[0] + x), float(base[1] + y),
                   float(base[2] + z)) * spacing;
@@ -140,7 +133,6 @@ struct ProbeGrid {
       float distance = ::gl::length(from_probe);
       if (distance > 1e-6f)
         weight *= visibility(probes[i].distance.sample(from_probe), distance);
-      // Crush small visibility weights before normalization to reject leaks.
       if (weight < 0.2f)
         weight *= weight * weight / 0.04f;
       weight *= (x ? alpha[0] : 1.0f - alpha[0])
@@ -160,4 +152,4 @@ inline vec3 fibonacci_direction(unsigned i, unsigned count) {
   return vec3(radius * std::cos(phi), radius * std::sin(phi), z);
 }
 
-} // namespace ddgi
+}

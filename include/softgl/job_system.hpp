@@ -1,32 +1,6 @@
 #ifndef SOFTGL_JOB_SYSTEM_HPP
 #define SOFTGL_JOB_SYSTEM_HPP
 
-// Persistent work-stealing scheduler.
-//
-// Every worker owns a deque. A worker runs its own work first and steals from
-// other workers when its deque is empty. The calling thread also helps. Two
-// task shapes use the same pool:
-//
-//   parallel_for()  independent index ranges
-//   Task            one callable with an opaque argument
-//
-// Contracts:
-//   - Task::run must not throw: an exception escaping a worker calls
-//     std::terminate, like std::thread. parallel_for wraps f and delivers
-//     its exceptions to the waiting caller.
-//   - parallel_for records the first exception, lets every published helper
-//     exit, then rethrows. A throwing helper abandons its current chunk, so
-//     work may be only partially done.
-//   - submit publishes nothing when it throws; the queued count rolls back.
-//   - ~JobSystem drains queued work. Submitting during destruction is not
-//     supported.
-//   - Wake: submit raises queued_ before publishing and notifies after;
-//     workers sleep on queued_.wait(0), which rechecks before blocking, so
-//     no notification is lost. The destructor's sentinel is a count no pop
-//     consumes; the idle path checks stop_ before spinning.
-//   - record_error locks a mutex on failing paths only. If that lock fails,
-//     the pool is not supported and may terminate.
-
 #include "detail/work_stealing_dequeue.hpp"
 
 #include <algorithm>
@@ -65,7 +39,6 @@ public:
     : stop_(false), queued_(0) {
     if (threads == 0) {
       threads = ::std::thread::hardware_concurrency();
-      // The calling thread helps too, so leave one core for it.
       if (threads > 1)
         --threads;
     }
@@ -90,8 +63,6 @@ public:
 
   ~JobSystem() {
     stop_.store(true, ::std::memory_order_release);
-    // Sentinel: wakes workers that have not blocked yet at wait(0)'s entry
-    // check; notify_all covers the blocked ones. No pop consumes it.
     queued_.fetch_add(1, ::std::memory_order_relaxed);
     queued_.notify_all();
 
@@ -128,8 +99,6 @@ public:
 
     ForData<F> data {f, count, chunk, helpers};
 
-    // `submitted` counts helpers that were published. A failing submit
-    // publishes nothing, so the unpublished remainder is subtracted once.
     ::std::size_t submitted = 0;
     try {
       for (::std::size_t i=0; i<helpers; ++i) {
@@ -142,22 +111,16 @@ public:
       data.record_error();
     }
 
-    // The caller's share: record a throw instead of unwinding past helpers
-    // that may still reference `data`.
     try {
       data.run();
     } catch (...) {
       data.record_error();
     }
 
-    // Every published helper decrements remaining exactly once, and
-    // finish() is its last access to `data`.
     wait_until([&data] {
       return data.remaining.load(::std::memory_order_acquire) == 0;
     });
 
-    // The acq_rel finishes pair with these acquire loads, so every
-    // record_error() that preceded a finish() is visible here.
     if (data.error)
       ::std::rethrow_exception(data.error);
   }
@@ -167,7 +130,6 @@ public:
     if (!task.run)
       return;
 
-    // The count lands before the task becomes visible.
     queued_.fetch_add(1, ::std::memory_order_relaxed);
 
     try {
@@ -182,12 +144,10 @@ public:
       if (!pushed)
         spill_.push(task);
     } catch (...) {
-      // Nothing was published: roll the count back.
       queued_.fetch_sub(1, ::std::memory_order_relaxed);
       throw;
     }
 
-    // The task is visible; wake a worker.
     queued_.notify_one();
   }
 
@@ -213,8 +173,6 @@ public:
   }
 
 private:
-  // A worker deque is fixed size. A rare full deque pushes here instead of
-  // overwriting a task.
   struct Spill {
     ::std::mutex mutex;
     ::std::vector<Task> tasks;
@@ -256,7 +214,6 @@ private:
     ::std::size_t const chunk;
     ::std::atomic<::std::size_t> next {0};
     ::std::atomic<::std::size_t> remaining;
-    // First exception wins. Only failing paths touch these.
     ::std::mutex error_mutex;
     ::std::exception_ptr error;
 
@@ -277,8 +234,6 @@ private:
 
     void
     record_error() noexcept {
-      // Fail fast: throwing from here could unwind past helpers that still
-      // reference the ForData.
       ::std::lock_guard lock(error_mutex);
       if (!error)
         error = ::std::current_exception();
@@ -295,10 +250,8 @@ private:
       try {
         self.run();
       } catch (...) {
-        // Record and keep going: remaining must still reach zero.
         self.record_error();
       }
-      // finish() is the last access to the ForData.
       self.finish();
     }
   };
@@ -404,13 +357,9 @@ private:
         continue;
       }
 
-      // Idle path: check stop_ before spinning, so the destructor's
-      // sentinel cannot trap a worker in a ready spin.
       if (stop_.load(::std::memory_order_acquire))
         return;
 
-      // Spin briefly. Consecutive stages usually submit work again before
-      // the worker pays an atomic wait.
       bool ready = false;
       for (int spin=0; spin<2000; ++spin) {
         if (queued_.load(::std::memory_order_acquire) > 0) {
@@ -422,20 +371,15 @@ private:
       if (ready)
         continue;
 
-      // Sleep until work is published or the pool stops; wait(0) rechecks
-      // the value before blocking.
       queued_.wait(0);
     }
   }
 
   ::std::vector<::std::unique_ptr<Worker>> workers_;
   ::std::unique_ptr<Worker> submit_;
-  // Multiple callers can build or dispatch on the same pool.
   ::std::mutex submit_mutex_;
   Spill spill_;
   ::std::atomic<bool> stop_;
-  // Work count and sleep word. Raised before publish, lowered on pop;
-  // the destructor's sentinel is never consumed.
   ::std::atomic<::std::size_t> queued_;
 };
 
@@ -447,4 +391,4 @@ job_system() {
 
 }
 
-#endif // SOFTGL_JOB_SYSTEM_HPP
+#endif

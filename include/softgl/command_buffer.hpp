@@ -1,34 +1,5 @@
 #pragma once
 
-// Command recording and synchronous submission.
-//
-// gl::CommandBuffer records render passes, pipeline binds, descriptor
-// binds, push constants, draws and compute dispatches as typed command
-// nodes on a stable block arena. Each node embeds its own function
-// object; the nodes form an intrusive singly linked list that submit
-// walks in recording order and never destroys. Binding commands rebuild
-// the program state in order: bind_pipeline clears the program's binding
-// tables and points the uniform slots at its uniform table,
-// bind_descriptor_set copies the recorded binding addresses into those
-// tables, and push_constants writes the recorded value addresses into
-// the uniform slots. A draw or dispatch only runs the rasterizer
-// against the state the earlier commands built. Push values and
-// descriptor binding addresses are snapshotted at recording time. The
-// bound pipeline object, the indirect record array, the dispatch record,
-// the attachment pixels, the bound buffer pointees and the bound image
-// objects are caller owned and must remain alive through Queue::submit.
-// The same pipeline must not be submitted
-// by concurrent submits: Queue::submit is synchronous and takes no
-// locks, so callers serialize access themselves. gl::Queue::submit runs
-// the recorded commands synchronously, in order, against
-// detail::Rasterizer. The command buffer stays reusable after a submit;
-// call reset to discard the recording. Record-time validation rejects a
-// bad command before it is linked, and a throwing function object
-// constructor never links a node. After any exception raised while
-// recording or submitting, reset restores a clean state; a submit that
-// throws leaves the recording intact, and submitting again replays
-// every command from the start.
-
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -46,13 +17,7 @@
 #include "shader.hpp"
 
 namespace gl {
-  // Attachment pixel formats live in image.hpp, shared with the compute
-  // image formats: BGRA8_UNORM stores one unsigned byte per channel,
-  // RGBA32_SFLOAT stores four floats per pixel and R32_UINT stores one
-  // unsigned int.
 
-  // A non-owning color attachment. The command buffer copies the view by
-  // value at recording and never allocates or frees the pixels.
   struct ImageView {
     ::std::size_t width = 0;
     ::std::size_t height = 0;
@@ -79,7 +44,6 @@ namespace gl {
       return view;
     }
 
-    // One caller-owned uint32 per pixel, in row order.
     static ImageView r32uint(::std::size_t width, ::std::size_t height,
                              unsigned *pixels) {
       ImageView view;
@@ -95,7 +59,6 @@ namespace gl {
     }
   };
 
-  // A non-owning depth attachment.
   struct DepthView {
     ::std::size_t width = 0;
     ::std::size_t height = 0;
@@ -106,7 +69,6 @@ namespace gl {
     }
   };
 
-  // Load leaves the attachment untouched. Clear writes the clear value.
   enum class LoadOp {
     Load,
     Clear
@@ -114,12 +76,7 @@ namespace gl {
 
   struct ClearValue {
     float color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    // The standard depth clear value: 1.0 is the far plane, so a Less
-    // test passes every fragment until geometry writes a nearer z.
     float depth = 1.0f;
-    // The color clear value of an R32_UINT target: one u32 per pixel.
-    // color[4] is ignored for that format. r32uint builds the integer
-    // clear value; the float helpers keep their meaning.
     unsigned color_u32 = 0;
 
     static ClearValue r32uint(unsigned value) {
@@ -130,9 +87,6 @@ namespace gl {
   };
 
   namespace detail {
-    // One typed snapshot of a pushed value. The wrapper keeps an array
-    // value as a real object inside the command node, so its address
-    // never decays and stays valid until the command buffer is reset.
     template<typename V>
     struct PushSnapshot {
       V value;
@@ -141,8 +95,6 @@ namespace gl {
 
   class CommandBuffer {
   public:
-    // The command buffer owns its command storage. It cannot be copied
-    // or moved: recorded commands point into this buffer.
     CommandBuffer() = default;
     CommandBuffer(CommandBuffer const&) = delete;
     CommandBuffer(CommandBuffer&&) = delete;
@@ -150,61 +102,34 @@ namespace gl {
     CommandBuffer& operator=(CommandBuffer&&) = delete;
     ~CommandBuffer();
 
-    // Discards every recorded command and the current binding state.
     void reset();
 
-    // Opens a render pass. Recording cannot nest passes, the color
-    // attachment must be valid, clearing depth requires a depth
-    // attachment, and a valid depth attachment must match the color
-    // dimensions.
     void begin_rendering(ImageView color, DepthView depth = {},
                          LoadOp color_load = LoadOp::Load,
                          LoadOp depth_load = LoadOp::Load,
                          ClearValue clear = {});
 
-    // Closes the open render pass.
     void end_rendering();
 
-    // Binds a graphics or compute pipeline. The pipeline object is caller
-    // owned and must remain alive through submit. Binding clears the
-    // current descriptor set and scopes out earlier push constants.
     template<typename P>
     void bind_pipeline(GraphicsPipeline<P> const& pipeline);
 
     template<typename P>
     void bind_pipeline(ComputePipeline<P> const& pipeline);
 
-    // Snapshots the binding addresses of one descriptor set. The snapshot
-    // keeps the addresses, not the pointee contents, and later descriptor
-    // set updates do not change it. The set must match the bound pipeline.
     template<typename P>
     void bind_descriptor_set(DescriptorSet<P> const& set);
 
-    // Copies value into the command node. The name and the exact C++ type
-    // are validated against the bound program's uniform block at record
-    // time. Later changes to value are not visible.
     template<typename V>
     void push_constants(char const *name, V const& value);
 
-    // Records one draw inside an open render pass. draw() needs an
-    // emitting task shader, draw(triangles_per_task) needs a fixed task
-    // mask. draw_indirect keeps the caller's record array; it must remain
-    // alive through submit. records must be non-null when count is
-    // positive; count may be zero.
     void draw();
     void draw(::std::size_t triangles_per_task);
     void draw_fullscreen();
     void draw_indirect(MeshTasksIndirect const *records, ::std::size_t count);
 
-    // Records one compute dispatch outside every render pass, the
-    // vkCmdDispatch workgroup counts x, y and z. A zero count is a no-op.
     void dispatch(unsigned x, unsigned y = 1, unsigned z = 1);
 
-    // Records one indirect compute dispatch outside every render pass, the
-    // vkCmdDispatchIndirect record. The record is caller owned: submit
-    // reads its current values, so a compute command earlier in the same
-    // recording can write them. The record must remain alive through submit
-    // and must not be null.
     void dispatch_indirect(DispatchIndirect const *record);
 
   private:
@@ -215,26 +140,18 @@ namespace gl {
       Indirect
     };
 
-    // One node of the intrusive command list. run and destroy are set per
-    // node type at enqueue. destroy only destructs the captured values;
-    // it never touches a captured pointer.
     struct CommandBase {
       CommandBase* next = nullptr;
       void (*run)(CommandBase*, CommandBuffer&) = nullptr;
       void (*destroy)(CommandBase*) noexcept = nullptr;
     };
 
-    // A command node embeds its function object. The node lives in the
-    // block arena, so the captured values keep a stable address until
-    // reset.
     template<typename F>
     struct Command : CommandBase {
       F fn;
       explicit Command(F f) : fn(::std::move(f)) {}
     };
 
-    // One raw storage block of the arena. Blocks are aligned to 64 bytes
-    // and never move; arena growth only appends new blocks.
     struct Block {
       ::std::byte* storage = nullptr;
       ::std::size_t capacity = 0;
@@ -253,7 +170,6 @@ namespace gl {
 
     static constexpr ::std::size_t kBlockBytes = 16 * 1024;
 
-    // Execution function pointers, one per bound program type.
     using DrawExecute = void (*)(CommandBuffer&, void const*, DrawKind,
                                  ::std::size_t, MeshTasksIndirect const*,
                                  ::std::size_t, PipelineState const&);
@@ -265,7 +181,6 @@ namespace gl {
                                                 ::std::type_info const&,
                                                 ::std::size_t);
 
-    // Recording state.
     void const *pipeline_ = nullptr;
     ::std::type_info const *pipeline_type_ = nullptr;
     bool pipeline_compute_ = false;
@@ -277,26 +192,15 @@ namespace gl {
     ValidatePushIndex validate_push_index_ = nullptr;
     ::std::size_t uniform_count_ = 0;
     ::std::size_t total_fields_ = 0;
-    // One flag per reflected field, in binding order: the uniforms first,
-    // then the attributes or buffers. pushed_ mirrors the uniform flags
-    // of the current push scope.
     ::std::vector<unsigned char> bound_;
     ::std::vector<unsigned char> pushed_;
     bool recording_rendering_ = false;
 
-    // Execution state.
     bool active_ = false;
     detail::Rasterizer rasterizer_;
-    // The bound program's uniform slot table. bind_pipeline points it at
-    // the program's uniform table; push commands write value addresses
-    // into it at execution.
     void **uniform_slots_ = nullptr;
-    // One entry per uniform field: the address of the last pushed value,
-    // or null. bind_descriptor_set applies these over the descriptor
-    // slots. bind_pipeline zeroes them.
     ::std::vector<void*> push_overrides_;
 
-    // Command storage.
     ::std::vector<::std::unique_ptr<Block>> blocks_;
     ::std::size_t block_index_ = 0;
     CommandBase* head_ = nullptr;
@@ -356,10 +260,6 @@ namespace gl {
     void require_compute_pipeline() const;
   };
 
-  // Runs the recorded commands synchronously, in order. submit leaves the
-  // command buffer reusable: the recording stays intact until reset. The
-  // same pipeline must not be submitted by concurrent submits; submit is
-  // synchronous and takes no locks.
   class Queue {
   public:
     void submit(CommandBuffer &commands) {
@@ -371,9 +271,6 @@ namespace gl {
     reset();
   }
 
-  // Links one typed command node at the end of the list. The function
-  // object is constructed first; a throwing constructor leaves the chain
-  // and the storage cursor untouched.
   template<typename F>
   inline void
   CommandBuffer::enqueue(F fn) {
@@ -394,7 +291,6 @@ namespace gl {
         break;
     }
     if (index == blocks_.size()) {
-      // One command larger than a block gets a block of its own.
       ::std::size_t capacity = kBlockBytes;
       if (size > capacity)
         capacity = (size + 63) / 64 * 64;
@@ -426,8 +322,6 @@ namespace gl {
   template<typename F>
   inline void
   CommandBuffer::destroy_command(CommandBase* base) noexcept {
-    // Only the captured values die here. No captured pointer is touched,
-    // so a pipeline the caller already released is safe.
     static_cast<Command<F>*>(base)->~Command<F>();
   }
 
@@ -555,8 +449,6 @@ namespace gl {
         pixels[i][3] = c[3];
       }, 4096);
     } else if (color.format == ImageFormat::R32_UINT) {
-      // One u32 per pixel. color_u32 is the only clear input of the
-      // format; there is no float conversion on this path.
       unsigned value = clear.color_u32;
       unsigned *pixels = static_cast<unsigned *>(color.pixels);
 
@@ -564,7 +456,6 @@ namespace gl {
         pixels[i] = value;
       }, 4096);
     } else {
-      // BGRA8 stores the channels in blue, green, red, alpha order.
       unsigned char b = unorm8(c[2]);
       unsigned char g = unorm8(c[1]);
       unsigned char r = unorm8(c[0]);
@@ -603,10 +494,6 @@ namespace gl {
     ::std::size_t const tasks = P::task_attribute_binding_type::field_count;
     ::std::size_t const meshes = P::mesh_attribute_binding_type::field_count;
 
-    // Execution: clear every binding table of this program, point the
-    // uniform slots at its uniform table, and clear the push overrides.
-    // The program member is mutable, so execution may update the binding
-    // tables through this const pointer. A const pipeline is allowed.
     GraphicsPipeline<P> const* bound = &pipeline;
     enqueue([bound](CommandBuffer& cb) {
       auto& program = bound->program_;
@@ -617,7 +504,6 @@ namespace gl {
       cb.push_overrides_.assign(P::uniform_binding_type::field_count, nullptr);
     });
 
-    // The recording state is committed only after the command is linked.
     bound_.assign(uniforms + tasks + meshes, 0);
     pushed_.assign(uniforms, 0);
     pipeline_ = &pipeline;
@@ -687,9 +573,6 @@ namespace gl {
         throw ::std::runtime_error("a render descriptor set requires a graphics pipeline");
     }
 
-    // The lambda holds a copy of the whole descriptor set: the recorded
-    // binding addresses only, no reference to the caller's set. The typed
-    // pipeline pointer follows from the validated pipeline_ type.
     if constexpr (detail::ComputeProgram<P>) {
       auto const* bound = static_cast<ComputePipeline<P> const*>(pipeline_);
       enqueue([bound, set](CommandBuffer& cb) {
@@ -702,7 +585,6 @@ namespace gl {
         for (::std::size_t i = 0; i < P::image_binding_type::field_count; ++i)
           program.image.data.ptr[i] = set.image_.data.ptr[i];
 
-        // Push overrides win over the descriptor uniform slots.
         for (::std::size_t i = 0; i < P::uniform_binding_type::field_count; ++i)
           if (cb.push_overrides_[i] != nullptr)
             program.uniform.data.ptr[i] = cb.push_overrides_[i];
@@ -725,8 +607,6 @@ namespace gl {
       });
     }
 
-    // Recording state: a non-null descriptor slot marks its field bound;
-    // pushed uniforms stay bound. Committed after the command is linked.
     ::std::size_t offset = 0;
     if constexpr (detail::ComputeProgram<P>) {
       for (::std::size_t i = 0; i < P::uniform_binding_type::field_count; ++i, ++offset)
@@ -762,19 +642,10 @@ namespace gl {
     static_assert(::std::alignment_of_v<Value> <= 64,
                   "push constant alignment exceeds the command storage");
 
-    // Record-time validation: the name, the exact C++ type and the byte
-    // size are checked against the bound program's uniform block. The
-    // field index is the only reflection result kept; execution never
-    // reflects over names again.
     ::std::size_t const index =
       validate_push_index_(pipeline_, name, typeid(Value), sizeof(Value));
 
     if constexpr (::std::is_array_v<Value>) {
-      // A plain capture would decay an array to a pointer. The snapshot
-      // wrapper keeps the value as a real object inside the command node,
-      // so &stored.value is the address of contiguous copied bytes and
-      // stays valid until reset. The wrapper's implicit copy copies the
-      // array element by element.
       static_assert(sizeof(detail::PushSnapshot<Value>) == sizeof(Value),
                     "push snapshot must match the value size");
       ::std::array<::std::byte, sizeof(Value)> raw;
@@ -785,7 +656,6 @@ namespace gl {
         cb.push_overrides_[index] = &stored.value;
       });
     } else {
-      // Direct init-capture: stored is a non-const member of the node.
       enqueue([stored = Value(value), index](CommandBuffer& cb) mutable {
         cb.uniform_slots_[index] = &stored;
         cb.push_overrides_[index] = &stored;
@@ -880,8 +750,6 @@ namespace gl {
     enqueue([execute, pipeline, record](CommandBuffer& cb) {
       if (cb.active_)
         throw ::std::runtime_error("dispatch inside a rendering pass");
-      // The record is read here, not at record time: an earlier compute
-      // command of the same submission may have written it.
       execute(cb, pipeline, record);
     });
   }
@@ -915,9 +783,6 @@ namespace gl {
 
     active_ = false;
 
-    // The command list is never destroyed here. A throw mid-way leaves
-    // the recording intact; submitting again replays every command from
-    // the start.
     for (CommandBase* node = head_; node != nullptr; node = node->next)
       node->run(node, *this);
   }
@@ -933,8 +798,6 @@ namespace gl {
                   "CommandBuffer draw requires a graphics program");
 
     auto const* bound = static_cast<GraphicsPipeline<P> const*>(pipeline);
-    // program_ is mutable, so a const pipeline still yields a mutable
-    // program reference.
     auto& program = bound->program_;
 
     switch (kind) {
@@ -982,8 +845,6 @@ namespace gl {
     auto const* bound = static_cast<ComputePipeline<P> const*>(pipeline);
     auto& program = bound->program_;
 
-    // vkCmdDispatchIndirect reads the record at execution, not at record
-    // time: an earlier compute command may have written it.
     cb.rasterizer_.dispatch(program, record->x, record->y, record->z);
   }
 

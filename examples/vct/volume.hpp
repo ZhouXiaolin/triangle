@@ -1,15 +1,5 @@
 #pragma once
 
-// Storage for the voxel volume.
-//
-// The volume owns two arrays. `keys` is the voxelization scratch: one packed
-// key per voxel, written with atomicMax. It is dead after injection.
-// `radiance` holds the premultiplied radiance and opacity, followed by the mip
-// chain. It uses RGBA8, the format of the reference volume. Injection clamps
-// every channel to [0, 1], so the light is calibrated to that range. The
-// Texture3D view points into `radiance`, so it stays valid until the next
-// reset.
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -24,14 +14,14 @@ struct Volume {
   unsigned dim = 0;
   ::gl::vec3 lo = ::gl::vec3(0.0f);
   ::gl::vec3 hi = ::gl::vec3(0.0f);
-  ::gl::vec3 voxel_scale = ::gl::vec3(0.0f); // dim / (hi - lo)
-  ::gl::vec3 inv_size = ::gl::vec3(0.0f);    // 1 / (hi - lo)
-  float cell = 0.0f;                         // world size of the largest voxel
+  ::gl::vec3 voxel_scale = ::gl::vec3(0.0f);
+  ::gl::vec3 inv_size = ::gl::vec3(0.0f);
+  float cell = 0.0f;
   int levels = 0;
 
   ::std::vector<std::uint32_t> keys;
-  ::std::vector<unsigned char> radiance; // premultiplied RGBA8
-  ::std::vector<std::size_t> offset;     // first byte of each level
+  ::std::vector<unsigned char> radiance;
+  ::std::vector<std::size_t> offset;
   ::gl::Texture3D texture;
 
   ::std::size_t voxel_count() const { return ::std::size_t(dim) * dim * dim; }
@@ -76,4 +66,4 @@ struct Volume {
   unsigned char *level(int l) { return radiance.data() + offset[::std::size_t(l)]; }
 };
 
-} // namespace vct
+}

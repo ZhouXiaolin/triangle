@@ -51,7 +51,6 @@ main(int argc, char **argv) {
     for (int y = 0; y < height; ++y)
       for (int x = 0; x < width; ++x) {
         unsigned char const *p = &buffer[(::std::size_t(y) * width + x) * 4];
-        // BGRA in memory: byte 0 is blue.
         unsigned char rgb[3] = { p[2], p[1], p[0] };
         ::std::fwrite(rgb, 1, 3, f);
       }

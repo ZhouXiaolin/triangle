@@ -1,12 +1,5 @@
 #pragma once
 
-// Meshlet scene: clusters, task and mesh stages, and the software pipeline.
-//
-// Renderer builds a bumpy torus, splits it into 64x126 clusters, and draws a
-// grid of instances. The task stage rejects clusters with a normal cone and
-// the camera frustum. The mesh stage expands each surviving cluster into a
-// triangle list and writes one varying set per vertex.
-
 #include <cstddef>
 #include <memory>
 
@@ -20,21 +13,15 @@ public:
   Renderer(Renderer const&) = delete;
   Renderer& operator=(Renderer const&) = delete;
 
-  // Draws one frame into BGRA8 pixels. dt advances the animation.
   void render(unsigned char (*bgra)[4], float dt);
 
-  // Orbits the camera. dx and dy are mouse deltas in pixels.
   void orbit(float dx, float dy);
 
-  // Moves the camera toward (positive) or away from the scene.
   void zoom(float amount);
 
-  // flags: bit 0 cone culling, bit 1 frustum culling.
   void set_culling(unsigned flags);
   unsigned culling() const;
 
-  // 0 expands one cluster per mesh invocation, 1 one triangle per
-  // invocation. Both paths draw the same clusters.
   void set_mode(int mode);
   int mode() const;
 
@@ -67,4 +54,4 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
-} // namespace meshlet
+}

@@ -5,10 +5,6 @@
 
 namespace helmet {
 
-// Renders the Flight Helmet sample with a Filament-style PBR model.
-//
-// The renderer owns all textures, environment maps, shadow maps and programs.
-// render() writes BGRA8 pixels; call drag() to change the azimuth.
 class Renderer {
 public:
   explicit Renderer(std::string asset_dir = "assets/flight_helmet",
@@ -31,4 +27,4 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
-} // namespace helmet
+}

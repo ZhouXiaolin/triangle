@@ -28,7 +28,6 @@ struct Camera {
 
 inline ::gl::Tracing
 build_tracing(::gl::TracingBuilder& builder, cbox::Mesh const (&meshes)[MATERIAL_COUNT]) {
-  // Add one instance per material so the hit instance identifies the material.
   for (unsigned m = 0; m < MATERIAL_COUNT; ++m) {
     auto const& mesh = meshes[m];
     if (mesh.triangles() == 0)
@@ -54,8 +53,7 @@ trace_closest(::gl::RayQuery& query, ::gl::Tracing const& scene,
 inline bool
 trace_primary(::gl::RayQuery& query, ::gl::Tracing const& scene,
               ::gl::vec3 const& eye, ::gl::vec3 const& ray) {
-  // The unnormalized camera ray advances one view-depth unit per unit of t.
   return trace_closest(query, scene, eye, ray, Camera::near_depth, Camera::far_depth);
 }
 
-} // namespace vct
+}

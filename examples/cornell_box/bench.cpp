@@ -1,7 +1,3 @@
-// Offline frame of the Cornell box.
-//
-//   cornell_bench [asset dir] [frames] [output.ppm]
-
 #include "cornell_renderer.hpp"
 
 #include <cstdint>
@@ -30,7 +26,7 @@ write_ppm(char const *path, std::vector<unsigned char> const &buffer,
   std::fclose(file);
 }
 
-} // namespace
+}
 
 int
 main(int argc, char **argv) {

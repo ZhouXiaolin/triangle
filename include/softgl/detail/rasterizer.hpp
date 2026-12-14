@@ -1,13 +1,5 @@
 #pragma once
 
-// Rasterizer backend.
-//
-// detail::Rasterizer runs the draws and dispatches: task and mesh
-// workgroups, tile bins, the triangle rasterizer and the compute
-// dispatcher. The fixed raster state arrives per call as a gl::PipelineState
-// from pipeline.hpp. The depth pixels belong to the caller: set_target
-// takes a float* that it reads and writes but never owns.
-
 #include <algorithm>
 #include <cmath>
 #include <concepts>
@@ -24,7 +16,6 @@
 #include "../shader.hpp"
 
 namespace gl {
-  // Twice the signed area of the triangle (x, y) of three clip positions.
   template<typename T>
   T
   area2(::gl::vec<2,T> const& v0, ::gl::vec<2,T> const& v1, ::gl::vec<2,T> const& v2) {
@@ -51,8 +42,6 @@ namespace gl {
         alignas(::std::max_align_t) unsigned char shared[Shared == 0 ? 1 : Shared];
       };
 
-      // Keep plain and smaller stages on the stack. Large workgroups use
-      // separate storage so nested jobs do not grow the worker stack as fast.
       static constexpr bool on_stack = sizeof(Registers) <= 4096;
       ::std::conditional_t<on_stack, Registers, ::std::unique_ptr<Registers>> storage;
       Stage *stages;
@@ -76,8 +65,6 @@ namespace gl {
       }
     };
 
-    // Every linked program exposes the shader numeric types and the uniform
-    // binding block. Render and compute pipelines refine this base.
     template<typename P>
     concept ShaderProgram = requires (P &p) {
       typename P::Float;
@@ -169,10 +156,6 @@ namespace gl {
       return s;
     }
 
-    // The Vulkan depth comparison. ref is the fragment window z in [0, 1]
-    // and stored is the depth attachment value. Never passes no fragment,
-    // Always passes every fragment; the enable flags decide separately
-    // whether the comparison runs and whether a pass writes.
     inline bool
     depth_pass(DepthCompare op, float ref, float stored) {
       switch (op) {
@@ -189,8 +172,6 @@ namespace gl {
       return false;
     }
 
-    // Combines one fragment with the value already in the target. src and dst
-    // are RGBA in the target's stored color space.
     inline void
     blend_color(BlendState const& b, float const src[4], float const dst[4],
                 float out[4]) {
@@ -257,8 +238,6 @@ namespace gl {
       ::std::size_t width = 0, height = 0;
       unsigned char (*buffer)[4] = nullptr;
       float (*hdr_buffer)[4] = nullptr;
-      // One u32 per pixel, for an R32_UINT target. The three color pointers
-      // are exclusive: at most one is set by set_target.
       unsigned *uint_buffer = nullptr;
       float *depth = nullptr;
       ::std::vector<Bin> local_bins;
@@ -267,10 +246,6 @@ namespace gl {
 
       Rasterizer() = default;
 
-      // Points the rasterizer at a w-by-h target. The color pixels are BGRA8,
-      // or RGBA32F when an hdr pointer is supplied, or R32_UINT when a uint
-      // pointer is supplied. depth_pixels is caller owned. The bin storage is
-      // reused when the new target is not larger.
       void
       set_target(::std::size_t w, ::std::size_t h, unsigned char (*color)[4],
                  float (*hdr)[4], unsigned *uint_color, float *depth_pixels) {
@@ -289,9 +264,6 @@ namespace gl {
           local_bins.resize(bins);
       }
 
-      // Resets the depth pixels before a new frame. The default 1.0 is the
-      // far plane of the [0, 1] window depth range. The tile bins are
-      // cleared by draw() itself.
       void
       clear_depth(float value = 1.0f) {
         ::std::size_t const n = width * height;
@@ -300,11 +272,6 @@ namespace gl {
         }, 4096);
       }
 
-      // Validates one draw against the bound target before any work runs.
-      // The output and the format must agree: gl_FragUint output needs
-      // R32_UINT and vice versa. Blending has no integer definition, so an
-      // enabled blend state is rejected on R32_UINT. The depth test and the
-      // depth compare run on the window z in [0, 1] everywhere.
       template<GraphicsProgram P>
       void
       check_draw_target(PipelineState const& state) const {
@@ -329,8 +296,6 @@ namespace gl {
         }
       }
 
-      // Dynamic draw. The task shader emits mesh workgroups, and every emitted
-      // workgroup runs. This is the modern task/mesh dataflow.
       template<GraphicsProgram P>
       void
       draw(P& p, PipelineState const& state = {}) {
@@ -340,9 +305,6 @@ namespace gl {
         draw_impl(p, 0, p.tasks, state);
       }
 
-      // Mesh-task indirect draw. Each record supplies a 1D task count and a
-      // base instance. The record index becomes gl_DrawID. Tasks beyond the
-      // linked task capacity are dropped.
       template<GraphicsProgram P>
       void
       draw_indirect(P& p, MeshTasksIndirect const *records, ::std::size_t count,
@@ -369,17 +331,10 @@ namespace gl {
         draw_impl(p, 0, tasks, state);
       }
 
-      // Compute dispatch, the vkCmdDispatch workgroup counts x, y and z.
-      // Independent workgroups run on the graphics job pool. The workgroup
-      // size comes from the shader's gl_LocalSizeX/Y/Z. Local IDs
-      // linearize x first; every global ID is workGroupID * workGroupSize
-      // + localInvocationID. Zero counts are a no-op; an overflowing group
-      // product throws instead of wrapping.
       template<ComputeProgram P>
       void
       dispatch(P& p, unsigned x, unsigned y = 1, unsigned z = 1) {
         using Shader = typename P::Shader;
-        // static: the lambda reads these as constants, so no capture is needed.
         static constexpr ::std::size_t local_x = P::local_size_x;
         static constexpr ::std::size_t local_y = P::local_size_y;
         static constexpr ::std::size_t local_z = P::local_size_z;
@@ -394,7 +349,6 @@ namespace gl {
 
         ::std::size_t groups = ::std::size_t(x) * y * z;
 
-        // Independent groups can fill the pool without queuing every invocation.
         bool serial = groups >= 4 * (job_system().threads() + 1);
         parallel_for(groups, [&p,x,y,z,serial](::std::size_t group) {
           StageStorage<Shader, local, P::shared_bytes> storage;
@@ -436,8 +390,6 @@ namespace gl {
         }, 1);
       }
 
-      // Legacy draw. Each task sets gl_TaskCount, and a mesh invocation runs
-      // when its task is visible.
       template<GraphicsProgram P>
       void
       draw(P& p, ::std::size_t triangles_per_task, PipelineState const& state = {}) {
@@ -473,7 +425,6 @@ namespace gl {
             if (!p.active_group(i, triangles_per_task))
               continue;
 
-            // Consume each mesh group's output while its vertices are hot.
             run_mesh(p, i);
 
             ::std::size_t tri_base = p.gl_PrimitiveBase[i];
@@ -513,8 +464,6 @@ namespace gl {
             }
           }
         });
-        // One bin tile is one raster job. Small bins balance the varying
-        // triangle counts, and each job touches only its own tile.
         parallel_for(tiles, [&p,this,tiles,&state](::std::size_t tile_index) {
           int tx = int(tile_index % tiles_x), ty = int(tile_index / tiles_x);
           int x0 = tx * int(bin_tile_size);
@@ -540,9 +489,6 @@ namespace gl {
         });
       }
 
-      // Rasterizes the emitted triangles over the whole target. Use this for
-      // fullscreen passes: it skips binning and the depth buffer. The program
-      // should emit one fullscreen triangle.
       template<GraphicsProgram P>
       void
       draw_fullscreen(P& p, PipelineState const& state = {}) {
@@ -727,9 +673,6 @@ namespace gl {
           primitives = vertices / 3;
         }
 
-        // Clip at w = 1e-3 instead of w = 0. A vertex almost on the plane
-        // divides into huge pixel coordinates, and the edge values lose
-        // precision there. The 1e-3 guard keeps them small enough.
         T const eps = T(1e-3);
 
         ::std::size_t out_vertices = vertices;
@@ -781,8 +724,6 @@ namespace gl {
           if (!ina && !inb && !inc)
             continue;
 
-          // The plane crosses one or two edges. The polygon has three or four
-          // points; the fan reuses those points across its triangles.
           ::std::size_t poly[4];
           int n = 0;
 
@@ -813,8 +754,6 @@ namespace gl {
             add_triangle(poly[0], poly[f], poly[f+1], ia);
         }
 
-        // Divide by w and map to pixels. The varyings are premultiplied by 1/w
-        // so the fragment stage interpolates them in screen space.
         T w[slab];
 
         for (::std::size_t k=0; k<out_vertices; ++k) {
@@ -836,9 +775,6 @@ namespace gl {
       }
     };
 
-    // Rasterizes one triangle over one rectangle of the target. The setup and
-    // the hierarchical traversal share the same edge values, so both run here,
-    // once per tile that the triangle touches.
     template<GraphicsProgram Prog>
     void
     draw_triangle(Rasterizer& rasterizer, Prog& prog, ::std::size_t i0, ::std::size_t i1, ::std::size_t i2, ::std::size_t provoking,
@@ -865,8 +801,6 @@ namespace gl {
       if (state.cull == Cull::Front && front)
         return;
 
-      // The winding is clockwise on screen when the cross product is negative.
-      // Swap the last two vertices to keep the edge values positive inside.
       if (!front) {
         ::std::swap(v1, v2);
         ::std::swap(i1, i2);
@@ -879,7 +813,6 @@ namespace gl {
       T e1x = v2.y - v0.y, e1y = v0.x - v2.x;
       T e2x = v0.y - v1.y, e2y = v1.x - v0.x;
 
-      // Edge value at a pixel center: e.x*x + e.y*y + c.
       T c0 = T(0.5) * (e0x + e0y) - (e0x * v1.x + e0y * v1.y);
       T c1 = T(0.5) * (e1x + e1y) - (e1x * v2.x + e1y * v2.y);
       T c2 = T(0.5) * (e2x + e2y) - (e2x * v0.x + e2y * v0.y);
@@ -888,8 +821,6 @@ namespace gl {
       T mx1x = ::std::max(e1x, T(0)), mx1y = ::std::max(e1y, T(0));
       T mx2x = ::std::max(e2x, T(0)), mx2y = ::std::max(e2y, T(0));
 
-      // Top-left fill rule. Two triangles share an edge with opposite
-      // directions, so exactly one of them includes the pixels on it.
       bool tl0 = e0x > 0 || (e0x == 0 && e0y > 0);
       bool tl1 = e1x > 0 || (e1x == 0 && e1y > 0);
       bool tl2 = e2x > 0 || (e2x == 0 && e2y > 0);
@@ -927,14 +858,12 @@ namespace gl {
       int maxx = ::std::min(int(col_end) - 1, ::std::min(int(rasterizer.width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x})))));
       int maxy = ::std::min(int(row_end) - 1, ::std::min(int(rasterizer.height) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y})))));
 
-      // Quads start on even coordinates, so align the minimum corner.
       minx = ::std::max(int(col_begin), minx & ~1);
       miny = ::std::max(int(row_begin), miny & ~1);
 
       if (minx > maxx || miny > maxy)
         return;
 
-      // One fragment call covers a 2-wide by `rows`-tall block of pixels.
       constexpr int rows = lane::width / 2;
 
       constexpr bool writes_uint =
@@ -953,7 +882,6 @@ namespace gl {
 
       struct Rect { int x0, y0, x1, y1; };
 
-      // Evaluates one 2-wide, `rows`-tall block of pixels: one fragment call.
       auto quad = [&](Rect const& r, int x, int y, T r0, T r1, T r2) {
         if (r0 + mx0x + T(rows - 1) * mx0y < 0
                     || r1 + mx1x + T(rows - 1) * mx1y < 0
@@ -1009,8 +937,6 @@ namespace gl {
 
         coverage = ::gl::lane::pack(covered);
 
-        // Bounding-box quads that cover no pixel stop here, so the
-        // perspective divide runs only for quads that shade.
         ::gl::vec<3,T> P[lane::width];
 
         for (int l=0; l<lane::width; ++l) {
@@ -1060,8 +986,6 @@ namespace gl {
           return;
 
         if constexpr (writes_uint) {
-          // check_draw_target rejected a blend state here, so every
-          // covered lane stores its u32 unchanged.
           alignas(32) unsigned cu[lane::width] = {};
           frag_uint.store(cu);
           for (int l=0; l<lane::width; ++l) {
@@ -1133,8 +1057,6 @@ namespace gl {
         }
       };
 
-      // Binning already bounds this rectangle to a small tile. Walk fragment
-      // blocks directly instead of constructing another subdivision tree.
       Rect r {minx, miny, maxx, maxy};
       for (int y = miny; y <= maxy; y += rows) {
         T q0 = e0x * T(minx) + e0y * T(y) + c0;
@@ -1148,5 +1070,5 @@ namespace gl {
         }
       }
     }
-  } // namespace detail
+  }
 }

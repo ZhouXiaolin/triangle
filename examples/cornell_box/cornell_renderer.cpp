@@ -19,8 +19,6 @@ using vec3 = ::gl::vec<3,T>;
 using vec4 = ::gl::vec<4,T>;
 using mat4 = ::gl::mat<4,4,T>;
 
-// Material order. The instance index in the BVH is the same value, so a
-// traced hit tells the shader which material it landed on.
 enum Material : std::uint32_t {
   WALL = 0,
   RIGHT_WALL = 1,
@@ -31,7 +29,6 @@ enum Material : std::uint32_t {
   MATERIAL_COUNT = 6
 };
 
-// Instance masks. Shadow rays skip the glass and the light.
 constexpr std::uint32_t MASK_SOLID = 1u;
 constexpr std::uint32_t MASK_GLASS = 2u;
 constexpr std::uint32_t MASK_LIGHT = 4u;
@@ -74,8 +71,6 @@ public:
   }
 };
 
-// Per-lane colour select. The mask is a comparison result, so it stays a bit
-// mask and the select stays exact.
 template<typename T>
 class Fragment {
 public:
@@ -101,13 +96,9 @@ public:
     vec3 i = normalize(p - eye);
     vec3 n = normalize(vNormal);
 
-    // Two sided shading: the box is seen from the inside and the walls only
-    // store one normal.
     n = ::gl::lane::select(gtf(dot(n, i), f(0.0f)), n * f(-1.0f), n);
 
     f id = vMaterial;
-    // Lanes outside the triangle still run this shader with extrapolated
-    // varyings. Clear them so their garbage never reaches a ray.
     f covered = gtf(gl_CoverageMask, f(0.5f));
     f metal = select(band(id, f(2.5f), f(3.5f)), covered, f(0.0f));
     f glass = select(band(id, f(3.5f), f(4.5f)), covered, f(0.0f));
@@ -139,7 +130,6 @@ public:
 
     color = ::gl::lane::select(emitter, vec3(lightRadiance, lightRadiance, lightRadiance), color);
 
-    // Reinhard-style shoulder, then a 2.2 gamma.
     f scale = exposure * f(1.442695f);
     color = vec3(f(1.0f), f(1.0f), f(1.0f))
           - vec3(exp2f(-color.x * scale), exp2f(-color.y * scale),
@@ -162,7 +152,6 @@ private:
     return c;
   }
 
-  // A comparison mask, all bits set inside the band.
   static f
   band(f id, f lo, f hi) {
     return select(gtf(id, lo), ltf(id, hi), f(0.0f));
@@ -176,7 +165,6 @@ private:
     return false;
   }
 
-  // Instance index of each lane, or -1 when the lane missed.
   static f
   pack_instance(::gl::RayQueryLanes const& query) {
     alignas(32) float value[::gl::lane::width];
@@ -185,9 +173,6 @@ private:
     return ::gl::lane::pack(value);
   }
 
-  // Irradiance from the area light. The sample point is the closest point of
-  // the light quad, so the shading stays smooth; a single shadow ray adds the
-  // hard cast shadow.
   f
   direct(::gl::RayQueryLanes& query, vec3 p, vec3 n, bool shadows) {
     vec3 sample = vec3(min(max(p.x, lightCenter.x - lightHalf.x),
@@ -207,8 +192,6 @@ private:
     f e = lightRadiance * area * cos_light * cos_surface / max(distance2, f(1e-4f));
 
     if (shadows && shadowOn[0] > 0.5f) {
-      // No shadow ray where the lane owns no pixel, or the surface faces away
-      // from the light.
       f live = select(gtf(gl_CoverageMask, f(0.5f)), gtf(cos_surface, f(0.0f)), f(0.0f));
       f range = select(live, distance - f(0.01f), f(0.0f));
       query.initialize(tracing, ::gl::RayQuery::FlagTerminateOnFirstHit, MASK_SOLID,
@@ -221,8 +204,6 @@ private:
     return e;
   }
 
-  // Diffuse outgoing radiance: direct light plus a constant ambient stand-in
-  // for the interreflection of the box.
   vec3
   shade(::gl::RayQueryLanes& query, vec3 p, vec3 n, vec3 alb, bool shadows) {
     f e = direct(query, p, n, shadows);
@@ -230,9 +211,6 @@ private:
     return alb * (e * f(0.318309886f) + ambient * sky);
   }
 
-  // Nearest-hit colour, used by the mirror and by the glass exit ray. Lanes
-  // outside `active` get a zero ray range, so they cost one node test and can
-  // never leave a NaN direction in the traversal.
   vec3
   trace_color(::gl::RayQueryLanes& query, vec3 origin, vec3 dir, f active) {
     query.initialize(tracing, ::gl::RayQuery::FlagNone, MASK_ALL,
@@ -254,8 +232,6 @@ private:
     return ::gl::lane::select(hit, c, vec3(0.02f, 0.02f, 0.02f));
   }
 
-  // One refraction step into the glass, the march to the far surface, one
-  // step out, then the room behind it.
   vec3
   refract_through(::gl::RayQueryLanes& query, vec3 p, vec3 n, vec3 i, f active) {
     f eta_in = f(1.0f) / f(1.5f);
@@ -271,7 +247,6 @@ private:
 
     f hit = gtf(query.committed(), f(0.5f));
     vec3 exit_p = query.position();
-    // A missed exit ray leaves a zero normal, which normalizes to NaN.
     vec3 exit_n = ::gl::lane::select(hit, normalize(query.normal()), vec3(0.0f, 1.0f, 0.0f));
     f cos_exit = max(dot(inside, exit_n), f(0.0f));
 
@@ -310,7 +285,7 @@ bounds_half(cbox::Mesh const &mesh) {
   return (hi - lo) * 0.5f;
 }
 
-} // namespace
+}
 
 struct Renderer::Impl {
   std::string asset_dir;
@@ -326,8 +301,6 @@ struct Renderer::Impl {
   ::gl::TracingBuilder builder;
   ::gl::Tracing tracing;
 
-  // Uniform storage. The descriptor set points at these members, so they
-  // must stay valid through every submit. mvp is written per frame.
   mat4 mvp;
   ::gl::lane::vec3 eye;
   ::gl::lane::vec3 light_center;
@@ -338,10 +311,6 @@ struct Renderer::Impl {
   ::gl::lane::f shadow_on;
   ::gl::lane::f bounce_on;
 
-  // The pipeline owns the program; the descriptor set holds the binding
-  // addresses of the members above. Each frame records the pass against the
-  // caller's attachments and the queue replays it; the depth pixels live
-  // here and the caller owns the color pixels.
   ::std::unique_ptr<::gl::GraphicsPipeline<Program>> pipeline;
   ::gl::DescriptorSet<Program> descriptors;
   ::gl::CommandBuffer commands;
@@ -387,7 +356,6 @@ Renderer::Impl::build() {
                        : m == LIGHT ? MASK_LIGHT : MASK_SOLID;
     builder.add_instance(m, mat4(1.0f), mask);
 
-    // The same geometry feeds the rasterizer as a triangle soup.
     for (std::size_t t=0; t<meshes[m].triangles(); ++t) {
       for (std::size_t c=0; c<3; ++c) {
         std::uint32_t index = meshes[m].index[t * 3 + c];
@@ -474,10 +442,6 @@ Renderer::render(unsigned char (*bgra)[4], float dt) {
                                       T(im.width) / T(im.height), T(0.1f), T(100.0f));
   im.mvp = projection * view;
 
-  // The command buffer snapshots the attachments at record time, so the pass
-  // is recorded fresh against the caller's current target every frame and
-  // then submitted. The dynamic values travel through the descriptor
-  // pointers, so re-recording never bakes in a stale mvp or eye.
   im.commands.reset();
   im.commands.begin_rendering(
     ::gl::ImageView::bgra8(std::size_t(im.width), std::size_t(im.height), bgra),
@@ -538,4 +502,4 @@ Renderer::stats() const { return impl_->stats; }
 ::gl::Tracing const &
 Renderer::tracing() const { return impl_->tracing; }
 
-} // namespace cbox
+}

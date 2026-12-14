@@ -27,6 +27,7 @@ public:
   void set_material_textures(unsigned asset_index, std::string const& diffuse,
                              std::string const& normal, std::string const& arm,
                              float tri_scale = 1.0f);
+  void set_floor_textures(std::string const& diffuse, std::string const& normal);
 
   void render(unsigned char (*bgra)[4], float dt);
   void orbit(float dx, float dy);
@@ -34,6 +35,17 @@ public:
 
   void set_lod_threshold(float pixels);
   float lod_threshold() const;
+
+  void set_camera_eye_target(float const eye[3], float const target[3], float fov_y_deg);
+  void clear_camera_override();
+  void set_sun_dir(float const dir[3]);
+  void set_floor_y(float y);
+  void set_fog_start(float distance);
+  void set_vol_strength(float strength);
+  void set_vol_max_ray_dist(float distance);
+  void set_beam_color(float const rgb[3]);
+  void set_shadow_focus(float const center[3], float half_extent, float depth_range);
+  void set_vol_attenuation(float atten);
 
   void set_culling(unsigned flags);
   unsigned culling() const;
@@ -51,6 +63,8 @@ public:
   bool use_hiz() const;
   void set_reference(bool enabled);
   bool reference() const;
+  void set_shadow_enabled(bool enabled);
+  bool shadow_enabled() const;
 
   int width() const;
   int height() const;

@@ -38,7 +38,12 @@ if (MSVC)
     target_compile_options(softgl INTERFACE /fp:fast)
   endif()
   if (SOFTGL_NATIVE)
-    target_compile_options(softgl INTERFACE /arch:AVX2)
+    # AVX2 is an x86 option. ARM64 has NEON as its baseline SIMD ISA and
+    # selects that backend directly in lane.hpp.
+    if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" AND
+        NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(ARM|ARM64)$")
+      target_compile_options(softgl INTERFACE /arch:AVX2)
+    endif()
   endif()
 else()
   # Anonymous structs are part of the shader declaration macros.

@@ -39,10 +39,8 @@ vec3 offset_origin(vec3 p, vec3 geometric_normal, vec3 outgoing) {
 constexpr unsigned LIGHT_SAMPLES = 32;
 constexpr unsigned GLOSSY_SAMPLES = 16;
 constexpr unsigned HISTORY_FRAMES = 4;
-// Calibrate the emitter to the shared scene's exposure at the default intensity.
 constexpr float LAMP_RADIANCE = 16.0f;
 
-// Cache material-local lobe samples. Only the tangent frame depends on a hit.
 auto const GLOSSY_DIRECTIONS = [] {
   std::array<std::array<vec3, GLOSSY_SAMPLES>, vct::MATERIAL_COUNT> result;
   for (unsigned id = 0; id < vct::MATERIAL_COUNT; ++id) {
@@ -57,8 +55,6 @@ auto const GLOSSY_DIRECTIONS = [] {
   return result;
 }();
 
-// Each receiver cell covers the full area light. An empty box proves that
-// every shadow segment from this cell can use the opaque any-hit path.
 struct GlassShadowCells {
   static constexpr int dim = 16;
   std::array<unsigned char, dim * dim * dim> may_cross{};
@@ -108,8 +104,6 @@ struct Lighting {
   unsigned frame_count = 1;
 
   vec3 transmittance(vec3 p, vec3 direction, float distance, bool glass_possible) const {
-    // Tinted opacity per glass interface. The straight segment approximates
-    // transmission through the head; it carries no refracted caustics.
     auto const glass = vct::GLASS_BUNNY;
     vec3 glass_layer = vec3(1.0f) - (vec3(2.0f) - albedo(glass)) * vct::OPACITY[glass];
     vec3 transmission(1.0f);
@@ -131,8 +125,6 @@ struct Lighting {
     return transmission;
   }
 
-  // Uniform area samples. The emitter cosine and inverse square distance
-  // convert the area measure to solid angle at the receiving surface.
   vec3 direct(vec3 p, vec3 n, unsigned count, unsigned offset,
               float diffuse, float specular_weight = 0.0f, float exponent = 1.0f,
               vec3 reflected = vec3(0.0f), vec3 refracted = vec3(0.0f)) const {
@@ -159,10 +151,6 @@ struct Lighting {
     return sum * (intensity * LAMP_RADIANCE * light_area / (PI * float(count)));
   }
 
-  // VCT's radiance cache stores lit surface colour for every material,
-  // including the metal and translucent body. Use that same approximation
-  // at secondary hits, with DDGI supplying its diffuse incident light.
-  // Recursive perfect mirrors would change the reference materials.
   vec3 hit_radiance(Probe const* probes, vec3 p, vec3 n, vec3 view,
                     unsigned id, bool indirect, unsigned count, unsigned offset) const {
     if (id == vct::LIGHT)
@@ -276,7 +264,6 @@ struct TraceProbes {
       return;
     vec3 origin = lighting.grid.position(probe);
     vec3 direction = directions[i % rayCount];
-    // Back faces close the distance field but contribute no radiance.
     unsigned light_offset = (i % rayCount) % (LIGHT_SAMPLES / 4) * 4;
     samples[i].radiance = lighting.radiance(previous, origin, direction, true, light_offset,
                                             &samples[i].distance);
@@ -321,7 +308,6 @@ struct BlendProbes {
 };
 
 void write_color(unsigned char* dst, vec3 color) {
-  // Match the reference VCT display transform: gamma only.
   for (int c = 0; c < 3; ++c) {
     float x = std::max(color.comp(c), 0.0f);
     dst[2 - c] = ::gl::unorm8(std::pow(x, 1.0f / 2.2f));
@@ -372,14 +358,11 @@ struct Shade {
   }
 };
 
-// Each compute program keeps its own capacity and interface, so each one
-// links into its own pipeline. The aliases exist only as pipeline and
-// descriptor-set template arguments.
 using TraceProgram = ::gl::ComputeProgram<float, TraceProbes>;
 using BlendProgram = ::gl::ComputeProgram<float, BlendProbes>;
 using ShadeProgram = ::gl::ComputeProgram<float, Shade>;
 
-} // namespace
+}
 
 struct Renderer::Impl {
   unsigned width, height, ray_count, triangle_count = 0, probe_count = 0;
@@ -399,11 +382,6 @@ struct Renderer::Impl {
   std::vector<unsigned char> probe_has_geometry;
   unsigned char const* probe_has_geometry_ptr = nullptr;
   Camera camera;
-  // Three compute programs with distinct interfaces stay three pipelines.
-  // Each descriptor set binds exactly one pipeline's reflected fields.
-  // The command buffer snapshots binding addresses at record time and the
-  // shader reads the pointees at submit, so every bound variable below is
-  // a stable member that never changes storage.
   std::unique_ptr<::gl::ComputePipeline<TraceProgram>> trace_pipeline;
   std::unique_ptr<::gl::ComputePipeline<BlendProgram>> blend_pipeline;
   std::unique_ptr<::gl::ComputePipeline<ShadeProgram>> shade_pipeline;
@@ -412,23 +390,14 @@ struct Renderer::Impl {
   ::gl::DescriptorSet<ShadeProgram> shade_descriptors;
   ::gl::CommandBuffer commands;
   ::gl::Queue queue;
-  // The newest probe field. Overlay and the shade probe source read it;
-  // update() refreshes it only after a synchronous submit.
   Probe const* previous_ptr = nullptr;
-  // Trace slots. Trace reads the old history and writes the ray samples.
   Probe const* trace_previous_ptr = nullptr;
   RaySample* trace_samples_ptr = nullptr;
   vec3 const* directions_ptr = nullptr;
-  // Blend slots. Blend reads the old history and the fresh samples, and
-  // writes the new history. Independent slots keep both dispatches of one
-  // update consistent even though current flips afterwards.
   Probe const* blend_previous_ptr = nullptr;
   Probe* blend_next_ptr = nullptr;
   RaySample const* blend_samples_ptr = nullptr;
   float const* weights_ptr = nullptr;
-  // Shade slots. Written per frame before recording; color is the caller's
-  // bgra buffer, depth is null while probes are hidden. The history slot
-  // sits next to the shade_history vector above.
   Probe const* shade_probes_ptr = nullptr;
   float* shade_depth_ptr = nullptr;
   unsigned char* shade_color_ptr = nullptr;
@@ -452,7 +421,6 @@ void Renderer::Impl::build(std::string const& assets) {
   auto const& lamp = meshes[vct::LIGHT];
   if (lamp.triangles() == 0)
     throw std::runtime_error("ddgi: empty lamp mesh");
-  // The shared lamp mesh is a rectangle split across its diagonal.
   vec3 const corners[] = {lamp.position[lamp.index[0]], lamp.position[lamp.index[1]],
                           lamp.position[lamp.index[2]]};
   unsigned corner = 0;
@@ -473,7 +441,6 @@ void Renderer::Impl::build(std::string const& assets) {
     throw std::runtime_error("ddgi: degenerate lamp mesh");
   lighting.light_normal = area_normal / lighting.light_area;
   for (unsigned i = 0; i < LIGHT_SAMPLES; ++i) {
-    // Low-discrepancy sequence. Each temporal subset spans both lamp axes.
     float u = std::fmod(0.5f + float(i + 1) * 0.754877666f, 1.0f);
     float v = std::fmod(0.5f + float(i + 1) * 0.569840291f, 1.0f);
     lighting.light_points[i] = corners[corner] + edge_u * u + edge_v * v;
@@ -498,8 +465,6 @@ void Renderer::Impl::build(std::string const& assets) {
     h.resize(probe_count);
   ::gl::parallel_for(probe_count, [&](std::size_t p) {
     vec3 origin = lighting.grid.position(unsigned(p));
-    // The box encloses all finite probe rays. Only an empty box can prove a
-    // miss for every direction. Nearby occupancy alone cannot classify a probe.
     ::gl::BoxQuery box;
     box.initialize(lighting.scene, vct::MASK_ALL, origin - (MAX_DISTANCE + EPSILON),
                    origin + (MAX_DISTANCE + EPSILON), ::gl::BoxQuery::Mode::Candidates);
@@ -526,9 +491,6 @@ void Renderer::Impl::build(std::string const& assets) {
     base_directions[r] = fibonacci_direction(r, ray_count);
   samples.resize(std::size_t(probe_count) * ray_count);
   weights.resize((IRRADIANCE_RES * IRRADIANCE_RES + DISTANCE_RES * DISTANCE_RES) * ray_count);
-  // These vectors keep this size for the life of the renderer, so the
-  // descriptor slots below never dangle. update() and render() only write
-  // elements and pointer values; they never resize storage.
   depth.resize(std::size_t(width) * height);
   shade_history.resize(std::size_t(width) * height * HISTORY_FRAMES);
   directions_ptr = directions.data(); weights_ptr = weights.data();
@@ -538,9 +500,6 @@ void Renderer::Impl::build(std::string const& assets) {
   blend_pipeline = std::make_unique<::gl::ComputePipeline<BlendProgram>>(BlendProgram());
   shade_pipeline = std::make_unique<::gl::ComputePipeline<ShadeProgram>>(ShadeProgram());
 
-  // A descriptor set stores the address of each host variable. The shader
-  // reads the variable's current value at submit, so history slots are
-  // rewritten per update and camera/color slots per frame.
   trace_descriptors.set_uniform("lighting", &lighting);
   trace_descriptors.set_uniform("rayCount", &ray_count);
   trace_descriptors.set_buffer("previous", &trace_previous_ptr);
@@ -580,7 +539,6 @@ void Renderer::Impl::reset() {
 
 void Renderer::Impl::update() {
   auto start = Clock::now();
-  // A deterministic rotation changes the samples without shared random state.
   mat4 rotation = ::gl::rotate(mat4(1.0f), float(updates % 1024) * 2.399963f,
                                 ::gl::normalize(vec3(0.3f, 0.7f, 0.2f)));
   for (unsigned r = 0; r < ray_count; ++r)
@@ -592,28 +550,19 @@ void Renderer::Impl::update() {
     float total = 0.0f;
     for (unsigned r = 0; r < ray_count; ++r) {
       float w = std::max(::gl::dot(n, directions[r]), 0.0f);
-      // Sharper distance lobes preserve occluders around each probe.
       weights[t * ray_count + r] = t < irr_texels ? w : std::pow(w, 32.0f);
       total += weights[t * ray_count + r];
     }
-    // Irradiance uses the sphere Monte Carlo measure. Distance uses a
-    // normalized directional average. Both factors are shared by all probes.
     float scale = t < irr_texels ? 4.0f * PI / float(ray_count) : 1.0f / total;
     for (unsigned r = 0; r < ray_count; ++r)
       weights[t * ray_count + r] *= scale;
   }
-  // Trace reads the old history and writes the samples; blend reads the old
-  // history and the fresh samples and writes the new history. Independent
-  // slots freeze both dispatches onto the same pair of history buffers,
-  // regardless of when current flips afterwards.
   trace_previous_ptr = history[current].data();
   trace_samples_ptr = samples.data();
   blend_previous_ptr = history[current].data();
   blend_next_ptr = history[1 - current].data();
   blend_samples_ptr = samples.data();
   hysteresis = updates == 0 ? 0.0f : 0.9f;
-  // Record and submit both dispatches together. Submit is synchronous, so
-  // trace finishes before blend starts and blend sees the fresh samples.
   commands.reset();
   commands.bind_pipeline(*trace_pipeline);
   commands.bind_descriptor_set(trace_descriptors);
@@ -629,7 +578,6 @@ void Renderer::Impl::update() {
 }
 
 void Renderer::Impl::overlay() {
-  // Small depth-tested markers show active probes and their stored light.
   for (unsigned p = 0; p < probe_count; ++p) {
     vec3 relative = lighting.grid.position(p) - camera.eye;
     float z = ::gl::dot(relative, camera.forward);
@@ -682,8 +630,6 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   im.camera.up = ::gl::cross(im.camera.right, im.camera.forward);
   im.camera.aspect = float(im.width) / im.height;
   im.camera.width = im.width; im.camera.height = im.height;
-  // Shade slots for this frame. color is the caller's bgra buffer; depth is
-  // null while probes are hidden and the shader keeps its null branch.
   im.shade_color_ptr = &bgra[0][0];
   im.shade_depth_ptr = im.show_probes ? im.depth.data() : nullptr;
   im.shade_probes_ptr = im.previous_ptr;
@@ -691,14 +637,11 @@ void Renderer::render(unsigned char (*bgra)[4], float dt) {
   im.lighting.frame_slot = im.shade_age % im.lighting.frame_count;
   constexpr unsigned group_pixels = Shade<float>::gl_LocalSizeX * Shade<float>::pixels_per_invocation;
   auto shade_start = Clock::now();
-  // Record fresh every frame: the bgra buffer, the depth state and the
-  // camera change per frame. A compute dispatch runs outside render passes.
   im.commands.reset();
   im.commands.bind_pipeline(*im.shade_pipeline);
   im.commands.bind_descriptor_set(im.shade_descriptors);
   im.commands.dispatch((im.width * im.height + group_pixels - 1) / group_pixels);
   im.queue.submit(im.commands);
-  // Keep four valid slots after warmup while cycling through the sample sets.
   if (im.lighting.frame_count == 1)
     im.shade_age = 0;
   else if (im.shade_age == 2 * HISTORY_FRAMES - 1)
@@ -776,4 +719,4 @@ Renderer::Info Renderer::info() const {
 }
 Renderer::Stats Renderer::stats() const { return impl_->stats; }
 
-} // namespace ddgi
+}

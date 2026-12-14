@@ -1,22 +1,5 @@
 #pragma once
 
-// Shader language and program linking.
-//
-// A graphics program is a task, mesh and fragment shader linked together:
-//
-//   using Program = gl::RenderProgram<float, Task, Mesh, Fragment>;
-//
-// A compute program is one compute shader:
-//
-//   using Program = gl::ComputeProgram<float, Compute>;
-//
-// Shader members use the UNIFORM, BUFFER, ATTRIBUTE, VARYING and VARYING_OUT
-// macros, which record their names and types at compile time. RenderProgram and
-// ComputeProgram then validate the interfaces and expose typed bindings.
-// Shaders run with a struct of the same name; the task stage runs once per
-// task workgroup, the mesh stage once per mesh workgroup, the fragment stage
-// once per fragment block and the compute stage once per invocation.
-
 #include <new>
 #include <algorithm>
 #include <atomic>
@@ -37,9 +20,6 @@
 #include "math.hpp"
 
 namespace gl {
-  // Task emission. A task shader calls EmitMeshTasks, which copies the
-  // current task payload into a work queue. The queue is consumed later by
-  // mesh workgroups, one record per workgroup.
   namespace detail {
     struct TaskEmitContext {
       void (*emit)(void *owner, unsigned task, void const *payload,
@@ -48,11 +28,7 @@ namespace gl {
       unsigned task;
     };
 
-    // Coroutine frames are private to their workgroup. Only the frame
-    // allocator uses thread-local state.
     struct CoroutineArena {
-      // A block never moves once allocated. A coroutine frame stays valid
-      // while the arena adds blocks for later frames.
       struct Block {
         ::std::vector<unsigned char> data;
         ::std::size_t used = 0;
@@ -282,7 +258,6 @@ namespace gl {
     template<typename... U>
     using MAKE_PAIR_LIST = typename EXTEND<LIST<>, U...>::TYPE;
 
-
     template<typename L, typename M>
     struct VALIDATE;
 
@@ -307,8 +282,6 @@ namespace gl {
     constexpr
     size_t INDEX_OF<T, U, V...> = 1 + INDEX_OF<T, V...>;
 
-    // Position-based list access for reflection metadata. INDEX_OF maps a
-    // type to its index; GET_INDEX walks a list by position.
     template<size_t I, typename L>
     struct GET_INDEX;
 
@@ -376,7 +349,6 @@ namespace gl {
         new (&ptr) decltype(ptr) {::std::malloc(sizeof(typename F::TYPE)*n)...};
       }
 
-      // dst = a + (b - a) * t, for every stored field.
       void
       lerp(size_t dst, size_t a, size_t b, float t) {
         size_t i = 0;
@@ -391,7 +363,6 @@ namespace gl {
         (f(F()),...);
       }
 
-      // dst = src, for every stored field.
       void
       copy(size_t dst, size_t src) {
         size_t i = 0;
@@ -415,8 +386,6 @@ namespace gl {
     struct BINDING {
       BINDING_DATA<FIELDS> data;
 
-      // Read-only reflection metadata. FIELDS is the pair list built by
-      // MAKE_PAIR_LIST, so each element is PAIR<KEY<name>, member type>.
       template<size_t I>
       using member_at = typename GET_INDEX<I, FIELDS>::TYPE;
 
@@ -458,10 +427,6 @@ namespace gl {
           throw ::std::runtime_error("shader member type mismatch");
       }
 
-      // Runtime value binding lookup, used by command buffer push
-      // constants. value_index checks the name, the exact C++ type and the
-      // byte size against the reflected fields and returns the field index
-      // in FIELDS order. It never changes the table.
       ::std::size_t
       value_index(char const *name, ::std::type_info const& type, ::std::size_t bytes) const {
         return value_index(name, type, bytes, ::std::make_index_sequence<field_count>{});
@@ -570,7 +535,6 @@ namespace gl {
         bind(v, n, L());
       }
     };
-
 
     enum class kind { uniform, attribute, varying, shared, storage, image };
 
@@ -683,16 +647,12 @@ namespace gl {
 
     };
 
-    // A task stage that declares TASK_PAYLOAD and uses TASK_SHADER_EMIT
-    // drives a dynamic mesh workgroup queue instead of the legacy mask.
     template<typename T, typename = void>
     struct task_emits_tasks : ::std::false_type {};
 
     template<typename T>
     struct task_emits_tasks<T, ::std::void_t<typename T::__emits_mesh_tasks>> : ::std::true_type {};
 
-    // A mesh stage that declares gl_MaxPrimitives emits vertices plus
-    // triangle indices. Without it, the output is a triangle list.
     template<typename T, typename = void>
     struct mesh_writes_indices : ::std::false_type {};
 
@@ -706,9 +666,6 @@ namespace gl {
     struct list_has_flat<LIST<U...>>
       : ::std::bool_constant<(... || U::NAME::FLAT)> {};
 
-    // A fragment stage that declares an integer output. FRAGMENT_SHADER_UINT
-    // adds gl_FragUint and this marker; the rasterizer checks the pair with
-    // the target format at draw time.
     template<typename T, typename = void>
     struct fragment_writes_uint : ::std::false_type {};
 
@@ -759,9 +716,6 @@ namespace gl {
       static constexpr size_t VALUE = M::gl_MaxPrimitives;
     };
 
-    // Local size dimensions of a workgroup stage. A stage without the
-    // group macros runs one invocation; a group stage declares
-    // gl_LocalSizeX/Y/Z.
     template<typename T, typename = void>
     struct local_dims_of {
       static constexpr size_t x = 1;
@@ -776,22 +730,11 @@ namespace gl {
       static constexpr size_t z = T::gl_LocalSizeZ;
     };
 
-    // True when a workgroup size (X, Y, Z) is legal: every dimension >= 1 and
-    // the product X*Y*Z <= 1024. The product is never formed, so a huge
-    // compile-time constant cannot wrap past the check. For positive
-    // dimensions X*Y*Z <= 1024 is equivalent to Z <= (1024 / X) / Y, tested
-    // here by division. The X >= 1 and Y >= 1 terms short-circuit first, so
-    // the divisions never divide by zero; a zero dimension is reported by the
-    // caller's dimension assert instead.
     inline constexpr bool
     local_size_in_range(size_t x, size_t y, size_t z) {
       return x >= 1 && y >= 1 && z >= 1 && z <= (1024 / x) / y;
     }
 
-    // Boundary cases of the range check, verified in every build: the
-    // exact 1024 product passes, zero dimensions and oversized products
-    // fail, and products that would wrap to zero or a small value on a
-    // naive multiply stay rejected because the check divides only.
     static_assert(local_size_in_range(1, 1, 1), "unit workgroup");
     static_assert(local_size_in_range(32, 32, 1), "1024 workgroup");
     static_assert(local_size_in_range(1, 1, 1024), "z-only workgroup");
@@ -864,9 +807,6 @@ namespace gl {
       (f(M()),...);
     }
 
-    // A phase ends once all invocations have finished or reached a barrier.
-    // Completed invocations release their frames. Suspended invocations use
-    // the same job pool to continue after the group completes its phase.
     template<bool Group, bool SmallSerial, typename Stage>
     inline void
     run_workgroup(Stage *stages, size_t count, bool prefer_serial = false) {
@@ -948,8 +888,6 @@ namespace gl {
       using task_shared = MEMBERS<kind::shared, Task>;
       using mesh_shared = MEMBERS<kind::shared, Mesh>;
 
-      // Binding table types. gl::DescriptorSet reuses these aliases, so the
-      // member declarations below keep the same layout as before.
       using uniform_binding_type = BINDING<
         MAKE_PAIR_LIST<task_uniforms, mesh_uniforms, fragment_uniforms>,
         PAIR<Task, task_uniforms>,
@@ -991,10 +929,6 @@ namespace gl {
       static constexpr size_t task_shared_bytes = shared_bytes_of<task_shared>::VALUE;
       static constexpr size_t mesh_shared_bytes = shared_bytes_of<mesh_shared>::VALUE;
 
-      // Validate before forming the products: the 1..1024 bound is proven by
-      // division, never by a product that could wrap, so a huge constant is
-      // rejected instead of passing. The products are defined only after the
-      // checks, where they cannot overflow.
       static_assert(task_local_size_x >= 1 && task_local_size_y >= 1
                     && task_local_size_z >= 1,
                     "task local size dimensions must be positive");
@@ -1032,10 +966,6 @@ namespace gl {
       static_assert(indexed || max_vertices % 3 == 0,
                     "a triangle-list mesh stage emits a multiple of three vertices");
 
-      // A primitive crosses the near plane at most once, so clipping adds at
-      // most two vertices and two triangles per primitive. One mesh workgroup
-      // owns one slab: output vertices first, then clip vertices. The triangle
-      // slab keeps the input index list and the clipped list apart.
       static constexpr size_t max_primitives = max_primitives_of<Mesh>::VALUE;
       static_assert(max_primitives >= 1);
       static_assert(!indexed || (max_vertices <= 256 && max_primitives <= 256),
@@ -1043,9 +973,6 @@ namespace gl {
       static constexpr size_t slab_vertices = max_vertices + 2 * max_primitives;
       static constexpr size_t slab_triangles = 3 * max_primitives;
 
-      // mesh_groups is the number of mesh workgroups. A legacy program fixes
-      // it at link time. An emitting task shader fills a queue of at most
-      // mesh_groups records, split evenly across task workgroups.
       size_t mesh_groups;
       size_t tasks;
       size_t invocations;
@@ -1153,7 +1080,6 @@ namespace gl {
         for (void*& p : other.varying.data.ptr)
           p = nullptr;
 
-        // Emission contexts point back at the queue owner.
         for (auto& c : emit_context)
           c.owner = this;
       }
@@ -1389,7 +1315,6 @@ namespace gl {
       using images = MEMBERS<kind::image, Shader>;
       using shared = MEMBERS<kind::shared, Shader>;
 
-      // Binding table types. gl::DescriptorSet reuses these aliases.
       using uniform_binding_type = BINDING<MAKE_PAIR_LIST<uniforms>, PAIR<Shader, uniforms>>;
       using buffer_binding_type = BINDING<MAKE_PAIR_LIST<buffers>, PAIR<Shader, buffers>>;
       using image_binding_type = IMAGE_BINDING<MAKE_PAIR_LIST<images>, PAIR<Shader, images>>;
@@ -1403,10 +1328,6 @@ namespace gl {
       static constexpr size_t local_size_z = Shader::gl_LocalSizeZ;
       static constexpr size_t shared_bytes = shared_bytes_of<shared>::VALUE;
 
-      // Validate before forming the product: the 1..1024 bound is proven by
-      // division, never by a product that could wrap, so a huge constant is
-      // rejected instead of passing. The product is defined only after the
-      // checks, where it cannot overflow.
       static_assert(local_size_x >= 1 && local_size_y >= 1 && local_size_z >= 1,
                     "compute local size dimensions must be positive");
       static_assert(local_size_in_range(local_size_x, local_size_y,
@@ -1438,20 +1359,11 @@ namespace gl {
   using shader::RenderProgram;
   using shader::ComputeProgram;
 
-  // Command recording reads descriptor tables as a friend. The class itself
-  // arrives with the command buffer work.
   class CommandBuffer;
 
-  // A descriptor set holds the reflection binding tables of one program
-  // kind. It does not own or construct the program. Command recording
-  // rejects a set whose program type differs from the bound pipeline.
   template<typename P>
   class DescriptorSet;
 
-  // set_* forwards to BINDING::set, so an unknown member name or a type
-  // mismatch throws std::runtime_error, as before. A buffer member is set
-  // with the address of the caller's pointer variable (T**); the table
-  // stores that address and reads the pointer value during execution.
   template<typename T, template<typename> typename TaskStage,
            template<typename> typename MeshStage, template<typename> typename F>
   class DescriptorSet<shader::RenderProgram<T, TaskStage, MeshStage, F>> {
@@ -1506,9 +1418,6 @@ namespace gl {
       buffer_.set(name, p);
     }
 
-    // Binds one image member with the address of the caller's gl::Image2D*
-    // variable, like set_buffer binds a pointer variable. The image object
-    // must stay alive through Queue::submit; the set keeps the address.
     template<::std::size_t N, typename V>
     void
     set_image(char const (&name)[N], V *p) {
@@ -1532,9 +1441,6 @@ namespace gl {
     friend class CommandBuffer;
   };
 
-  // Storage-buffer atomics. Global buffers are shared by every workgroup, so
-  // these use relaxed atomic operations. Shared memory is already serialized
-  // inside one workgroup, but the same functions are safe there too.
   template<::std::integral T>
   inline T
   atomicAdd(T *p, T v) {
@@ -1631,7 +1537,6 @@ namespace gl {
 
 #define _VAR(k, v, ...) _VAR_QUALIFIED(k, v, false, __VA_ARGS__)
 
-
 #define _VAR_OUT_QUALIFIED(k, v, flat, ...)                             \
   ::std::add_pointer_t< __VA_ARGS__ > v;                                \
   friend constexpr ::gl::shader::MEMBER<                                \
@@ -1644,7 +1549,6 @@ namespace gl {
 
 #define _VAR_OUT(k, v, ...) _VAR_OUT_QUALIFIED(k, v, false, __VA_ARGS__)
 
-
 #define UNIFORM(v, ...) _VAR(::gl::shader::kind::uniform, v, __VA_ARGS__)
 #define BUFFER(v, ...) _VAR(::gl::shader::kind::storage, v, __VA_ARGS__)
 #define ATTRIBUTE(v, ...) _VAR(::gl::shader::kind::attribute, v, __VA_ARGS__)
@@ -1653,15 +1557,8 @@ namespace gl {
 #define VARYING_OUT(v, ...) _VAR_OUT(::gl::shader::kind::varying, v, __VA_ARGS__)
 #define FLAT_VARYING(v, ...) _VAR_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
 #define FLAT_VARYING_OUT(v, ...) _VAR_OUT_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
-// A compute image binding. IMAGE(view, gl::Image2D) declares one image
-// member; the descriptor set binds the address of a gl::Image2D* variable
-// with set_image, exactly like a BUFFER binds a pointer variable. The image
-// is a caller-owned view: it must stay alive through Queue::submit.
 #define IMAGE(v, ...) _VAR(::gl::shader::kind::image, v, __VA_ARGS__)
 
-// Workgroup shared memory. The name is a reference to an array with N
-// elements. Every invocation of one workgroup sees the same storage, and the
-// storage is zeroed before the workgroup starts.
 #define SHARED(v, N, ...)                                               \
   union {                                                               \
     struct {                                                            \
@@ -1676,7 +1573,6 @@ namespace gl {
     ::gl::shader::Counter<::gl::shader::kind::shared, __CLASS__,        \
       __COUNTER__ - __CLASS__::__counter_base>,                         \
     __CLASS__ *) { return nullptr; }
-
 
 #define TASK_SHADER(T,F)                                                \
   using __CLASS__ = T;                                                  \
@@ -1696,8 +1592,6 @@ namespace gl {
   unsigned gl_DrawID;                                                   \
   unsigned gl_BaseInstance
 
-// A task shader that emits mesh workgroups. EmitMeshTasks snapshots the
-// payload into the work queue, and gl_WorkGroupID.x selects the instance.
 #define TASK_SHADER_EMIT(T,F)                                           \
   TASK_SHADER(T,F);                                                     \
   ::gl::detail::TaskEmitContext *__emit_context;                        \
@@ -1732,10 +1626,6 @@ namespace gl {
   unsigned gl_DrawID;                                                   \
   unsigned gl_BaseInstance
 
-// A mesh shader with an independent primitive limit. It writes unique
-// vertices to gl_Position and triangle indices to
-// gl_PrimitiveTriangleIndicesEXT, then sets gl_VertexCount and
-// gl_PrimitiveCount. Vertices can be shared inside one workgroup.
 #define MESH_SHADER_INDEXED(T,F)                                        \
   MESH_SHADER(T,F);                                                     \
   uvec3 *gl_PrimitiveTriangleIndicesEXT;                                \
@@ -1752,13 +1642,8 @@ namespace gl {
 
 #define MESH_PAYLOAD(...) TASK_PAYLOAD(__VA_ARGS__)
 
-// A workgroup shader. Its body is a coroutine: one invocation per local index.
-// GROUP_MAIN replaces void main(), and the body ends with co_return.
 #define GROUP_MAIN() ::gl::detail::WorkgroupTask main()
 
-// The group macros declare the workgroup dimensions X, Y and Z, the same
-// Vulkan local_size_x/y/z values as COMPUTE_SHADER. A 1D workgroup is
-// (N, 1, 1). Local IDs linearize x first.
 #define TASK_SHADER_GROUP(T,F,X,Y,Z)                                    \
   TASK_SHADER_EMIT(T,F);                                                \
   using __workgroup = void;                                             \
@@ -1789,13 +1674,6 @@ namespace gl {
   uvec3 gl_LocalInvocationID;                                           \
   ::gl::detail::BarrierAwaiter barrier() { return {}; }
 
-// Every compute shader uses GROUP_MAIN(). co_return completes an invocation.
-// co_await barrier() suspends it until the workgroup completes the phase.
-// The three dimensions are the Vulkan workgroup size local_size_x/y/z; a
-// 1D workgroup is COMPUTE_SHADER(Name, T, N, 1, 1). The runtime linearizes
-// the local IDs x first: gl_LocalInvocationIndex is
-// x + y*sizeX + z*sizeX*sizeY, and gl_GlobalInvocationID is
-// gl_WorkGroupID * gl_WorkGroupSize + gl_LocalInvocationID.
 #define COMPUTE_SHADER(T,F,X,Y,Z)                                       \
   using __CLASS__ = T;                                                  \
   static constexpr ::std::size_t __counter_base = __COUNTER__;          \
@@ -1842,10 +1720,6 @@ namespace gl {
     vec4* _ptr_gl_FragCoord;                                            \
   }
 
-// A fragment stage with an integer output: it adds gl_FragUint, one u32
-// per lane, stored unchanged into an R32_UINT target. The pair is checked
-// strictly: gl_FragUint output needs R32_UINT and vice versa; a mismatch
-// or a blend state throws instead of writing a wrong result silently.
 #define FRAGMENT_SHADER_UINT(T, F)                                      \
   FRAGMENT_SHADER(T, F);                                                 \
   using __uint_output = void;                                            \

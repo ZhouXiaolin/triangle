@@ -1,9 +1,3 @@
-// Real-time view with ray queried shadows.
-//
-// Drag orbits the camera, the wheel zooms, S toggles the shadows, space
-// toggles auto rotation, escape quits. The BVH stays valid while the camera
-// moves, so each frame rasterizes the scene and traces the shadow rays again.
-
 #include "rayquery_renderer.hpp"
 
 #include <MiniFB.h>

@@ -1,15 +1,5 @@
 #pragma once
 
-// Texture sampling for 3D shader code.
-//
-//   Texture3D  one volume resource with a runtime format and an optional mip
-//              chain. The caller owns the storage of every level.
-//
-// Sampling is trilinear at an explicit level. A fractional level blends the
-// two nearest mip levels, so a cone trace does not show a step where its
-// footprint crosses a mip boundary. The format decides how a texel becomes
-// vec4, as in Texture2D.
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -136,8 +126,6 @@ sample(Texture3D const& s, ::gl::vec3 uvw, float lod, Read read) {
                      mip_blend(lod, ::std::max(1, s.levels) - 1));
 }
 
-// The four channels of one texel share a SIMD register. The same generic
-// interpolation kernel also serves scalar formats and alpha-only sampling.
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
 struct RgbaSimd {
   __m128 v = _mm_setzero_ps();
@@ -152,9 +140,29 @@ struct RgbaSimd {
     return {result[0], result[1], result[2], result[3]};
   }
 };
+#elif defined(GL_LANE_NEON)
+struct RgbaSimd {
+  float32x4_t v = vdupq_n_f32(0.0f);
+
+  RgbaSimd operator+(RgbaSimd b) const { return {vaddq_f32(v, b.v)}; }
+  RgbaSimd operator-(RgbaSimd b) const { return {vsubq_f32(v, b.v)}; }
+  RgbaSimd operator*(float w) const { return {vmulq_f32(v, vdupq_n_f32(w))}; }
+
+  ::gl::vec4 rgba() const {
+    float result[4];
+    vst1q_f32(result, v);
+    return {result[0], result[1], result[2], result[3]};
+  }
+};
+
+inline RgbaSimd
+texel_rgba8_neon(void const *data, ::std::size_t index) {
+  auto p = static_cast<unsigned char const *>(data) + index * 4;
+  ::std::uint32_t bytes[4] = {p[0], p[1], p[2], p[3]};
+  return RgbaSimd{vcvtq_f32_u32(vld1q_u32(bytes))};
+}
 #endif
 
-// Fixed-format sampling for volume passes with precomputed mip schedules.
 inline ::gl::vec4
 sample_rgba8(Texture3D const& s, ::gl::vec3 uvw, MipBlend mip) {
   uvw = min(max(uvw, 0.0f), 1.0f);
@@ -167,12 +175,17 @@ sample_rgba8(Texture3D const& s, ::gl::vec3 uvw, MipBlend mip) {
       auto words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
       auto channels = _mm_unpacklo_epi16(words, _mm_setzero_si128());
       return RgbaSimd{_mm_mul_ps(_mm_cvtepi32_ps(channels), _mm_set1_ps(1.0f / 255.0f))};
+#elif defined(GL_LANE_NEON)
+      auto value = texel_rgba8_neon(data, index);
+      return RgbaSimd{vmulq_f32(value.v, vdupq_n_f32(1.0f / 255.0f))};
 #else
       return detail::read_texel<TextureFormat::RGBA8>(data, index);
 #endif
     });
   }, mip);
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+  return value.rgba();
+#elif defined(GL_LANE_NEON)
   return value.rgba();
 #else
   return value;
@@ -211,7 +224,7 @@ inline constexpr auto read_alpha_float = [](void const *data, ::std::size_t inde
   return static_cast<float const *>(data)[4 * index + 3];
 };
 
-} // namespace detail::texture3d
+}
 
 inline ::gl::vec4
 texture3d(Texture3D const& s, ::gl::vec3 const& uvw, float lod) {
@@ -229,7 +242,6 @@ texture3d_alpha(Texture3D const& s, ::gl::vec3 const& uvw, float lod) {
   return detail::texture3d::sample(s, uvw, lod, detail::texture3d::read_alpha8);
 }
 
-// Samples two alpha values at the same coordinate. Shared mip levels are read once.
 inline ::gl::vec2
 texture3d_alpha(Texture3D const& s, ::gl::vec3 const& uvw, ::gl::vec2 lod) {
   if (s.format == TextureFormat::RGBA32F)
@@ -237,8 +249,6 @@ texture3d_alpha(Texture3D const& s, ::gl::vec3 const& uvw, ::gl::vec2 lod) {
   return detail::texture3d::sample_alpha_pair(s, uvw, lod, detail::texture3d::read_alpha8);
 }
 
-// Read-only copy of the alpha channel of an RGBA8 or RGBA8_sRGB volume.
-// Store each cell's corners contiguously for repeated trilinear reads.
 class Texture3DAlpha8 {
 public:
   void
@@ -254,13 +264,16 @@ public:
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
       level.scale = _mm_setr_ps(float(level.width), float(level.height), float(level.depth), 0.0f);
       level.last = _mm_sub_ps(level.scale, _mm_set1_ps(1.0f));
+#elif defined(GL_LANE_NEON)
+      level.scale = vsetq_lane_f32(float(level.width),
+                    vsetq_lane_f32(float(level.height),
+                    vsetq_lane_f32(float(level.depth), vdupq_n_f32(0.0f), 2), 1), 0);
+      level.last = vsubq_f32(level.scale, vdupq_n_f32(1.0f));
 #endif
       auto data = static_cast<unsigned char const*>(l ? source.mip[l] : source.data);
       level.cells.clear();
       if (!source.data || !data || !source.width || !source.height || !source.depth)
         continue;
-      // Adjacent x positions share their yz corners. Duplicate the row's
-      // last texel so every sample can read both x positions in one load.
       auto row_width = level.width + 1;
       level.cells.resize(4 * row_width * level.height * level.depth);
       for (::std::size_t z=0; z<level.depth; ++z)
@@ -282,7 +295,6 @@ public:
 
   int levels() const { return count_; }
 
-  // uvw is in [0, 1] and the level is in [0, levels()).
   float
   sample(int l, ::gl::vec3 uvw) const {
     auto const& level = levels_[l];
@@ -296,6 +308,15 @@ public:
     auto x = ::std::size_t(_mm_cvtsi128_si32(index));
     auto y = ::std::size_t(_mm_cvtsi128_si32(_mm_srli_si128(index, 4)));
     auto z = ::std::size_t(_mm_cvtsi128_si32(_mm_srli_si128(index, 8)));
+#elif defined(GL_LANE_NEON)
+    auto uv = vsetq_lane_f32(uvw.x, vsetq_lane_f32(uvw.y,
+                  vsetq_lane_f32(uvw.z, vdupq_n_f32(0.0f), 2), 1), 0);
+    auto pixel = vmaxq_f32(vsubq_f32(vmulq_f32(uv, level.scale), vdupq_n_f32(0.5f)),
+                           vdupq_n_f32(0.0f));
+    auto index = vcvtq_s32_f32(vminq_f32(pixel, level.last));
+    auto x = ::std::size_t(vgetq_lane_s32(index, 0));
+    auto y = ::std::size_t(vgetq_lane_s32(index, 1));
+    auto z = ::std::size_t(vgetq_lane_s32(index, 2));
 #else
     auto pixel = max(uvw * ::gl::vec3(float(level.width), float(level.height), float(level.depth))
                      - 0.5f, 0.0f);
@@ -323,6 +344,16 @@ public:
     auto lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(words, zero));
     auto hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(words, zero));
     _mm_storeu_ps(rows, _mm_add_ps(lo, _mm_mul_ps(_mm_sub_ps(hi, lo), _mm_set1_ps(fx))));
+#elif defined(GL_LANE_NEON)
+    auto weights = vsubq_f32(pixel, vcvtq_f32_s32(index));
+    fx = vgetq_lane_f32(weights, 0);
+    fy = vgetq_lane_f32(weights, 1);
+    fz = vgetq_lane_f32(weights, 2);
+    auto bytes = vld1_u8(reinterpret_cast<unsigned char const*>(cell));
+    auto words = vmovl_u8(bytes);
+    auto lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(words)));
+    auto hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(words)));
+    vst1q_f32(rows, vaddq_f32(lo, vmulq_f32(vsubq_f32(hi, lo), vdupq_n_f32(fx))));
 #else
     fx = pixel.x - float(x);
     fy = pixel.y - float(y);
@@ -340,6 +371,8 @@ private:
     ::std::size_t width = 0, height = 0, depth = 0;
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
     __m128 scale, last;
+#elif defined(GL_LANE_NEON)
+    float32x4_t scale, last;
 #endif
     ::std::vector<unsigned char> cells;
   };
@@ -348,11 +381,6 @@ private:
   int count_ = 0;
 };
 
-// Read-only packed view of an RGBA8 volume. The eight corners of every
-// trilinear cell live in one 32-byte span, so a sample reads a single block
-// instead of eight scattered texels. Sampling matches sample_rgba8: the same
-// corner conversion, the same x-y-z interpolation order and the same mip
-// blend. Edge texels repeat, and a level without data reads as zero.
 class Texture3DRgba8 {
 public:
   void
@@ -365,8 +393,6 @@ public:
       level.width = ::std::max(::std::size_t(1), source.width >> l);
       level.height = ::std::max(::std::size_t(1), source.height >> l);
       level.depth = ::std::max(::std::size_t(1), source.depth >> l);
-      // The second x column of a row repeats the last texel, so the 32-byte
-      // span of the last column stays inside the row.
       level.row_width = level.width + 1;
       auto data = static_cast<unsigned char const*>(l ? source.mip[l] : source.data);
       level.cells.clear();
@@ -381,8 +407,6 @@ public:
           for (::std::size_t x=0; x<level.row_width; ++x) {
             auto offset = row * level.width + ::std::min(x, level.width - 1);
             auto* cell = level.cells.data() + 16 * (row * level.row_width + x);
-            // Each cell stores the four yz corners at its own texel; the
-            // x+1 corners are the next cell's.
             for (int corner=0; corner<4; ++corner) {
               auto index = offset + (corner & 1 ? dy : 0) + (corner & 2 ? dz : 0);
               ::std::memcpy(cell + 4 * corner, data + 4 * index, 4);
@@ -394,14 +418,14 @@ public:
 
   int levels() const { return count_; }
 
-  // uvw is clamped to [0, 1] and mip names the two levels to blend, as in
-  // the volume sampler.
   ::gl::vec4
   sample(::gl::vec3 uvw, detail::texture3d::MipBlend mip) const {
     uvw = min(max(uvw, 0.0f), 1.0f);
     auto value = detail::texture3d::sample_mips(
       [&](int level) { return sample_level(levels_[level], uvw); }, mip);
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
+    return value.rgba();
+#elif defined(GL_LANE_NEON)
     return value.rgba();
 #else
     return value;
@@ -414,10 +438,6 @@ private:
     ::std::vector<unsigned char> cells;
   };
 
-  // The pixel expression, floor and weight of sample_axis, so the weights
-  // round identically. The base is returned unclamped; the caller clamps the
-  // cell column and repeats the low corner when the base is negative, as
-  // sample_axis clamps lo and hi onto the same first texel.
   static ::std::pair<int, float>
   axis_coords(float uv, ::std::size_t size) {
     float pixel = uv * float(size) - 0.5f;
@@ -433,9 +453,6 @@ private:
     auto x = axis_coords(uvw.x, level.width);
     auto y = axis_coords(uvw.y, level.height);
     auto z = axis_coords(uvw.z, level.depth);
-    // A negative base puts lo and hi on the same first texel, so the high
-    // corner repeats the low one; the duplicated last column, row and slice
-    // already cover a base at the top edge.
     auto x0 = ::std::max(x.first, 0);
     auto y0 = ::std::max(y.first, 0);
     auto z0 = ::std::max(z.first, 0);
@@ -445,8 +462,6 @@ private:
     auto row = ::std::size_t(z0) * level.height + ::std::size_t(y0);
     auto cell = level.cells.data()
               + 16 * (row * level.row_width + ::std::size_t(x0));
-    // The span holds exactly the eight corners; all zero reads as zero,
-    // so skip the conversion and the lerp.
     __m128i block = _mm_or_si128(
         _mm_loadu_si128(reinterpret_cast<__m128i const*>(cell)),
         _mm_loadu_si128(reinterpret_cast<__m128i const*>(cell) + 1));
@@ -460,6 +475,48 @@ private:
       auto channels = _mm_unpacklo_epi16(words, _mm_setzero_si128());
       return detail::texture3d::RgbaSimd{
         _mm_mul_ps(_mm_cvtepi32_ps(channels), _mm_set1_ps(1.0f / 255.0f))};
+    };
+    auto row_lerp = [&](int dy, int dz) {
+      auto lo = corner(0, dy, dz);
+      auto hi = corner(hdx, dy, dz);
+      return lo + (hi - lo) * x.second;
+    };
+    auto slice = [&](int dz) {
+      auto lo = row_lerp(0, dz);
+      auto hi = row_lerp(hdy, dz);
+      return lo + (hi - lo) * y.second;
+    };
+    auto lo = slice(0);
+    auto hi = slice(hdz);
+    return lo + (hi - lo) * z.second;
+  }
+#elif defined(GL_LANE_NEON)
+  detail::texture3d::RgbaSimd
+  sample_level(Level const& level, ::gl::vec3 uvw) const {
+    if (level.cells.empty())
+      return {};
+    auto x = axis_coords(uvw.x, level.width);
+    auto y = axis_coords(uvw.y, level.height);
+    auto z = axis_coords(uvw.z, level.depth);
+    auto x0 = ::std::max(x.first, 0);
+    auto y0 = ::std::max(y.first, 0);
+    auto z0 = ::std::max(z.first, 0);
+    int hdx = x.first < 0 ? 0 : 1;
+    int hdy = y.first < 0 ? 0 : 1;
+    int hdz = z.first < 0 ? 0 : 1;
+    auto row = ::std::size_t(z0) * level.height + ::std::size_t(y0);
+    auto cell = level.cells.data()
+              + 16 * (row * level.row_width + ::std::size_t(x0));
+    auto block0 = vld1q_u8(reinterpret_cast<unsigned char const*>(cell));
+    auto block1 = vld1q_u8(reinterpret_cast<unsigned char const*>(cell) + 16);
+    auto combined = vorrq_u8(block0, block1);
+    if (vmaxvq_u8(combined) == 0)
+      return {};
+    auto corner = [&](int dx, int dy, int dz) {
+      auto value = detail::texture3d::texel_rgba8_neon(
+        cell + (dx * 4 + dy + dz * 2) * 4, 0);
+      return detail::texture3d::RgbaSimd{
+        vmulq_f32(value.v, vdupq_n_f32(1.0f / 255.0f))};
     };
     auto row_lerp = [&](int dy, int dz) {
       auto lo = corner(0, dy, dz);
@@ -518,7 +575,6 @@ private:
 
 namespace lane {
 
-// Per-lane trilinear sampling. One lane may sit on a different mip level.
 inline vec<4>
 texture3d(Texture3D const& s, vec<3> const& uvw, f lod) {
   float u[lane::width], v[lane::width], w[lane::width], l[lane::width];
@@ -541,13 +597,11 @@ texture3d(Texture3D const& s, vec<3> const& uvw, f lod) {
   return vec<4>(pack(out[0]), pack(out[1]), pack(out[2]), pack(out[3]));
 }
 
-} // namespace lane
+}
 
-// Convenience overload for shader code that names the texture in the gl
-// namespace rather than gl::lane.
 inline lane::vec4
 texture3d(Texture3D const& s, lane::vec3 const& uvw, lane::f lod) {
   return lane::texture3d(s, uvw, lod);
 }
 
-} // namespace gl
+}

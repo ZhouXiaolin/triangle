@@ -1,5 +1,6 @@
 #pragma once
 
+#include "page_decode_queue.hpp"
 #include "vgm_asset.hpp"
 #include "vmz8_decoder.hpp"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -716,6 +718,9 @@ struct vm_page_pool {
   std::vector<unsigned char> pending_mark;
   std::vector<unsigned> pending_list;
   std::vector<unsigned char> ready_defer_counts;
+  std::vector<unsigned char> decode_inflight;
+  std::map<unsigned, std::vector<std::uint8_t>> decode_deferred;
+  vm_page_decode_queue decode_queue;
   std::vector<unsigned char> peel_page_state;
   std::vector<unsigned> peel_queue;
   std::vector<unsigned> peel_rem_children;
@@ -759,6 +764,8 @@ struct vm_page_pool {
     prev_admitted.assign(total_pages, 0);
     pending_mark.assign(total_pages, 0);
     ready_defer_counts.assign(total_pages, 0);
+    decode_inflight.assign(total_pages, 0);
+    decode_queue.init(total_pages);
     peel_page_state.assign(total_pages, 0);
     peel_rem_children.assign(dag.group_count, 0);
     peel_group_gen.assign(dag.group_count, 0);
@@ -1701,6 +1708,18 @@ inline void vm_install_selected(vm_page_pool& pool, unsigned current_frame,
   pool.pending_list.swap(kept);
 }
 
+inline bool vm_drop_pending(vm_page_pool& pool, unsigned pid) {
+  std::size_t const n = pool.pending_list.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    if (pool.pending_list[i] != pid)
+      continue;
+    pool.pending_list[i] = pool.pending_list.back();
+    pool.pending_list.pop_back();
+    return true;
+  }
+  return false;
+}
+
 inline vm_stream_stats vm_stream_step_global(std::span<vm_page_pool*> pools,
                                              unsigned current_frame, unsigned budget) {
   vm_stream_stats stats;
@@ -1840,6 +1859,225 @@ inline vm_stream_stats vm_stream_step(vm_page_pool& pool, unsigned current_frame
                                       unsigned budget) {
   std::vector<vm_page_pool*> one{&pool};
   return vm_stream_step_global(std::span<vm_page_pool*>(one), current_frame, budget);
+}
+
+inline unsigned vm_drain_decodes(vm_page_pool& pool) {
+  unsigned rejected = 0;
+  for (vm_page_decode_queue::result& r : pool.decode_queue.drain()) {
+    if (r.page_id >= pool.total_pages)
+      continue;
+    pool.decode_inflight[r.page_id] = 0;
+    if (r.failed) {
+      pool.pending_mark[r.page_id] = 0;
+      pool.pending_list.erase(
+          ::std::remove(pool.pending_list.begin(), pool.pending_list.end(),
+                        r.page_id),
+          pool.pending_list.end());
+      pool.ready_defer_counts[r.page_id] = 0;
+      pool.decode_deferred.erase(r.page_id);
+      ++rejected;
+    } else {
+      pool.decode_deferred[r.page_id] = ::std::move(r.payload);
+    }
+  }
+  return rejected;
+}
+
+inline vm_stream_stats vm_stream_step_async(std::span<vm_page_pool*> pools,
+                                            std::span<VgmAsset const* const> assets,
+                                            unsigned current_frame, unsigned budget) {
+  vm_stream_stats stats;
+  if (pools.empty())
+    return stats;
+  bool const shared_mode = pools.front()->shared != nullptr;
+  unsigned committed_all = 0;
+  if (!shared_mode) {
+    for (vm_page_pool* p : pools)
+      committed_all += static_cast<unsigned>(p->pending_list.size());
+  }
+  std::vector<vm_pool_demand> demands(pools.size());
+  for (std::size_t i = 0; i < pools.size(); ++i) {
+    vm_collect_demand(*pools[i], current_frame, shared_mode, committed_all, demands[i]);
+    stats.requested_pages += demands[i].requested;
+    stats.blocked += demands[i].blocked;
+  }
+
+  for (vm_page_pool* p : pools)
+    stats.rejected += vm_drain_decodes(*p);
+
+  std::vector<vm_pending_entry> all;
+  for (std::size_t i = 0; i < pools.size(); ++i) {
+    vm_page_pool& pool = *pools[i];
+    for (unsigned pid : pool.pending_list) {
+      bool const demanded = demands[i].page_demanded[pid] != 0;
+      all.push_back(vm_pending_entry{unsigned(i), pid,
+          demanded ? std::max(1u, demands[i].page_prio[pid]) : 0u,
+          pool.asset.pages[pid].lod_level, demanded});
+    }
+    if (shared_mode) {
+      for (unsigned pid : demands[i].touched)
+        all.push_back(vm_pending_entry{unsigned(i), pid,
+            std::max(1u, demands[i].page_prio[pid]),
+            pool.asset.pages[pid].lod_level, true});
+    }
+  }
+  unsigned const n_assets = unsigned(pools.size());
+  unsigned const rr = current_frame % n_assets;
+  ::std::sort(all.begin(), all.end(), [&](vm_pending_entry const& a,
+                                          vm_pending_entry const& b) {
+    if (a.demanded != b.demanded)
+      return a.demanded > b.demanded;
+    if (a.prio != b.prio)
+      return a.prio > b.prio;
+    if (a.lod != b.lod)
+      return a.lod > b.lod;
+    unsigned const ra = (a.asset + rr) % n_assets;
+    unsigned const rb = (b.asset + rr) % n_assets;
+    if (ra != rb)
+      return ra < rb;
+    return a.pid < b.pid;
+  });
+  unsigned const take =
+      static_cast<unsigned>(std::min<std::size_t>(all.size(), budget));
+
+  std::vector<std::vector<unsigned char>> stamps;
+  if (shared_mode) {
+    vm_shared_blocks* shared = pools.front()->shared;
+    unsigned committed_blocks = 0;
+    for (vm_page_pool* p : pools)
+      for (unsigned pid : p->pending_list)
+        committed_blocks += p->page_block_count(pid);
+    unsigned free_left = shared->free_blocks();
+    free_left = committed_blocks >= free_left ? 0u : free_left - committed_blocks;
+    unsigned stale_left = 0;
+    std::vector<unsigned> active_prios;
+    for (vm_pool_demand const& d : demands) {
+      stale_left += d.stale_blocks;
+      active_prios.insert(active_prios.end(), d.active_prios.begin(),
+                          d.active_prios.end());
+    }
+    ::std::sort(active_prios.begin(), active_prios.end());
+    stamps.assign(pools.size(), std::vector<unsigned char>());
+    for (std::size_t i = 0; i < pools.size(); ++i)
+      stamps[i].assign(pools[i]->total_pages, 0);
+    std::size_t active_cursor = 0;
+    for (unsigned i = 0; i < take; ++i) {
+      vm_pending_entry const& e = all[i];
+      vm_page_pool& pool = *pools[e.asset];
+      if (pool.pending_mark[e.pid])
+        continue;
+      unsigned const blocks = pool.page_block_count(e.pid);
+      bool ok = false;
+      if (blocks <= free_left) {
+        free_left -= blocks;
+        ok = true;
+      } else if (blocks <= stale_left) {
+        stale_left -= blocks;
+        ok = true;
+      } else if (active_cursor < active_prios.size() &&
+                 static_cast<double>(e.prio) >
+                     static_cast<double>(active_prios[active_cursor]) * 3.5) {
+        ++active_cursor;
+        ok = true;
+      }
+      if (ok)
+        stamps[e.asset][e.pid] = 1;
+    }
+    for (std::size_t i = 0; i < pools.size(); ++i) {
+      unsigned admitted_new = 0;
+      for (unsigned pid : demands[i].touched)
+        if (stamps[i][pid])
+          ++admitted_new;
+      unsigned const blocked_i =
+          static_cast<unsigned>(demands[i].touched.size()) - admitted_new;
+      stats.blocked += blocked_i;
+      pools[i]->last_admission_clipped =
+          !demands[i].touched.empty() && blocked_i > 0;
+      vm_admit_append(*pools[i], demands[i].touched,
+                      std::span<unsigned char const>(stamps[i]),
+                      std::span<unsigned char const>(demands[i].page_demanded));
+    }
+  }
+
+  std::vector<std::vector<vm_install_item>> per_asset(n_assets);
+  std::vector<std::vector<unsigned>> per_asset_pending(n_assets);
+  for (unsigned i = 0; i < take; ++i) {
+    vm_pending_entry const& e = all[i];
+    vm_page_pool& pool = *pools[e.asset];
+    if (!pool.pending_mark[e.pid])
+      continue;
+    unsigned const prio = e.demanded ? std::max(1u, e.prio) : 0u;
+    auto deferred = pool.decode_deferred.find(e.pid);
+    if (deferred != pool.decode_deferred.end()) {
+      per_asset[e.asset].push_back(
+          vm_install_item{e.pid, deferred->second, prio});
+      per_asset_pending[e.asset].push_back(e.pid);
+      continue;
+    }
+    if (pool.decode_inflight[e.pid])
+      continue;
+    if (e.asset >= assets.size() || !assets[e.asset])
+      continue;
+    if (!pool.decode_queue.submit(*assets[e.asset], e.asset, e.pid)) {
+      vm_drop_pending(pool, e.pid);
+      pool.pending_mark[e.pid] = 0;
+      pool.ready_defer_counts[e.pid] = 0;
+      ++stats.rejected;
+      continue;
+    }
+    pool.decode_inflight[e.pid] = 1;
+  }
+
+  for (std::size_t i = 0; i < pools.size(); ++i) {
+    vm_page_pool& pool = *pools[i];
+    if (per_asset[i].empty())
+      continue;
+    vm_batch_stats const bs = pool.install_pages_batch(
+        std::span<vm_install_item const>(per_asset[i]), current_frame,
+        std::span<unsigned const>(demands[i].prot_list), false);
+    stats.installed += bs.installed;
+    stats.evicted += bs.evicted;
+    stats.rejected += bs.rejected;
+    std::vector<unsigned char> rej_stamp(pool.total_pages, 0);
+    for (unsigned pid : bs.rejected_ids)
+      rej_stamp[pid] = 1;
+    for (std::size_t j = 0; j < per_asset[i].size(); ++j) {
+      unsigned const pid = per_asset_pending[i][j];
+      pool.decode_inflight[pid] = 0;
+      if (!rej_stamp[pid]) {
+        pool.decode_deferred.erase(pid);
+        vm_drop_pending(pool, pid);
+        pool.pending_mark[pid] = 0;
+        pool.ready_defer_counts[pid] = 0;
+        continue;
+      }
+      unsigned const defers = pool.ready_defer_counts[pid];
+      bool const still_demanded = demands[i].page_demanded[pid] != 0;
+      if (still_demanded && defers < 24) {
+        pool.ready_defer_counts[pid] = static_cast<unsigned char>(defers + 1);
+        continue;
+      }
+      pool.decode_deferred.erase(pid);
+      vm_drop_pending(pool, pid);
+      pool.pending_mark[pid] = 0;
+      pool.ready_defer_counts[pid] = 0;
+      if (still_demanded)
+        pool.evicted_at_camera_epoch[pid] = pool.camera_epoch;
+    }
+    std::vector<unsigned> kept;
+    kept.reserve(pool.pending_list.size());
+    for (unsigned p : pool.pending_list)
+      if (pool.pending_mark[p])
+        kept.push_back(p);
+    pool.pending_list.swap(kept);
+  }
+
+  for (vm_page_pool* p : pools)
+    std::fill(p->batch_protect.begin(), p->batch_protect.end(), 0);
+  stats.pending_pages = 0;
+  for (vm_page_pool* p : pools)
+    stats.pending_pages += static_cast<unsigned>(p->pending_list.size());
+  return stats;
 }
 
 }

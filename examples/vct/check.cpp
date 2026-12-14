@@ -1,15 +1,3 @@
-// Numerical checks for the VCT cone tracers. No assets and no GPU: the file
-// includes the renderer source so the internal trace functions are reachable
-// without a production API, and every volume is a small synthetic RGBA8 field.
-//
-// Each check compares the float tracer against an independent double reference:
-// hand composites, the opacity-correction formula 1-(1-alpha)^(ds/d_mip)
-// evaluated in double, the quadrature formula, and closed-form bounds. The
-// tests never re-run a production function as its own oracle. Synthetic fields
-// obey 0 <= rgb channel <= alpha <= 1. Tolerances are 1e-5..1e-4.
-//
-// Build (CMake target vct_check) or by hand with clang-cl and /fp:fast.
-
 #include "vct_renderer.cpp"
 
 #include <algorithm>
@@ -69,8 +57,6 @@ unit_normal(Rng& rng) {
   return len > 1e-3f ? n / len : ::gl::vec3(0.0f, 0.0f, 1.0f);
 }
 
-// A synthetic volume plus the packed sampler the tracers read. Level 0 is
-// filled from a callback.
 struct TestVolume {
   vct::Volume vol;
   ::gl::Texture3DRgba8 packed;
@@ -114,8 +100,6 @@ make_constant(unsigned dim, ::gl::vec3 lo, ::gl::vec3 hi, int r, int g, int b,
   });
 }
 
-// A two-level volume: level 0 and level 1 each hold one constant premultiplied
-// colour. The mip-blend check reads both levels at once.
 TestVolume
 make_two_level_volume(unsigned dim, ::gl::vec3 lo, ::gl::vec3 hi, int r0,
                       int g0, int b0, int a0, int r1, int g1, int b1, int a1) {
@@ -143,8 +127,6 @@ make_two_level_volume(unsigned dim, ::gl::vec3 lo, ::gl::vec3 hi, int r0,
   return tv;
 }
 
-// Level-0 cone schedule. Each entry is (distance, ds); voxel sets the mip
-// correction width. inverse_radius only matters for samples outside the volume.
 vct::ConeSchedule
 cone_schedule(float voxel,
               ::std::initializer_list<::std::pair<float, float>> entries) {
@@ -157,7 +139,6 @@ cone_schedule(float voxel,
   return s;
 }
 
-// A single cone step that blends two mip levels, for the per-level check.
 vct::ConeSchedule
 cone_schedule_mip(float voxel, float distance, float ds, int level,
                   float mip_weight) {
@@ -169,7 +150,6 @@ cone_schedule_mip(float voxel, float distance, float ds, int level,
   return s;
 }
 
-// Level-0 specular schedule. Each entry is (distance, ds).
 vct::SpecularSchedule
 specular_schedule(::std::initializer_list<::std::pair<float, float>> entries) {
   vct::SpecularSchedule s;
@@ -180,9 +160,6 @@ specular_schedule(::std::initializer_list<::std::pair<float, float>> entries) {
   return s;
 }
 
-// Double-precision trilinear sample of one channel, matching the volume's
-// uvw->texel definition: pixel = uv*size - 0.5, edge-clamped floor and weight
-// per axis, x-y-z blend order. base is the level-0 byte block (z*y*x major).
 double
 sample_double(::std::uint8_t const* base, unsigned dim, double u, double v,
               double w, int ch) {
@@ -211,12 +188,6 @@ sample_double(::std::uint8_t const* base, unsigned dim, double u, double v,
   return slice(zlo) + (slice(zhi) - slice(zlo)) * zw;
 }
 
-// ---------------------------------------------------------------------------
-// (a) The opacity-correction exponent. ds/d_mip = 1 leaves alpha unchanged;
-// other ratios match the independent double formula 1-(1-alpha)^ratio. The
-// premultiplied rgb scales by alpha'/alpha, so the un-premultiplied radiance is
-// preserved, and alpha 0 returns zero rgb.
-// ---------------------------------------------------------------------------
 void
 test_alpha_correction() {
   ::std::printf("test_alpha_correction\n");
@@ -236,7 +207,7 @@ test_alpha_correction() {
                    1e-6);
 
   ::gl::vec4 s(0.30f, 0.20f, 0.10f, 0.50f);
-  ::gl::vec4 c = vct::correct_opacity(s, 0.5f, 1.0f);  // ratio 0.5
+  ::gl::vec4 c = vct::correct_opacity(s, 0.5f, 1.0f);
   double a = 0.5, ratio = 0.5;
   double a_corr = 1.0 - ::std::pow(1.0 - a, ratio);
   double scale = a_corr / a;
@@ -244,7 +215,6 @@ test_alpha_correction() {
   expect_close("corr g", c.y, 0.20 * scale, 1e-5);
   expect_close("corr b", c.z, 0.10 * scale, 1e-5);
   expect_close("corr a", c.w, a_corr, 1e-5);
-  // Un-premultiplied radiance rgb/alpha is unchanged by the correction.
   expect_close("radiance r kept", c.x / c.w, 0.30 / 0.50, 1e-5);
   expect_close("radiance g kept", c.y / c.w, 0.20 / 0.50, 1e-5);
   expect_close("radiance b kept", c.z / c.w, 0.10 / 0.50, 1e-5);
@@ -255,12 +225,6 @@ test_alpha_correction() {
   expect_close("alpha0 a", z.w, 0.0, 1e-6);
 }
 
-// ---------------------------------------------------------------------------
-// (b) Front-to-back transmission of premultiplied layers with the opacity
-// correction. Three slabs of distinct colour; each layer alpha is rescaled to
-// the step and rgb scales by alpha'/alpha. Hand recursion in double. An opaque
-// first layer closes the march.
-// ---------------------------------------------------------------------------
 void
 test_premult_transmission() {
   ::std::printf("test_premult_transmission\n");
@@ -274,10 +238,7 @@ test_premult_transmission() {
                             out[0] = 10; out[1] = 20; out[2] = 110; out[3] = 120;
                           }
                         });
-  float voxel = tv.voxel;   // 0.125
-  // The samples sit 0.25 apart, so each step integrates to the next sample and
-  // the last reaches the 1.0 edge: ds = 0.25, ratio = ds / d_mip = 0.25 / 0.125
-  // = 2 at level 0.
+  float voxel = tv.voxel;
   float ds = 0.25f;
   auto cone = cone_schedule(voxel, {{0.25f, ds}, {0.5f, ds}, {0.75f, ds}});
   ::gl::vec3 out = vct::trace_cone(tv.packed, ::gl::vec3(0.0f, 0.5f, 0.5f),
@@ -303,8 +264,6 @@ test_premult_transmission() {
   expect_close("transmit g", out.y, tg, 1e-4);
   expect_close("transmit b", out.z, tb, 1e-4);
 
-  // An opaque first layer (alpha 1) closes the march: the red slab behind is
-  // dropped.
   auto opaque = make_volume(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f),
                             [](int x, int, int, unsigned char out[4]) {
                               if (x < 4) {
@@ -314,9 +273,6 @@ test_premult_transmission() {
                                 out[0] = 255; out[1] = out[2] = 0; out[3] = 255;
                               }
                             });
-  // Samples 0.25 and 0.75 are 0.5 apart. The opaque first sample closes the
-  // march, so ds only sets the correction of the first sample, which alpha 1
-  // leaves unchanged.
   auto cone2 = cone_schedule(opaque.voxel, {{0.25f, 0.5f}, {0.75f, 0.5f}});
   ::gl::vec3 o = vct::trace_cone(opaque.packed, ::gl::vec3(0.0f, 0.5f, 0.5f),
                                  ::gl::vec3(1.0f, 0.0f, 0.0f), opaque.lo,
@@ -328,19 +284,13 @@ test_premult_transmission() {
   expect_true("red slab not present", o.x < grey + 0.05);
 }
 
-// ---------------------------------------------------------------------------
-// (c) Per-level mip correction. Level 0 and level 1 hold different premultiplied
-// colours and alphas. Each level is corrected at its own voxel width, then the
-// two corrected samples are blended. Blending first and correcting once would
-// give a different, wrong answer.
-// ---------------------------------------------------------------------------
 void
 test_mip_per_level() {
   ::std::printf("test_mip_per_level\n");
   auto tv = make_two_level_volume(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 60,
                                   30, 15, 200, 10, 60, 40, 80);
-  float voxel = tv.voxel;    // 0.125
-  float ds = 0.1875f;        // ratio 1.5 at level 0, 0.75 at level 1
+  float voxel = tv.voxel;
+  float ds = 0.1875f;
   auto cone = cone_schedule_mip(voxel, 0.25f, ds, 0, 0.5f);
   ::gl::vec3 out = vct::trace_cone(tv.packed, ::gl::vec3(0.5f, 0.5f, 0.5f),
                                    ::gl::vec3(1.0f, 0.0f, 0.0f), tv.lo, tv.inv,
@@ -359,7 +309,6 @@ test_mip_per_level() {
   expect_close("mip g", out.y, eg, 1e-4);
   expect_close("mip b", out.z, eb, 1e-4);
 
-  // The wrong order (blend the raw levels, then correct once) must differ.
   double ab = (a0 + a1) * 0.5;
   double abc = 1.0 - ::std::pow(1.0 - ab, ratio0);
   double wr = (r0 + r1) * 0.5 * (abc / ab);
@@ -371,11 +320,6 @@ test_mip_per_level() {
                   ::std::fabs(out.z - wb) > 1e-3);
 }
 
-// ---------------------------------------------------------------------------
-// (d1) The diffuse cone schedule. The step never exceeds the cone footprint
-// diameter, consecutive samples are exactly ds apart, and the last step is
-// truncated to the cutoff.
-// ---------------------------------------------------------------------------
 void
 test_cone_schedule() {
   ::std::printf("test_cone_schedule\n");
@@ -402,18 +346,13 @@ test_cone_schedule() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// (d2) A constant opaque field reads back as itself: an alpha of 1 is left
-// unchanged by the correction, so sum/9 of nine identical cones is L.
-// ---------------------------------------------------------------------------
 void
 test_constant_opaque_indirect() {
   ::std::printf("test_constant_opaque_indirect\n");
-  // dim 32 keeps the cone-base offset inside the volume; voxel is the real cell.
   auto tv = make_constant(32, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 90, 160, 220,
                           255);
-  float voxel = tv.voxel;  // 1/32
-  auto cone = cone_schedule(voxel, {{0.05f, voxel}});  // ds = voxel, ratio 1
+  float voxel = tv.voxel;
+  auto cone = cone_schedule(voxel, {{0.05f, voxel}});
   Rng rng(0x9E3779B97F4A7C15ull);
   for (int t = 0; t < 8; ++t) {
     ::gl::vec3 n = unit_normal(rng);
@@ -427,18 +366,10 @@ test_constant_opaque_indirect() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// (d3) The nine diffuse cones over a linear field. The mean is computed
-// analytically in double from the stratification formula and the real
-// uvw->texel mapping; the constant field alpha gives one correction scale.
-// Neither trace_cone nor kHemisphereDir feeds the reference.
-// ---------------------------------------------------------------------------
 void
 test_linear_field_quadrature() {
   ::std::printf("test_linear_field_quadrature\n");
 
-  // The nine z weights, u = (i+0.5)/9, z = sqrt(1-u). Their mean is
-  // 0.668664662639464; the exact cosine-PDF mean is E[z] = 2/3.
   double sum_z = 0.0;
   for (int i = 0; i < 9; ++i) {
     double u = (double(i) + 0.5) / 9.0;
@@ -446,10 +377,6 @@ test_linear_field_quadrature() {
   }
   expect_close("mean z", sum_z / 9.0, 0.668664662639464, 1e-12);
 
-  // dim 32 keeps the cone-base offset (voxel * 3.828) and the 0.05 sample
-  // distance inside the unit volume. voxel is the real cell, 1/32, so the mip
-  // width and the offset share one world unit. The linear rgb tops out at
-  // 4*31+8 = 132, at or below the alpha of 200.
   auto tv = make_volume(32, ::gl::vec3(0.0f), ::gl::vec3(1.0f),
                         [](int x, int y, int z, unsigned char out[4]) {
                           out[0] = (unsigned char)(4 * x + 8);
@@ -458,13 +385,12 @@ test_linear_field_quadrature() {
                           out[3] = 200;
                         });
   auto* base = tv.vol.level(0);
-  float voxel = tv.voxel;   // 1/32
-  float ds = voxel * 0.5f;  // ratio 0.5 at level 0
+  float voxel = tv.voxel;
+  float ds = voxel * 0.5f;
   auto cone = cone_schedule(voxel, {{0.05f, ds}});
   ::gl::vec3 p(0.5f, 0.5f, 0.5f);
   Rng rng(0xBF58476D1CE4E5B9ull);
 
-  // Constant field alpha, so the correction is one scale on every sample.
   double a = 200.0 / 255.0;
   double scale = (1.0 - ::std::pow(1.0 - a, double(ds) / voxel)) / a;
 
@@ -508,34 +434,22 @@ test_linear_field_quadrature() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// (e) Specular. An opaque field stays at or below its own radiance. A
-// partial-premultiplied field over a custom fixed schedule follows the
-// premultiplied recursion with the per-step opacity correction, computed
-// independently in double.
-// ---------------------------------------------------------------------------
 void
 test_specular_partial() {
   ::std::printf("test_specular_partial\n");
   ::gl::vec3 p(0.5f, 0.5f, 0.5f);
   ::gl::vec3 n(0.0f, 0.0f, 1.0f);
-  ::gl::vec3 dir(0.0f, 0.0f, -1.0f);  // march back through the volume
-  // dim 32 keeps the reflection start (voxel * 8) and every sample inside the
-  // unit volume. voxel is the real cell, 1/32, so the mip width, the offset and
-  // the step lengths share one world unit.
+  ::gl::vec3 dir(0.0f, 0.0f, -1.0f);
   auto opaque = make_constant(32, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 128, 102,
                               77, 255);
   auto partial = make_constant(32, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 90, 60,
                                30, 120);
-  float voxel = opaque.voxel;  // 1/32
+  float voxel = opaque.voxel;
   double lr = 128 / 255.0, lg = 102 / 255.0, lb = 77 / 255.0;
   {
     auto sched = vct::make_specular_schedule(2.2f, voxel, 0);
     ::gl::vec3 out = vct::trace_specular(opaque.packed, p, n, dir, opaque.lo,
                                          opaque.inv, voxel, sched);
-    // The field is opaque, so the correction is identity and the first sample
-    // closes the march: the composite must equal the radiance L exactly.
-    // A per-step decay blend would fall short, so ==L rejects that.
     expect_close("opaque r == L", out.x, lr, 1e-4);
     expect_close("opaque g == L", out.y, lg, 1e-4);
     expect_close("opaque b == L", out.z, lb, 1e-4);
@@ -543,10 +457,7 @@ test_specular_partial() {
 
   double a = 120 / 255.0;
   double Lr = 90 / 120.0, Lg = 60 / 120.0, Lb = 30 / 120.0;
-  double sr = 90 / 255.0, sg = 60 / 255.0, sb = 30 / 255.0;  // stored premult
-  // Each step's ds is the gap to the next sample: 0.05->0.058 (0.008),
-  // 0.058->0.068 (0.010), 0.068->0.080 (0.012); the last integrates to the
-  // 0.094 endpoint (ds 0.014). d_mip = voxel at level 0.
+  double sr = 90 / 255.0, sg = 60 / 255.0, sb = 30 / 255.0;
   auto sched = specular_schedule({{0.05f, 0.008f}, {0.058f, 0.010f},
                                   {0.068f, 0.012f}, {0.080f, 0.014f}});
   ::gl::vec3 out = vct::trace_specular(partial.packed, p, n, dir, partial.lo,
@@ -569,18 +480,13 @@ test_specular_partial() {
                                      out.z <= Lb + 1e-4);
 }
 
-// ---------------------------------------------------------------------------
-// (f) Shadow. One step's tap alpha is rescaled to the step length at that mip's
-// voxel width, the tap weight is applied, and the smooth response is unchanged.
-// The target stop can truncate the last step. An empty volume is fully lit.
-// ---------------------------------------------------------------------------
 void
 test_shadow_correction() {
   ::std::printf("test_shadow_correction\n");
   auto tv = make_constant(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 0, 0, 0, 128);
   ::gl::Texture3DAlpha8 opacity;
   opacity.build(tv.vol.texture);
-  float voxel = tv.voxel;  // 0.125
+  float voxel = tv.voxel;
   double a = 128.0 / 255.0;
   ::gl::vec3 p(0.5f, 0.5f, 0.1f), n(0.0f, 0.0f, 1.0f), dir(0.0f, 0.0f, 1.0f);
 
@@ -592,14 +498,12 @@ test_shadow_correction() {
     steps[0].count = 1;
     return steps;
   };
-  // The response of an accumulated opacity acc, in double.
   auto response = [](double acc) {
     double t = ::std::min(::std::max(acc * 1.4, 0.0), 1.0);
     t = t * t * (3.0 - 2.0 * t);
     return 1.0 - (t > 0.0 ? ::std::pow(t, 1.0 / 1.4) : 0.0);
   };
 
-  // Single step, not truncated.
   {
     float ds = 0.0625f, weight = 0.15f;
     auto steps = one_step(0.3f, ds, weight);
@@ -608,18 +512,16 @@ test_shadow_correction() {
     double a_corr = 1.0 - ::std::pow(1.0 - a, double(ds) / voxel);
     expect_close("shadow single", out, response(weight * a_corr), 1e-4);
   }
-  // The target stop truncates the step: ds = min(step.ds, stop - distance).
   {
     float ds_full = 0.5f, weight = 0.15f, stop = 0.5f;
     auto steps = one_step(0.3f, ds_full, weight);
-    float target = stop + 16.0f * voxel;  // stop = target - 16*voxel
+    float target = stop + 16.0f * voxel;
     float out = vct::trace_shadow(opacity, steps, p, n, dir, target, tv.lo,
                                   tv.inv, voxel);
-    double ds = stop - 0.3f;  // 0.2
+    double ds = stop - 0.3f;
     double a_corr = 1.0 - ::std::pow(1.0 - a, ds / voxel);
     expect_close("shadow truncated", out, response(weight * a_corr), 1e-4);
   }
-  // An opaque sample with a heavy tap weight saturates the early return.
   {
     auto opaque = make_constant(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 0, 0, 0,
                                 255);
@@ -630,7 +532,6 @@ test_shadow_correction() {
                                   opaque.lo, opaque.inv, voxel);
     expect_close("shadow opaque saturate", out, 0.0, 1e-6);
   }
-  // An empty volume is fully lit.
   {
     auto empty = make_constant(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 0, 0, 0, 0);
     ::gl::Texture3DAlpha8 empty_alpha;
@@ -642,21 +543,10 @@ test_shadow_correction() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// (f2) The shadow schedule geometry. The march integrates opacity out to a
-// 2.5 world-unit cutoff. Every step's ds is capped at the remaining distance
-// to the cutoff, consecutive samples are exactly ds apart, and the last valid
-// step reaches the cutoff. The cutoff and the start are independent
-// constants; shadow_steps is never run as its own oracle. The schedule is a
-// fixed array without a count, so the test enumerates valid steps the same
-// way trace_shadow does: until distance <= 0.
-// ---------------------------------------------------------------------------
 void
 test_shadow_schedule_cutoff() {
   ::std::printf("test_shadow_schedule_cutoff\n");
   constexpr float cutoff = 2.5f;
-  // levels 7 matches the production dim-64 volume; the taps do not feed the
-  // step geometry, only the mip levels they address.
   float const voxels[] = { 0.03125f, 0.0625f, 0.125f };
   for (float voxel : voxels) {
     auto steps = vct::shadow_steps(7, voxel);
@@ -669,9 +559,6 @@ test_shadow_schedule_cutoff() {
     ::std::snprintf(tag, sizeof tag, "voxel %.5f starts at 3*voxel", voxel);
     expect_close(tag, steps[0].distance, 3.0f * voxel, 1e-6);
 
-    // ds stays inside the remaining distance to the cutoff, and the samples
-    // are exactly ds apart: the march advances by the actual step, not the
-    // uncapped advance.
     bool capped = true;
     for (unsigned i = 0; i < count; ++i) {
       auto const& s = steps[i];
@@ -684,7 +571,6 @@ test_shadow_schedule_cutoff() {
     ::std::snprintf(tag, sizeof tag, "voxel %.5f ds capped at cutoff", voxel);
     expect_true(tag, capped);
 
-    // The last valid step integrates exactly to the cutoff.
     if (count > 0) {
       auto const& last = steps[count - 1];
       ::std::snprintf(tag, sizeof tag, "voxel %.5f last step reaches cutoff",
@@ -694,11 +580,6 @@ test_shadow_schedule_cutoff() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// (g) Empty field, range and finite values. Every tracer returns zero on an
-// empty volume, stays within the field radiance on a bright one, and never
-// produces a non-finite value, including a sample outside the volume.
-// ---------------------------------------------------------------------------
 void
 test_empty_and_bounds() {
   ::std::printf("test_empty_and_bounds\n");
@@ -720,17 +601,13 @@ test_empty_and_bounds() {
   expect_close("empty indirect", ::gl::length(ind), 0.0, 1e-6);
   expect_close("empty specular", ::gl::length(s), 0.0, 1e-6);
 
-  // Bright opaque field: bounded by the brightest channel and finite. dim 32
-  // keeps the reflection start (voxel * 8) inside the volume; voxel is the cell.
   auto bright = make_constant(32, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 255, 200,
                               128, 255);
-  // Samples 0.2 apart; ds matches the gap, the last reaches the 0.7 endpoint.
   auto cone2 = cone_schedule(bright.voxel,
                              {{0.1f, 0.2f}, {0.3f, 0.2f}, {0.5f, 0.2f}});
   ::gl::vec3 bc = vct::trace_cone(bright.packed, ::gl::vec3(0.0f, 0.5f, 0.5f),
                                   ::gl::vec3(1.0f, 0.0f, 0.0f), bright.lo,
                                   bright.inv, cone2);
-  // Samples 0.05 apart; ds matches the gap.
   auto bs = specular_schedule({{0.05f, 0.05f}, {0.1f, 0.05f}});
   ::gl::vec3 bsp = vct::trace_specular(bright.packed,
                                        ::gl::vec3(0.5f, 0.5f, 0.5f),
@@ -745,8 +622,6 @@ test_empty_and_bounds() {
   expect_true("cone bounded and finite", bounded(bc, 1.0));
   expect_true("specular bounded and finite", bounded(bsp, 1.0));
 
-  // A sample outside the volume fades over the remaining radius and stays
-  // finite and within the field.
   auto edge = make_constant(8, ::gl::vec3(0.0f), ::gl::vec3(1.0f), 200, 100, 50,
                             255);
   auto cone3 = cone_schedule(edge.voxel, {{0.95f, 0.2f}});
@@ -756,26 +631,16 @@ test_empty_and_bounds() {
   expect_true("edge bounded and finite", bounded(oc, 1.0));
 }
 
-// ---------------------------------------------------------------------------
-// (h) Direct-light visibility. The shadow trace returns a visibility in
-// [0, 1] and the shading multiplies it by the cosine angle, so the light is
-// scaled, not clamped. Visibility 0.5 with cosine 0.2 gives 0.1; the old
-// min(shadow, angle) gave 0.2 there and ignored the partial occlusion.
-// Visibility 1 keeps the angle unchanged. The expected values are literals;
-// the production ShadeProgram is never run as an oracle.
-// ---------------------------------------------------------------------------
 void
 test_direct_visibility() {
   ::std::printf("test_direct_visibility\n");
 
-  // The discriminating case: partial visibility with a small angle.
   float visibility = 0.5f, cosine = 0.2f;
   float product = visibility * cosine;
   float minimum = ::std::min(visibility, cosine);
   expect_close("vis 0.5 cos 0.2", product, 0.1, 1e-6);
   expect_true("min would not occlude", minimum > product + 1e-3f);
 
-  // Visibility 1 keeps every angle in range unchanged.
   float const angles[] = { 0.0f, 0.05f, 0.2f, 0.5f, 0.9f, 1.0f };
   for (float angle : angles) {
     char tag[64];
@@ -783,26 +648,13 @@ test_direct_visibility() {
     expect_close(tag, 1.0f * angle, angle, 1e-6);
   }
 
-  // Visibility 0 removes the light.
   expect_close("vis 0 removes light", 0.0f * cosine, 0.0f, 1e-6);
 }
 
-// ---------------------------------------------------------------------------
-// (i) Specular shadow response. The glint feeds the unoccluded specular angle
-// through the pow, then scales the result by the shadow visibility. Folding
-// the shadow into the angle before the pow is wrong: angle 0.8, visibility
-// 0.5, exponent 2 gives the correct 0.5*pow(0.8,2)=0.32, but the folded
-// pow(0.8*0.5,2)=0.16. Visibility 1 keeps the value; visibility 0 removes it.
-// The shadow trace must also run for a pure specular material (kd = 0) whose
-// specular term contributes, which the old diffuse-only gate missed. The
-// production ShadeProgram is never run as an oracle.
-// ---------------------------------------------------------------------------
 void
 test_specular_shadow_response() {
   ::std::printf("test_specular_shadow_response\n");
 
-  // Correct placement scales the pow result by the shadow; the wrong one
-  // folds the shadow into the angle before the pow.
   auto scaled = [](float angle, float shadow, float exponent) {
     return shadow * ::std::pow(angle, exponent);
   };
@@ -818,15 +670,11 @@ test_specular_shadow_response() {
               ::std::fabs(scaled(angle, 0.5f, exponent) -
                           folded(angle, 0.5f, exponent)) > 0.1f);
 
-  // Visibility 1 keeps the unoccluded glint; visibility 0 removes it.
   expect_close("glint vis 1 keeps value", scaled(angle, 1.0f, exponent),
                ::std::pow(angle, exponent), 1e-6);
   expect_close("glint vis 0 removes glint", scaled(angle, 0.0f, exponent), 0.0,
                1e-6);
 
-  // Shadow gating: trace when a direct diffuse OR specular/refractive term
-  // contributes. A pure specular material (kd = 0, reflectivity > 0) with a
-  // contributing specular angle is still shadowed even at diffuse angle 0.
   auto needs_shadow = [](float diffuse_angle, float kd, float transparency,
                          float specular_angle, float reflectivity) {
     return (diffuse_angle * kd * (1.0f - transparency) +
@@ -838,14 +686,13 @@ test_specular_shadow_response() {
               needs_shadow(0.5f, 1.0f, 0.0f, 0.0f, 0.0f));
   expect_true("no contribution skips shadow",
               !needs_shadow(0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-  // The previous diffuse-only gate was false for that pure specular case.
   auto old_gate = [](float diffuse_angle, float transparency) {
     return diffuse_angle * (1.0f - transparency) > 0.0f;
   };
   expect_true("old diffuse-only gate missed it", !old_gate(0.0f, 0.0f));
 }
 
-} // namespace
+}
 
 int
 main() {
@@ -866,4 +713,4 @@ main() {
                 comparisons, max_diff, failures);
   ::std::printf("%s\n", failures == 0 ? "ALL PASS" : "FAILURES");
   return failures == 0 ? 0 : 1;
-}
+}

@@ -1,4 +1,3 @@
-// Numeric checks need no assets. Pass assets/vct for the render checks.
 #include "ddgi_renderer.hpp"
 #include "probes.hpp"
 #include <cstdio>
@@ -28,7 +27,6 @@ int main(int argc, char** argv) {
       require(::gl::length(oct_decode(oct_encode(n)) - n) < 1e-5f, "octahedral direction round trip");
       require(::gl::length(constant.sample(n) - vec3(2.0f, 3.0f, 4.0f)) < 1e-5f, "constant irradiance at folded edges");
     }
-    // Constant incident radiance integrates to pi irradiance, not 2*pi.
     float integral = 0.0f;
     for (unsigned i = 0; i < 4096; ++i)
       integral += std::max(fibonacci_direction(i, 4096).y, 0.0f);
@@ -72,8 +70,6 @@ int main(int argc, char** argv) {
       renderer.render(pixels, 0.0f);
       double indirect = luminance(image);
       require(indirect > direct + 2.0, "GI adds no visible diffuse light");
-      // The reference glass head is cyan and continuous. A recursive ideal
-      // mirror implementation passed the GI checks but left black speckles.
       renderer.set_specular(true);
       renderer.render(pixels, 0.0f);
       unsigned dark_pixels = 0, glass_pixels = 0;
@@ -114,8 +110,6 @@ int main(int argc, char** argv) {
       auto unshadowed = image;
       renderer.set_shadows(true);
       renderer.render(pixels, 0.0f);
-      // These pixels see the ceiling above the lamp, the floor below the
-      // translucent head, and the floor in the opaque rabbit shadow.
       unsigned ceiling = (19 * 96 + 48) * 4;
       unsigned floor = (84 * 96 + 52) * 4;
       unsigned rabbit = (77 * 96 + 70) * 4;

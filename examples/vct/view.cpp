@@ -1,10 +1,3 @@
-// Interactive view of the reference voxel cone tracing scene.
-//
-// Drag orbits the camera, the wheel zooms. S toggles the voxel traced shadows,
-// B toggles the glass refraction cone, G toggles the voxel indirect light, R
-// toggles the voxel glossy reflection. Space toggles auto rotation. Escape
-// quits. The volume is built once; only the shading changes per frame.
-
 #include "vct_renderer.hpp"
 
 #include <MiniFB.h>
@@ -23,8 +16,6 @@ main(int argc, char **argv) {
 
   vct::Renderer renderer(assets, 660, 660, voxel_dim);
 
-  // A still view repeats the last frame, so the window stays responsive while
-  // the camera rests.
   renderer.set_cache(true);
 
   int width = renderer.width();

@@ -310,12 +310,17 @@ struct AssetRuntime {
     unsigned const upper =
         ::std::min(std::uint64_t(asset.header.total_clusters) * inst,
                    std::uint64_t(kMaxVisibleCap));
-    max_visible = upper ? upper : 1u;
-    visible_list.assign(max_visible, vm_visible_cluster{});
-    occ_candidates.assign(max_visible, vm_occ_candidate{});
-    surv_tris.assign(kMaxSurvTris, vm_surv_triangle{});
-    shadow_visible_list.assign(max_visible, vm_visible_cluster{});
-    shadow_surv_tris.assign(kMaxSurvTris, vm_surv_triangle{});
+    unsigned const new_max = upper ? upper : 1u;
+    if (new_max > visible_list.size()) {
+      visible_list.resize(new_max, vm_visible_cluster{});
+      occ_candidates.resize(new_max, vm_occ_candidate{});
+      shadow_visible_list.resize(new_max, vm_visible_cluster{});
+    }
+    if (surv_tris.size() < kMaxSurvTris)
+      surv_tris.resize(kMaxSurvTris, vm_surv_triangle{});
+    if (shadow_surv_tris.size() < kMaxSurvTris)
+      shadow_surv_tris.resize(kMaxSurvTris, vm_surv_triangle{});
+    max_visible = new_max;
     refresh_pointers();
   }
 
@@ -370,7 +375,27 @@ struct Renderer::Impl {
   float distance = 12.0f;
   vec3 target{0.0f};
   float scene_diagonal = 10.0f;
+  float scene_radius = 10.0f;
   bool camera_moved = false;
+  vec3 cam_eye{0.0f};
+  vec3 cam_target{0.0f};
+  vec3 cam_up{0.0f, 1.0f, 0.0f};
+  bool free_camera = false;
+  float fov_degrees = kFovDegrees;
+  float cam_near = 0.1f;
+  float cam_far = 1000.0f;
+  vec3 sun_dir = ::gl::normalize(vec3(0.74f, 0.56f, 0.36f));
+  float floor_y_override = 0.0f;
+  bool floor_y_set = false;
+  float fog_start = 60.0f;
+  float vol_strength = 1.0f;
+  float vol_max_ray_dist = 88.0f;
+  vec3 beam_color{1.38f, 1.18f, 0.74f};
+  bool shadow_focus_set = false;
+  vec3 shadow_focus_center{0.0f};
+  float shadow_focus_half_extent = 120.0f;
+  float shadow_focus_depth_range = 420.0f;
+  float vol_attenuation = 1.0f;
   bool hiz_valid = false;
   mat4 hiz_view{1.0f};
   mat4 hiz_proj{1.0f};
@@ -388,11 +413,12 @@ struct Renderer::Impl {
   unsigned frame_index = 0;
   unsigned culling = 3;
   int mode = 0;
-  float lod_threshold = 24.0f;
+  float lod_threshold = 1.0f;
   unsigned pool_pages_hint = 0xFFFFFFFFu;
   unsigned page_budget = 64u;
   bool use_hiz_enabled = true;
   bool reference_enabled = false;
+  bool shadow_enabled = true;
 
   std::vector<unsigned> vis_buf;
   std::vector<float> depth;
@@ -426,6 +452,14 @@ struct Renderer::Impl {
   unsigned half_h = 1;
   unsigned qtr_w = 1;
   unsigned qtr_h = 1;
+  struct FloorTextures {
+    std::vector<float> diff_pixels;
+    std::vector<float> diff_mips;
+    std::vector<unsigned char> norarm_pixels;
+    std::vector<unsigned char> norarm_mips;
+    ::gl::Texture2D diff;
+    ::gl::Texture2D norarm;
+  } floor_textures;
   std::vector<float> hdr_buf;
   std::vector<float> ao_a;
   std::vector<float> ao_b;
@@ -697,6 +731,8 @@ struct Renderer::Impl {
     bg_fill_set.set_uniform("u", &floor_u);
     bg_fill_set.set_uniform("gtao_buf", &gtao_ro_ptr);
     bg_fill_set.set_uniform("shadow_map", &shadow_map_ro_ptr);
+    bg_fill_set.set_uniform("floor_diff_tex", &floor_textures.diff);
+    bg_fill_set.set_uniform("floor_nor_tex", &floor_textures.norarm);
     bg_fill_set.set_buffer("vis_buf", &vis_buf_ro_ptr);
     bg_fill_set.set_buffer("depth_buf", &depth_ro_ptr);
     bg_fill_set.set_buffer("hdr_out", &hdr_ptr);
@@ -813,19 +849,36 @@ struct Renderer::Impl {
   }
 
   void update_camera() {
-    float ce = ::std::cos(elevation), se = ::std::sin(elevation);
-    cam_pos = vec3(target.x + distance * ce * ::std::sin(azimuth),
-                   target.y + distance * se,
-                   target.z + distance * ce * ::std::cos(azimuth));
+    if (free_camera) {
+      cam_pos = cam_eye;
+      target = cam_target;
+      cur_view = ::gl::lookAt(cam_pos, target, cam_up);
+      cur_proj = ::gl::perspective(::gl::radians(fov_degrees), float(width) / float(height),
+                                   cam_near, cam_far);
+      view_proj = cur_proj * cur_view;
+      extract_planes(view_proj, planes);
+      proj_scale = 0.5f * float(height) / ::std::tan(::gl::radians(fov_degrees * 0.5f));
+      inv_proj = invert_mat4(cur_proj);
+      inv_view_proj = invert_mat4(view_proj);
+      prev_view = hiz_valid ? hiz_view : cur_view;
+      prev_proj = hiz_valid ? hiz_proj : cur_proj;
+      return;
+    }
+    {
+      float ce = ::std::cos(elevation), se = ::std::sin(elevation);
+      cam_pos = vec3(target.x + distance * ce * ::std::sin(azimuth),
+                     target.y + distance * se,
+                     target.z + distance * ce * ::std::cos(azimuth));
+    }
     float aspect = float(width) / float(height);
     float diag = ::std::max(scene_diagonal, 1.0f);
     near_plane = ::std::max(0.05f, distance - diag * 1.5f);
     float far = distance + diag * 4.0f + 10.0f;
     cur_view = ::gl::lookAt(cam_pos, target, vec3(0.0f, 1.0f, 0.0f));
-    cur_proj = ::gl::perspective(::gl::radians(kFovDegrees), aspect, near_plane, far);
+    cur_proj = ::gl::perspective(::gl::radians(fov_degrees), aspect, near_plane, far);
     view_proj = cur_proj * cur_view;
     extract_planes(view_proj, planes);
-    proj_scale = 0.5f * float(height) / ::std::tan(::gl::radians(kFovDegrees * 0.5f));
+    proj_scale = 0.5f * float(height) / ::std::tan(::gl::radians(fov_degrees * 0.5f));
     inv_proj = invert_mat4(cur_proj);
     inv_view_proj = invert_mat4(view_proj);
     prev_view = hiz_valid ? hiz_view : cur_view;
@@ -833,45 +886,50 @@ struct Renderer::Impl {
   }
 
   void update_shadow_params() {
-    vec3 sun = ::gl::normalize(vec3(0.74f, 0.56f, 0.36f));
-    bool any = false;
-    vec3 bmin(1e30f, 1e30f, 1e30f);
-    vec3 bmax(-1e30f, -1e30f, -1e30f);
-    for (auto const& a : assets) {
-      for (auto const& inst : a->instances) {
-        vec3 c(inst.world_sphere.x, inst.world_sphere.y, inst.world_sphere.z);
-        float r = ::std::max(inst.world_sphere.w, 0.0f);
-        bmin = vec3(::std::min(bmin.x, c.x - r), ::std::min(bmin.y, c.y - r),
-                    ::std::min(bmin.z, c.z - r));
-        bmax = vec3(::std::max(bmax.x, c.x + r), ::std::max(bmax.y, c.y + r),
-                    ::std::max(bmax.z, c.z + r));
-        any = true;
+    vec3 sun = ::gl::normalize(sun_dir);
+    vec3 center;
+    float half_extent;
+    float depth_span;
+    if (shadow_focus_set) {
+      center = shadow_focus_center;
+      half_extent = shadow_focus_half_extent;
+      depth_span = shadow_focus_depth_range;
+    } else {
+      vec3 bmin(1e30f, 1e30f, 1e30f);
+      vec3 bmax(-1e30f, -1e30f, -1e30f);
+      for (auto const& a : assets) {
+        for (auto const& inst : a->instances) {
+          vec3 c(inst.world_sphere.x, inst.world_sphere.y, inst.world_sphere.z);
+          float r = ::std::max(inst.world_sphere.w, 0.0f);
+          bmin = vec3(::std::min(bmin.x, c.x - r), ::std::min(bmin.y, c.y - r),
+                      ::std::min(bmin.z, c.z - r));
+          bmax = vec3(::std::max(bmax.x, c.x + r), ::std::max(bmax.y, c.y + r),
+                      ::std::max(bmax.z, c.z + r));
+        }
+      }
+      if (bmin.x > bmax.x)
+        bmin = vec3(-1.0f, -1.0f, -1.0f), bmax = vec3(1.0f, 1.0f, 1.0f);
+      center = vec3((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f,
+                    (bmin.z + bmax.z) * 0.5f);
+      vec3 r_ax = ::gl::normalize(::gl::cross(vec3(0.0f, 1.0f, 0.0f), sun));
+      vec3 u_ax = ::gl::cross(sun, r_ax);
+      float min_r = 1e30f, max_r = -1e30f, min_u = 1e30f, max_u = -1e30f;
+      float min_l = 1e30f, max_l = -1e30f;
+      for (int i = 0; i < 8; ++i) {
+        vec3 corner((i & 1) ? bmax.x : bmin.x, (i & 2) ? bmax.y : bmin.y,
+                    (i & 4) ? bmax.z : bmin.z);
+        vec3 d(corner.x - center.x, corner.y - center.y, corner.z - center.z);
+        float lr = ::gl::dot(d, r_ax), lu = ::gl::dot(d, u_ax), ll = ::gl::dot(d, sun);
+        min_r = ::std::min(min_r, lr);
+        max_r = ::std::max(max_r, lr);
+        min_u = ::std::min(min_u, lu);
+        max_u = ::std::max(max_u, lu);
+        min_l = ::std::min(min_l, ll);
+        max_l = ::std::max(max_l, ll);
       }
     }
-    if (!any) {
-      bmin = vec3(-1.0f, -1.0f, -1.0f);
-      bmax = vec3(1.0f, 1.0f, 1.0f);
-    }
-    vec3 center((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f,
-                (bmin.z + bmax.z) * 0.5f);
     vec3 r_ax = ::gl::normalize(::gl::cross(vec3(0.0f, 1.0f, 0.0f), sun));
     vec3 u_ax = ::gl::cross(sun, r_ax);
-    float min_r = 1e30f, max_r = -1e30f, min_u = 1e30f, max_u = -1e30f;
-    float min_l = 1e30f, max_l = -1e30f;
-    for (int i = 0; i < 8; ++i) {
-      vec3 corner((i & 1) ? bmax.x : bmin.x, (i & 2) ? bmax.y : bmin.y,
-                  (i & 4) ? bmax.z : bmin.z);
-      vec3 d(corner.x - center.x, corner.y - center.y, corner.z - center.z);
-      float lr = ::gl::dot(d, r_ax), lu = ::gl::dot(d, u_ax), ll = ::gl::dot(d, sun);
-      min_r = ::std::min(min_r, lr);
-      max_r = ::std::max(max_r, lr);
-      min_u = ::std::min(min_u, lu);
-      max_u = ::std::max(max_u, lu);
-      min_l = ::std::min(min_l, ll);
-      max_l = ::std::max(max_l, ll);
-    }
-    float half_extent = ::std::max(max_r - min_r, max_u - min_u) * 0.5f * 1.08f + 1.0f;
-    float depth_span = ::std::max(-2.0f * min_l, ::std::max(2.0f * max_l, 1.0f)) * 1.1f;
     float cut = 2.0f * half_extent / float(kShadowMapSize);
     float cx_ls = ::gl::dot(center, r_ax);
     float cy_ls = ::gl::dot(center, u_ax);
@@ -955,19 +1013,21 @@ struct Renderer::Impl {
   }
 
   void fill_uniforms(unsigned base_flags) {
-    vec3 sun = ::gl::normalize(vec3(0.74f, 0.56f, 0.36f));
-    float floor_y = 0.0f;
-    bool any_inst = false;
-    for (auto const& a : assets)
-      for (auto const& inst : a->instances)
-        for (int c = 0; c < 8; ++c) {
-          vec3 corner(a->aabb_min.x + ((c & 1) ? a->aabb_extent.x : 0.0f),
-                      a->aabb_min.y + ((c & 2) ? a->aabb_extent.y : 0.0f),
-                      a->aabb_min.z + ((c & 4) ? a->aabb_extent.z : 0.0f));
-          vec4 wp = inst.model * vec4(corner.x, corner.y, corner.z, 1.0f);
-          floor_y = any_inst ? ::std::min(floor_y, wp.y) : wp.y;
-          any_inst = true;
-        }
+    vec3 sun = ::gl::normalize(sun_dir);
+    float floor_y = floor_y_set ? floor_y_override : 0.0f;
+    if (!floor_y_set) {
+      bool any_inst = false;
+      for (auto const& a : assets)
+        for (auto const& inst : a->instances)
+          for (int c = 0; c < 8; ++c) {
+            vec3 corner(a->aabb_min.x + ((c & 1) ? a->aabb_extent.x : 0.0f),
+                        a->aabb_min.y + ((c & 2) ? a->aabb_extent.y : 0.0f),
+                        a->aabb_min.z + ((c & 4) ? a->aabb_extent.z : 0.0f));
+            vec4 wp = inst.model * vec4(corner.x, corner.y, corner.z, 1.0f);
+            floor_y = any_inst ? ::std::min(floor_y, wp.y) : wp.y;
+            any_inst = true;
+          }
+    }
     float ao_radius = ::std::clamp(scene_diagonal * 0.15f, 0.5f, 6.0f);
     for (auto& a : assets) {
       vm_scene_uniforms& u = a->u;
@@ -1016,8 +1076,9 @@ struct Renderer::Impl {
       for (int i = 0; i < 6; ++i)
         u.shadow_planes[i] = shadow_planes[i];
       u.light_info = vec4(inv_shadow_size, 0.00055f, ao_radius, 1.38f);
-      u.scene_info = vec4(0.0f, floor_y, 0.012f, 88.0f);
-      u.fog_start = 60.0f;
+      u.scene_info = vec4(0.0f, floor_y, vol_strength * vol_attenuation, vol_max_ray_dist);
+      u.fog_start = fog_start;
+      u.beam_color = beam_color;
       u.shadow_map_w = kShadowMapSize;
       u.shadow_map_h = kShadowMapSize;
       u.shadow_stop_lod = a->shadow_stop_lod;
@@ -1037,14 +1098,14 @@ struct Renderer::Impl {
     floor_u.shadow_view_proj = shadow_vp;
     floor_u.cam_pos = cam_pos;
     floor_u.floor_center = vec3(target.x, 0.0f, target.z);
-    floor_u.floor_radius = ::std::max(scene_diagonal * 8.0f, 200.0f);
+    floor_u.floor_radius = ::std::max(scene_radius * 2.5f, 320.0f);
     floor_u.floor_y = floor_y;
     floor_u.sun_dir = sun;
     floor_u.inv_shadow_size = inv_shadow_size;
     floor_u.screen_info = vec4(float(width), float(height), float(half_w), float(half_h));
     floor_u.shadow_w = kShadowMapSize;
     floor_u.shadow_h = kShadowMapSize;
-    floor_u.fog_start = 60.0f;
+    floor_u.fog_start = fog_start;
 
     extract_u.vol_strength = 1.0f;
     extract_u.src_w = unsigned(width);
@@ -1139,8 +1200,14 @@ struct Renderer::Impl {
             ++ref_missing;
       }
     } else {
-      vm_stream_stats const g = vm_stream_step_global(
-          std::span<vm_page_pool*>(pool_ptrs), frame_index, page_budget);
+      std::vector<VgmAsset const*> asset_ptrs;
+      asset_ptrs.reserve(assets.size());
+      for (auto const& a : assets)
+        asset_ptrs.push_back(&a->asset);
+      vm_stream_stats const g = vm_stream_step_async(
+          std::span<vm_page_pool*>(pool_ptrs),
+          std::span<VgmAsset const* const>(asset_ptrs),
+          frame_index, page_budget);
       req_pages += g.requested_pages;
       inst_pages += g.installed;
       rej_pages += g.rejected;
@@ -1156,7 +1223,8 @@ struct Renderer::Impl {
     bool const cam_moved = camera_moved;
     camera_moved = false;
 
-    update_shadow_stop_lods();
+    if (shadow_enabled)
+      update_shadow_stop_lods();
     if (shadow_vp_dirty) {
       update_shadow_params();
       shadow_vp_dirty = false;
@@ -1164,7 +1232,7 @@ struct Renderer::Impl {
     update_instance_matrices();
 
     bool const shadow_chain = mode == 0 && !assets.empty() &&
-        (!shadow_valid ||
+        shadow_enabled && (!shadow_valid ||
          (shadow_pending && (!cam_moved || frame_index >= shadow_frame + 6u)));
 
     bool const prev_hiz_ready = use_hiz_enabled && hiz_valid;
@@ -1655,7 +1723,12 @@ Renderer::instance(unsigned asset_index, float const* model, Material const& mat
   impl_->shadow_valid = false;
   impl_->shadow_vp_dirty = true;
   impl_->shadow_inst_dirty = true;
-  return a.add_instance(model, material);
+  unsigned inst_idx = a.add_instance(model, material);
+  vm_mesh_instance const& inst = a.instances[inst_idx];
+  vec3 c(inst.world_sphere.x, inst.world_sphere.y, inst.world_sphere.z);
+  float r = ::std::max(inst.world_sphere.w, 0.0f);
+  impl_->scene_radius = ::std::max(impl_->scene_radius, ::gl::length(c) + r);
+  return inst_idx;
 }
 
 void
@@ -1716,23 +1789,97 @@ Renderer::set_material_textures(unsigned asset_index, std::string const& diffuse
 }
 
 void
+Renderer::set_floor_textures(std::string const& diffuse, std::string const& normal) {
+  auto& ft = impl_->floor_textures;
+  auto load = [](std::string const& path, char const* what, int* w, int* h) {
+    std::unique_ptr<unsigned char, void (*)(void*)> img(
+        ::stbi_load(path.c_str(), w, h, nullptr, 4), &::stbi_image_free);
+    if (!img)
+      throw std::runtime_error(std::string("virtual_mesh: cannot load ") + what +
+                               " texture '" + path + "': " + ::stbi_failure_reason());
+    return img;
+  };
+  int dw = 0, dh = 0, nw = 0, nh = 0;
+  auto diff_img = load(diffuse, "floor diffuse", &dw, &dh);
+  auto norm_img = load(normal, "floor normal", &nw, &nh);
+  std::size_t const diff_px = std::size_t(dw) * std::size_t(dh);
+  std::size_t const nor_px = std::size_t(nw) * std::size_t(nh);
+  ft.diff_pixels.resize(diff_px * 4u);
+  ft.norarm_pixels.resize(nor_px * 4u);
+  auto const& lut = ::gl::detail::srgb_lut();
+  unsigned char const* diff_raw = diff_img.get();
+  unsigned char const* norm_raw = norm_img.get();
+  for (std::size_t i = 0; i < diff_px; ++i) {
+    ft.diff_pixels[i * 4u + 0u] = lut[diff_raw[i * 4u + 0u]];
+    ft.diff_pixels[i * 4u + 1u] = lut[diff_raw[i * 4u + 1u]];
+    ft.diff_pixels[i * 4u + 2u] = lut[diff_raw[i * 4u + 2u]];
+    ft.diff_pixels[i * 4u + 3u] = 1.0f;
+  }
+  for (std::size_t i = 0; i < nor_px; ++i) {
+    ft.norarm_pixels[i * 4u + 0u] = norm_raw[i * 4u + 0u];
+    ft.norarm_pixels[i * 4u + 1u] = norm_raw[i * 4u + 1u];
+    ft.norarm_pixels[i * 4u + 2u] = 255u;
+    ft.norarm_pixels[i * 4u + 3u] = 255u;
+  }
+  ft.diff = ::gl::Texture2D(ft.diff_pixels.data(), std::size_t(dw), std::size_t(dh),
+                            ::gl::TextureFormat::RGBA32F);
+  ::gl::build_mipmaps(ft.diff, ft.diff_mips);
+  ft.norarm = ::gl::Texture2D(ft.norarm_pixels.data(), std::size_t(nw), std::size_t(nh),
+                              ::gl::TextureFormat::RGBA8);
+  ::gl::build_mipmaps(ft.norarm, ft.norarm_mips);
+}
+
+void
 Renderer::render(unsigned char (*bgra)[4], float dt) {
   impl_->render(bgra, dt);
 }
 
 void
 Renderer::orbit(float dx, float dy) {
-  impl_->azimuth -= dx * 0.005f;
-  impl_->elevation = ::std::clamp(impl_->elevation + dy * 0.005f, -1.48f, 1.48f);
+  if (impl_->free_camera) {
+    vec3 fwd(impl_->cam_target.x - impl_->cam_eye.x,
+             impl_->cam_target.y - impl_->cam_eye.y,
+             impl_->cam_target.z - impl_->cam_eye.z);
+    float dist = ::gl::length(fwd);
+    if (dist < 1e-4f)
+      return;
+    fwd = fwd / dist;
+    vec3 right = ::gl::normalize(::gl::cross(fwd, impl_->cam_up));
+    vec3 up = ::gl::normalize(::gl::cross(right, fwd));
+    float yaw = -dx * 0.005f;
+    float pitch = dy * 0.005f;
+    vec3 new_fwd(right * ::std::sin(yaw) + fwd * ::std::cos(yaw));
+    new_fwd = ::gl::normalize(new_fwd * ::std::cos(pitch) + up * ::std::sin(pitch));
+    impl_->cam_target = vec3(impl_->cam_eye.x + new_fwd.x * dist,
+                             impl_->cam_eye.y + new_fwd.y * dist,
+                             impl_->cam_eye.z + new_fwd.z * dist);
+  } else {
+    impl_->azimuth -= dx * 0.005f;
+    impl_->elevation = ::std::clamp(impl_->elevation + dy * 0.005f, -1.48f, 1.48f);
+  }
   impl_->camera_moved = true;
   impl_->hiz_valid = false;
 }
 
 void
 Renderer::zoom(float amount) {
-  float lo = ::std::max(1.0f, impl_->scene_diagonal * 0.3f);
-  float hi = impl_->scene_diagonal * 6.0f + 20.0f;
-  impl_->distance = ::std::clamp(impl_->distance * (1.0f - amount * 0.1f), lo, hi);
+  if (impl_->free_camera) {
+    vec3 fwd(impl_->cam_target.x - impl_->cam_eye.x,
+             impl_->cam_target.y - impl_->cam_eye.y,
+             impl_->cam_target.z - impl_->cam_eye.z);
+    float dist = ::gl::length(fwd);
+    if (dist < 1e-4f)
+      return;
+    fwd = fwd / dist;
+    float new_dist = ::std::max(0.5f, dist * (1.0f - amount * 0.1f));
+    impl_->cam_target = vec3(impl_->cam_eye.x + fwd.x * new_dist,
+                             impl_->cam_eye.y + fwd.y * new_dist,
+                             impl_->cam_eye.z + fwd.z * new_dist);
+  } else {
+    float lo = ::std::max(1.0f, impl_->scene_diagonal * 0.3f);
+    float hi = impl_->scene_diagonal * 6.0f + 20.0f;
+    impl_->distance = ::std::clamp(impl_->distance * (1.0f - amount * 0.1f), lo, hi);
+  }
   impl_->camera_moved = true;
   impl_->hiz_valid = false;
 }
@@ -1746,6 +1893,84 @@ Renderer::set_lod_threshold(float pixels) {
 float
 Renderer::lod_threshold() const {
   return impl_->lod_threshold;
+}
+
+void
+Renderer::set_camera_eye_target(float const eye[3], float const target[3], float fov_y_deg) {
+  impl_->free_camera = true;
+  impl_->cam_eye = vec3(eye[0], eye[1], eye[2]);
+  impl_->cam_target = vec3(target[0], target[1], target[2]);
+  impl_->cam_up = vec3(0.0f, 1.0f, 0.0f);
+  impl_->fov_degrees = fov_y_deg;
+  vec3 d(impl_->cam_target.x - impl_->cam_eye.x,
+         impl_->cam_target.y - impl_->cam_eye.y,
+         impl_->cam_target.z - impl_->cam_eye.z);
+  float diag = ::std::max(::gl::length(d), 1.0f);
+  impl_->cam_near = 0.1f;
+  impl_->cam_far = diag * 12.0f + 400.0f;
+  impl_->hiz_valid = false;
+  impl_->shadow_pending = true;
+}
+
+void
+Renderer::clear_camera_override() {
+  impl_->free_camera = false;
+  impl_->fov_degrees = kFovDegrees;
+  impl_->hiz_valid = false;
+}
+
+void
+Renderer::set_sun_dir(float const dir[3]) {
+  vec3 s(dir[0], dir[1], dir[2]);
+  float const len = ::gl::length(s);
+  if (len < 1e-6f)
+    throw std::runtime_error("virtual_mesh: sun direction must be non-zero");
+  impl_->sun_dir = s / len;
+  impl_->shadow_valid = false;
+  impl_->shadow_vp_dirty = true;
+  impl_->hiz_valid = false;
+}
+
+void
+Renderer::set_floor_y(float y) {
+  impl_->floor_y_override = y;
+  impl_->floor_y_set = true;
+}
+
+void
+Renderer::set_fog_start(float distance) {
+  impl_->fog_start = distance;
+}
+
+void
+Renderer::set_vol_strength(float strength) {
+  impl_->vol_strength = strength;
+}
+
+void
+Renderer::set_vol_max_ray_dist(float distance) {
+  impl_->vol_max_ray_dist = distance;
+}
+
+void
+Renderer::set_beam_color(float const rgb[3]) {
+  impl_->beam_color = vec3(rgb[0], rgb[1], rgb[2]);
+}
+
+void
+Renderer::set_shadow_focus(float const center[3], float half_extent, float depth_range) {
+  impl_->shadow_focus_set = true;
+  impl_->shadow_focus_center = vec3(center[0], center[1], center[2]);
+  impl_->shadow_focus_half_extent = half_extent;
+  impl_->shadow_focus_depth_range = depth_range;
+  impl_->shadow_valid = false;
+  impl_->shadow_vp_dirty = true;
+  impl_->hiz_valid = false;
+}
+
+void
+Renderer::set_vol_attenuation(float atten) {
+  impl_->vol_attenuation = ::std::clamp(atten, 0.0f, 1.0f);
 }
 
 void
@@ -1846,6 +2071,16 @@ Renderer::set_reference(bool enabled) {
 bool
 Renderer::reference() const {
   return impl_->reference_enabled;
+}
+
+void
+Renderer::set_shadow_enabled(bool enabled) {
+  impl_->shadow_enabled = enabled;
+}
+
+bool
+Renderer::shadow_enabled() const {
+  return impl_->shadow_enabled;
 }
 
 int

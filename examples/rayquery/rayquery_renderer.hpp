@@ -1,12 +1,5 @@
 #pragma once
 
-// Rasterized scene with ray queried shadows.
-//
-// The mesh and fragment stages are the normal softgl pipeline. The fragment
-// stage traces one shadow ray per lane through a two-level BVH, so a pixel is
-// lit only when nothing blocks the light. The BVH is built once, so orbiting
-// the camera recomputes only the raster and the shadow queries.
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -16,7 +9,6 @@
 
 namespace rayquery {
 
-  // One triangle in world space, for comparing the BVH with a linear scan.
   struct WorldTriangle {
     ::gl::vec<3,float> a;
     ::gl::vec<3,float> b;
@@ -32,20 +24,15 @@ namespace rayquery {
     Renderer(Renderer const&) = delete;
     Renderer& operator=(Renderer const&) = delete;
 
-    // Draws one frame into BGRA8 pixels. dt advances the auto rotation and
-    // the shadow fade.
     void render(unsigned char (*bgra)[4], float dt);
 
-    // Orbits the camera. dx and dy are mouse deltas in pixels.
     void orbit(float dx, float dy);
 
-    // Moves the camera toward (positive) or away from the scene.
     void zoom(float amount);
 
     void set_auto_rotate(bool on);
     bool auto_rotate() const;
 
-    // Off skips the ray query, so the scene shows no shadows.
     void set_shadows(bool on);
     bool shadows() const;
 
@@ -73,4 +60,4 @@ namespace rayquery {
     ::std::unique_ptr<Impl> impl_;
   };
 
-} // namespace rayquery
+}

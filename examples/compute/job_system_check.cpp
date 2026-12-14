@@ -1,10 +1,3 @@
-// Regression checks for the gl::JobSystem contracts documented in
-// job_system.hpp. Test-side waits are bounded (wait_for); pool-side waits
-// rely on the CTest timeout as the backstop. CTest registers this binary
-// once with the ambient environment; the SOFTGL_THREADS=1 and =15 runs
-// are invoked manually around it. Each scenario prints its actual worker
-// count.
-
 #include <softgl/job_system.hpp>
 
 #include <atomic>
@@ -77,8 +70,6 @@ wait_for(Pred pred, char const* what, int seconds = 30) {
 
 struct Boom {};
 
-// Process-wide CPU milliseconds. std::clock() is wall time on MSVC and
-// cannot show an idle pool.
 #ifdef _WIN32
 double
 process_cpu_ms() {
@@ -121,9 +112,6 @@ inc_run(void* p) {
   x->total->fetch_add(1, std::memory_order_release);
 }
 
-// Every slot must read 1, except allowed_zeros abandoned slots in
-// exception scenarios. fetch_add makes duplicates visible instead of
-// letting a repeated task mask a missing one.
 void
 check_slots(std::atomic<unsigned> const* slots, std::size_t n,
             char const* what, std::size_t allowed_zeros = 0) {
@@ -146,8 +134,6 @@ check_slots(std::atomic<unsigned> const* slots, std::size_t n,
                              + std::to_string(zeros));
 }
 
-// A pool that still completes a parallel_for exactly once and runs a raw
-// submit is usable.
 void
 pool_usable(gl::JobSystem& pool) {
   std::vector<std::atomic<unsigned>> visits(512);
@@ -162,9 +148,6 @@ pool_usable(gl::JobSystem& pool) {
   check(done.load(std::memory_order_acquire) == 1, "raw submit result");
 }
 
-// Gate: parks worker threads until opened. Declare the Gate before the
-// pool and the ReleaseOnUnwind guard after it, so unwinding opens the
-// gate before the pool destructor joins.
 struct Gate {
   std::atomic<unsigned> arrived{0};
   std::atomic<unsigned> ran{0};
@@ -185,14 +168,8 @@ struct ReleaseOnUnwind {
   ~ReleaseOnUnwind() { open->store(true, std::memory_order_release); }
 };
 
-} // namespace
+}
 
-// Allocator trigger for the submit-failure scenarios. Replacement
-// functions must live at namespace scope. The trigger keeps the standard
-// contract: failure throws std::bad_alloc. malloc(0) may return null, so
-// the size is rounded up to one byte. The armed window is kept free of
-// other allocations: workers are parked or idling, and no message is
-// built before the trigger is disarmed.
 std::atomic<bool> g_fail_allocations{false};
 
 void*
@@ -210,7 +187,6 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
-// Constructor: SOFTGL_THREADS override, clamping, garbage fallback.
 void
 constructor_env() {
   clear_threads();
@@ -244,10 +220,9 @@ constructor_env() {
   }
 }
 
-// parallel_for visits every element exactly once on the no-exception path.
 void
 each_element_once() {
-  std::atomic<unsigned> ran{0};  // before the pool: unwind safety
+  std::atomic<unsigned> ran{0};
   gl::JobSystem pool;
   std::printf("  workers: %zu\n", pool.threads());
   auto counts = [&](std::size_t n, std::size_t chunk) {
@@ -259,13 +234,12 @@ each_element_once() {
                 "parallel_for visits each element exactly once");
   };
   counts(0, 1);
-  counts(1, 1);     // helpers == 0: the caller runs everything
-  counts(1, 64);    // chunk beyond count
-  counts(1000, 0);  // chunk 0 behaves like 1
+  counts(1, 1);
+  counts(1, 64);
+  counts(1000, 0);
   counts(1000, 1);
   counts(5000, 7);
   counts(4096, 256);
-  // An empty Task is ignored; a real one still runs.
   pool.submit(gl::JobSystem::Task{});
   pool.submit(gl::JobSystem::Task{&bump_atomic, &ran});
   wait_for([&] { return ran.load(std::memory_order_acquire) >= 1; },
@@ -274,7 +248,6 @@ each_element_once() {
         "empty submit consumed nothing");
 }
 
-// One worker: helper submission, self-submit, and nesting.
 void
 single_worker() {
   set_threads("1");
@@ -298,8 +271,6 @@ single_worker() {
   }
 }
 
-// Caller helping, deterministic: the only worker parks on a gate, so the
-// caller must run both a raw submit and every parallel_for element.
 void
 caller_helping() {
   set_threads("1");
@@ -339,12 +310,9 @@ caller_helping() {
   pool_usable(pool);
 }
 
-// Nested parallel_for: outer bodies run on workers (self-submit) and on
-// the caller; inner work must still land once.
 void
 nested_parallel_for() {
   constexpr std::size_t outer = 64, inner = 16;
-  // Data before the pool: pending tasks reference it until the pool joins.
   std::vector<std::atomic<unsigned>> o_visits(outer);
   std::vector<std::atomic<unsigned>> i_visits(outer * inner);
   std::vector<std::atomic<unsigned>> d_visits(outer * 8 * 4);
@@ -377,15 +345,12 @@ nested_parallel_for() {
   }
 }
 
-// Several external submitters share the submit deque, the spill, and the
-// wake protocol.
 void
 multiple_external_submitters() {
   constexpr int submitters = 4, rounds = 8;
   constexpr std::size_t per_pf = 300, per_task = 50;
   constexpr std::size_t total_tasks =
     std::size_t(submitters) * rounds * per_task;
-  // Data before the pool: pending tasks reference it until the pool joins.
   std::vector<std::atomic<unsigned>> pf_visits(
     std::size_t(submitters) * rounds * per_pf);
   std::vector<std::atomic<unsigned>> task_slots(total_tasks);
@@ -417,8 +382,6 @@ multiple_external_submitters() {
   for (auto& th : threads)
     th.join();
 
-  // >= not ==: a duplicate must not hang the wait; the slot check exposes
-  // both duplicates and missing tasks.
   wait_for([&] {
     return tasks_done.load(std::memory_order_acquire) >= total_tasks;
   }, "raw submits from multiple submitters", 60);
@@ -428,15 +391,9 @@ multiple_external_submitters() {
               "multi-submitter: every element once");
 }
 
-// Idle-to-wake loop: raw submits must wake blocked workers. The monitor
-// thread never calls pool.wait_until, so caller helping cannot mask a
-// lost wakeup. The task updates and notifies in one critical section and
-// its unlock is the last access, so the waiter can never observe `done`
-// and let the scope destroy the monitor while a task still touches it.
 void
 idle_wake_loop() {
   set_threads("4");
-  // Monitor before the pool: on unwind the pool joins (and drains) first.
   std::mutex m;
   std::condition_variable cv;
   std::atomic<unsigned> done{0};
@@ -459,8 +416,6 @@ idle_wake_loop() {
   constexpr unsigned iterations = 300;
   for (unsigned iter = 0; iter < iterations; ++iter) {
     pool.submit(gl::JobSystem::Task{wake_run, &w});
-    // Even rounds park ~1 ms so workers reach their blocked state before
-    // the next submit; odd rounds hit the spin-to-block transition.
     if (iter % 2 == 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     unsigned const expected = iter + 1;
@@ -480,11 +435,6 @@ idle_wake_loop() {
   check_slots(visits.data(), 1000, "idle-wake: pool usable after loop");
 }
 
-// Exception lifecycle, deterministic with one worker. Gating makes each
-// path run every time instead of racing: the caller's first index waits
-// for the worker's throw; the caller-side throw waits until the helper is
-// alive and holding an index (the old code unwound the stack ForData
-// under live helpers). A thrower abandons exactly its own index.
 void
 exception_paths() {
   set_threads("1");
@@ -500,7 +450,6 @@ exception_paths() {
   auto thrower = [](std::size_t) { throw Boom{}; };
   bool threw = false;
 
-  // helpers == 0: the throw propagates directly.
   try {
     pool.parallel_for(1, thrower);
   } catch (Boom const&) {
@@ -515,8 +464,7 @@ exception_paths() {
   }
   check(threw, "chunk >= count rethrows");
 
-  // Worker side: f throws on the helper thread only.
-  bool spun = false;  // caller thread only
+  bool spun = false;
   threw = false;
   try {
     pool.parallel_for(count, [&](std::size_t i) {
@@ -541,7 +489,6 @@ exception_paths() {
   for (auto& v : visits)
     v.store(0, std::memory_order_relaxed);
 
-  // Caller side: the helper holds its index until the caller threw.
   threw = false;
   try {
     pool.parallel_for(count, [&](std::size_t i) {
@@ -567,7 +514,6 @@ exception_paths() {
   check_slots(visits.data(), count,
               "caller exception: one index abandoned", 1);
 
-  // Nested: the inner call throws inside the outer body.
   threw = false;
   try {
     pool.parallel_for(64, [&](std::size_t) {
@@ -579,7 +525,6 @@ exception_paths() {
   check(threw, "nested exception propagates through the outer call");
   pool_usable(pool);
 
-  // f throws everywhere: the first thrower wins; the pool stays usable.
   for (int run = 0; run < 3; ++run) {
     threw = false;
     try {
@@ -607,10 +552,6 @@ gated_run(void* p) {
   x->total->fetch_add(1, std::memory_order_release);
 }
 
-// Raw submit failure: arm the allocator and fill the submit deque with
-// gated tasks until the spill growth throws. The failed submit publishes
-// nothing and rolls its count back; every accepted task still runs once,
-// and the idle pool must not hot-spin on a phantom count.
 void
 submit_failure_rollback() {
   set_threads("4");
@@ -624,8 +565,6 @@ submit_failure_rollback() {
   ReleaseOnUnwind release{&gate.open};
   check(pool.threads() == 4, "four-worker pool");
   std::printf("  workers: %zu (requested 4)\n", pool.threads());
-  // Workers reach their blocked idle state first: lazy pool-internal
-  // allocations (MSVC wait contexts) must happen outside the armed window.
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
   std::size_t submitted_ok = 0;
@@ -643,7 +582,6 @@ submit_failure_rollback() {
   g_fail_allocations.store(false, std::memory_order_relaxed);
 
   check(threw, "spill growth must throw while allocations are armed");
-  // Not vacuous: the deque must have filled before the spill failed.
   check(submitted_ok >= gl::JobSystem::max_tasks,
         "the deque fills before the spill failure");
   check(submitted_ok < limit, "the burst stops at the failing submit");
@@ -655,8 +593,6 @@ submit_failure_rollback() {
   check_slots(slots.data(), submitted_ok,
               "each accepted task ran exactly once");
 
-  // A rolled-back count must not leave a phantom: the idle pool blocks,
-  // it does not hot-spin.
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   double const cpu_begin = process_cpu_ms();
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -666,12 +602,6 @@ submit_failure_rollback() {
   pool_usable(pool);
 }
 
-// parallel_for helper publish failure, controllable: two workers park on
-// gates and the submit deque is prefilled to max_tasks-1, then the
-// allocator is armed. Helper 1 is published; helper 2's spill growth
-// throws. The unpublished remainder is subtracted, the published helper
-// runs via caller helping, parallel_for rethrows bad_alloc, and the pool
-// stays usable.
 void
 parallel_for_partial_failure() {
   set_threads("2");
@@ -685,8 +615,6 @@ parallel_for_partial_failure() {
   ReleaseOnUnwind release{&gate.open};
   check(pool.threads() == 2, "two-worker pool");
   std::printf("  workers: %zu (requested 2)\n", pool.threads());
-  // Workers idle into their blocked state first (lazy wait contexts must
-  // exist before the armed window), then park on the gates.
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   pool.submit(gl::JobSystem::Task{&gate_run, &gate});
   pool.submit(gl::JobSystem::Task{&gate_run, &gate});
@@ -694,7 +622,6 @@ parallel_for_partial_failure() {
     return gate.arrived.load(std::memory_order_acquire) == 2;
   }, "both workers to park", 10);
 
-  // Prefill: caller-only submits; nothing pops while both workers park.
   for (std::size_t i = 0; i < prefill; ++i) {
     incs[i] = Inc{&noops[i], &noop_total};
     pool.submit(gl::JobSystem::Task{&inc_run, &incs[i]});
@@ -725,7 +652,6 @@ parallel_for_partial_failure() {
   pool_usable(pool);
 }
 
-// Large burst: 200k raw tasks through the deques and the spill.
 void
 burst_exactly_once() {
   constexpr std::size_t n = 200000;
@@ -744,9 +670,6 @@ burst_exactly_once() {
   check_slots(slots.data(), n, "burst: every task ran exactly once");
 }
 
-// ~JobSystem drains queued tasks before its workers exit (the
-// wake-from-blocked path). Submitting during destruction is not
-// supported.
 void
 destructor_drains() {
   set_threads("1");
@@ -759,14 +682,10 @@ destructor_drains() {
     wait_for([&] {
       return done.load(std::memory_order_acquire) >= 1;
     }, "warmup task", 10);
-    // Small bounded park so the worker reaches its blocked idle state.
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     constexpr unsigned n = 1000;
     for (unsigned i = 0; i < n; ++i)
       pool.submit(gl::JobSystem::Task{&bump_atomic, &total});
-    // The destructor must wake the blocked worker and drain all 1000
-    // tasks before joining. A lost stop wakeup shows up as total < n or
-    // as a hang the CTest timeout catches.
   }
   check(total.load(std::memory_order_acquire) == 1000,
         "destructor drains queued tasks");
@@ -792,7 +711,7 @@ Entry const entries[] = {
   {"destructor_drains", destructor_drains},
 };
 
-} // namespace
+}
 
 int
 main() {
@@ -802,7 +721,6 @@ main() {
               ambient.empty() ? "(unset)" : ambient.c_str());
   int failures = 0;
   for (Entry const& e : entries) {
-    // Restore the ambient value so every scenario starts from a known env.
     if (!ambient.empty())
       set_threads(ambient.c_str());
     else

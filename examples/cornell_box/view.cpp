@@ -1,9 +1,3 @@
-// Real-time view of the Cornell box.
-//
-// Drag orbits the camera, the wheel zooms, S toggles the shadows, B toggles
-// the reflection and refraction rays, space toggles auto rotation, escape
-// quits. The BVH and the geometry stay valid while the camera moves.
-
 #include "cornell_renderer.hpp"
 
 #include <MiniFB.h>

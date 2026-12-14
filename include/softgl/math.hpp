@@ -1,9 +1,5 @@
 #pragma once
 
-// Small float math shared by the shader stages and the examples: vectors,
-// 4x4 matrices, and the camera helpers. The shader interface uses these types
-// directly, so application code and shader uniforms have the same layout.
-
 #include <algorithm>
 #include <cmath>
 
@@ -189,8 +185,6 @@ abs(vec<N,T> a) {
   return a;
 }
 
-// Column-major square matrix. mat<4,4,T> matches the layout of a shader
-// uniform, so the pointer passes to uniform.set() unchanged.
 template<int C, int R, typename T> struct mat;
 
 template<typename T> struct mat<4,4,T> {
@@ -202,7 +196,6 @@ template<typename T> struct mat<4,4,T> {
         c[i].comp(j) = T(0);
   }
 
-  // mat4(s) has s on the diagonal and zero elsewhere.
   mat(T s) {
     for (int i=0; i<4; ++i)
       for (int j=0; j<4; ++j)
@@ -247,7 +240,6 @@ template<typename T>
 inline T
 radians(T degrees) { return degrees * (pi<T>() / T(180)); }
 
-// Right-handed view matrix.
 template<typename T>
 inline mat<4,4,T>
 lookAt(vec<3,T> const& eye, vec<3,T> const& center, vec<3,T> const& up) {
@@ -271,7 +263,6 @@ lookAt(vec<3,T> const& eye, vec<3,T> const& center, vec<3,T> const& up) {
   return r;
 }
 
-// Right-handed projection with a [-1, 1] depth range.
 template<typename T>
 inline mat<4,4,T>
 perspective(T fovy, T aspect, T near, T far) {
@@ -286,7 +277,6 @@ perspective(T fovy, T aspect, T near, T far) {
   return r;
 }
 
-// rotation by `angle` radians around `axis`, applied to `m`.
 template<typename T>
 inline mat<4,4,T>
 rotate(mat<4,4,T> const& m, T angle, vec<3,T> const& axis) {
@@ -310,4 +300,4 @@ rotate(mat<4,4,T> const& m, T angle, vec<3,T> const& axis) {
   return m * r;
 }
 
-} // namespace gl
+}

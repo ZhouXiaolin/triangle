@@ -1,9 +1,5 @@
 #pragma once
 
-// Minimal OBJ loader for the Cornell box. It turns a file into a triangle
-// soup: three corners per triangle, each with a position and a normal.
-// Corners without a normal take the face normal.
-
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -41,7 +37,6 @@ split_corner(std::string const &corner) {
   return parts;
 }
 
-// Loads an OBJ file. Returns false when the file or a face is malformed.
 inline bool
 load_obj(std::string const &path, Mesh &mesh) {
   std::ifstream in(path);
@@ -101,7 +96,6 @@ load_obj(std::string const &path, Mesh &mesh) {
     if (v.size() < 3)
       continue;
 
-    // Fan triangulation. The box quads are convex, so a fan is exact.
     for (std::size_t k = 1; k + 1 < v.size(); ++k) {
       std::size_t const corners[3] = { std::size_t(v[0]), std::size_t(v[k]),
                                        std::size_t(v[k + 1]) };
@@ -136,4 +130,4 @@ load_obj(std::string const &path, Mesh &mesh) {
   return !mesh.index.empty();
 }
 
-} // namespace cbox
+}

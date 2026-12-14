@@ -22,8 +22,7 @@ namespace {
   constexpr size_t TRIANGLES_PER_TASK = 256;
   constexpr size_t MATERIAL_COUNT = 6;
 
-  // Filament defaults for the helmet sample.
-  constexpr float EXPOSURE = 1.0f / (1.2f * 32000.0f);   // f/16, 1/125s, ISO 100
+  constexpr float EXPOSURE = 1.0f / (1.2f * 32000.0f);
   constexpr float IBL_INTENSITY = 20000.0f;
   constexpr float SUN_ANGULAR_RADIUS = 1.9f * 3.14159265358979f / 180.0f;
   constexpr float SUN_HALO_SIZE = 10.0f;
@@ -144,7 +143,6 @@ namespace {
     return vec3(clamp(c.x, lo, hi), clamp(c.y, lo, hi), clamp(c.z, lo, hi));
   }
 
-  // Filament's gtaoMultiBounce.
   inline vec3
   gtao_multibounce(f v, vec3 const& albedo) {
     vec3 a = albedo * f(2.0404f) - vec3(f(0.3324f), f(0.3324f), f(0.3324f));
@@ -153,10 +151,6 @@ namespace {
     vec3 r = ((a * v + b) * v + c) * v;
     return vec3(max(r.x, v), max(r.y, v), max(r.z, v));
   }
-
-  // -------------------------------------------------------------------------
-  // colour spaces and Filament's ACES_LEGACY tone mapper
-  // -------------------------------------------------------------------------
 
   inline vec3
   srgb_to_rec2020(vec3 const& c) {
@@ -396,7 +390,6 @@ public:
     vec4 nm = ::gl::texture(normalMap, vTexcoord);
     vec4 orm = ::gl::texture(ormMap, vTexcoord);
 
-    // Filament: n and t are unnormalized interpolated values.
     vec3 n = vNormal;
     vec3 t = vec3(vTangent.x, vTangent.y, vTangent.z);
     vec3 b = cross3(n, t) * signf(vTangent.w);
@@ -420,7 +413,6 @@ public:
     vec3 diffuseColor = base * (one - metallic);
     vec3 f0 = base * metallic + vec3(f(0.04f), f(0.04f), f(0.04f)) * (one - metallic);
 
-    // ---- sun (directional light with area-light specular) ----------------
     f LoR = dot(sunDir, reflected);
     vec3 shalf = reflected - sunDir * LoR;
     vec3 Larea = normalize(sunDir * sunArea.x + normalize(shalf) * sunArea.y);
@@ -456,7 +448,6 @@ public:
     vec3 Fd = diffuseColor * f(0.3183098861837907f);
     vec3 direct = (Fd + Fr) * sunColor * (NoL * visibility * sunIntensity);
 
-    // ---- image based lighting --------------------------------------------
     vec3 dfgx(dfgv.x, dfgv.x, dfgv.x);
     vec3 dfgy(dfgv.y, dfgv.y, dfgv.y);
     vec3 E = dfgx + (dfgy - dfgx) * f0;
@@ -569,7 +560,6 @@ public:
   }
 };
 
-// Filament bloomDownsample2x: Castano 3x3 gaussian, threshold and fireflies.
 template<typename T>
 class Downsample2xFragment {
 public:
@@ -631,7 +621,6 @@ public:
   }
 };
 
-// Filament bloomDownsample9: 6x6 kernel in 9 bilinear taps.
 template<typename T>
 class Downsample9Fragment {
 public:
@@ -669,7 +658,6 @@ public:
   }
 };
 
-// Filament bloomUpsample (LOW quality): 4-tap box, one/one into the finer level.
 template<typename T>
 class UpsampleFragment {
 public:
@@ -711,13 +699,11 @@ public:
     vec3 bl = tex3(::gl::lane::texture_gl(bloom, vUv));
     c = bl * bloomStrength + c;
 
-    // Filament inline_vignette.fs
     vec2 d = vec2(absf(vUv.x - f(0.5f)), absf(vUv.y - f(0.5f))) * vignetteParams.x;
     d.x = d.x * vignetteParams.z;
     f amount = powf(clamp(f(1.0f) - dot(d, d), f(0.0f), f(1.0f)),
                     vignetteParams.w * f(5.0f));
     c = c * amount;
-    // Filament colour grading chain for ACES_LEGACY.
     c = srgb_to_rec2020(c);
     c = aces_legacy(c);
     c = rec2020_to_srgb(c);
@@ -752,7 +738,7 @@ using vec3 = ::gl::vec<3,T>;
     size_t count;
     size_t tasks;
   };
-} // namespace
+}
 
 namespace helmet {
 
@@ -768,10 +754,6 @@ struct Renderer::Impl {
     std::vector<vec2> texcoord;
     std::vector<std::vector<vec3>> bounds_min, bounds_max;
     std::vector<MaterialRange> ranges;
-    // Pipelines own their programs and stay at stable addresses: the
-    // command buffer records pointers to them. Descriptor sets hold the
-    // binding addresses of the stable members below; both are filled once
-    // in the constructor and never resized afterwards.
     std::vector<std::unique_ptr< ::gl::GraphicsPipeline<Program>>> pipelines;
     std::vector<std::unique_ptr< ::gl::GraphicsPipeline<ShadowProgram>>> shadow_pipelines;
     std::vector< ::gl::DescriptorSet<Program>> descriptors;
@@ -820,12 +802,7 @@ struct Renderer::Impl {
 
     ::std::vector<float> hdr_color;
     ::std::vector<float> bloom_data[BLOOM_LEVELS];
-    // Depth of the main pass. Cleared to the far plane 1.0f at the start
-    // of every geometry pass, the standard Less clear value.
     ::std::vector<float> main_depth;
-    // The shadow pass is recorded once in the constructor; the main/post
-    // chain is reset and re-recorded every frame because render() receives
-    // a new BGRA target. Both submit through the synchronous queue.
     ::gl::CommandBuffer shadow_commands, commands;
     ::gl::Queue queue;
     ::gl::Texture2D sceneSampler;
@@ -833,9 +810,6 @@ struct Renderer::Impl {
     ::gl::lane::vec2 bloomTexel[BLOOM_LEVELS];
     int bloom_w[BLOOM_LEVELS], bloom_h[BLOOM_LEVELS];
     ::gl::lane::vec2 sceneTexel;
-    // One resolution vector per bloom level. The upsample descriptor sets
-    // bind these stable addresses, so every level reads its own size at
-    // submit time.
     ::gl::lane::vec4 bloom_resolutions[BLOOM_LEVELS];
     ::gl::lane::vec4 vignetteParams;
     ::gl::lane::f bloomStrength;
@@ -866,14 +840,12 @@ struct Renderer::Impl {
                             ::gl::TextureFormat::RGBA32F};
         bloomTexel[l] = ::gl::lane::vec2(::gl::lane::f(1.0f / float(bloom_w[l])),
                                          ::gl::lane::f(1.0f / float(bloom_h[l])));
-        // The upsample into this level reads the resolution of this level.
         bloom_resolutions[l] = ::gl::lane::vec4(
           ::gl::lane::f(0.0f), ::gl::lane::f(0.0f),
           ::gl::lane::f(1.0f / float(bloom_w[l])),
           ::gl::lane::f(1.0f / float(bloom_h[l])));
       }
 
-      // Filament sample: midPoint 0.8, roundness 0.5, feather 0.5 -> 0.57, 1, 1, 0.5
       vignetteParams = ::gl::lane::vec4(::gl::lane::f(0.57f), ::gl::lane::f(1.0f),
                                         ::gl::lane::f(1.0f), ::gl::lane::f(0.5f));
 
@@ -923,8 +895,6 @@ struct Renderer::Impl {
         grouped[m].push_back(b);
         grouped[m].push_back(c);
 
-        // HoseMat is double sided: add the reversed triangle with flipped
-        // normal and tangent (matches Filament's back-face TBN flip).
         if (m == 0) {
           Vertex a2 = a, b2 = b, c2 = c;
           for (Vertex *vv : {&a2, &b2, &c2}) {
@@ -967,8 +937,6 @@ struct Renderer::Impl {
         size_t count = ranges[m].count;
         size_t tasks = ranges[m].tasks;
         if (count == 0) {
-          // No geometry: the pipeline stays null and the draw loops skip
-          // this material, as before.
           continue;
         }
         pipelines[m] = ::std::make_unique<::gl::GraphicsPipeline<Program>>(
@@ -1014,8 +982,6 @@ struct Renderer::Impl {
         }
       }
 
-      // Environment: Filament default_env, rotated 180 degrees around Y
-      // (the rotation is baked into the equirectangular conversion).
       std::string envDir = dir + "env/";
       env = ::gl::load_env((envDir + "default_env_ibl.ktx").c_str());
       skybox = ::gl::load_env((envDir + "default_env_skybox.ktx").c_str());
@@ -1024,8 +990,6 @@ struct Renderer::Impl {
 
       iblLuminance = ::gl::lane::f(IBL_INTENSITY * EXPOSURE);
 
-      // Sun direction and intensity estimated from the unrotated SH,
-      // exactly like Filament's IndirectLight.
       ::gl::vec3 sc[9];
       for (int i=0; i<9; ++i)
         sc[i] = ::gl::vec3(sh.plain[i*3+0], sh.plain[i*3+1], sh.plain[i*3+2]);
@@ -1067,9 +1031,6 @@ struct Renderer::Impl {
       radius = length(hi-lo) * T(0.5);
       up = vec3(0.0f, 1.0f, 0.0f);
 
-      // Every binding address points at an Impl member or a stable vector
-      // that never resizes after this point. render() writes mvp and the
-      // camera values per frame; the shaders read them at submit time.
       for (size_t m=0; m<MATERIAL_COUNT; ++m) {
         if (ranges[m].count == 0)
           continue;
@@ -1097,7 +1058,6 @@ struct Renderer::Impl {
         d.set_mesh_attribute("tangent", tangent.data() + offset);
       }
 
-      // ---- sun shadow map (light and model are static: render once) -------
       {
         vec3 L = ::gl::normalize(toLight);
         T dist = radius * T(3.0f);
@@ -1117,7 +1077,6 @@ struct Renderer::Impl {
         for (size_t m=0; m<MATERIAL_COUNT; ++m) {
           if (ranges[m].count == 0)
             continue;
-          // Default pipeline state: {Cull::Back, true, true}, as before.
           shadow_pipelines[m] = ::std::make_unique<
               ::gl::GraphicsPipeline<ShadowProgram>>(
                   ShadowProgram(ranges[m].count / 3, ranges[m].tasks));
@@ -1132,11 +1091,6 @@ struct Renderer::Impl {
         shadow_pixels.assign(pixels * 4, 1e30f);
         shadow_depth.assign(pixels, 1.0f);
 
-        // The color load keeps the 1e30 sentinel for every pixel the
-        // shadow pass never touches; the depth buffer starts at the far
-        // plane 1.0, the standard Less clear value.
-        // Record once and submit once: the
-        // attachments and the pipelines are static.
         shadow_commands.begin_rendering(
             ::gl::ImageView::rgba32(SHADOW_SIZE, SHADOW_SIZE,
                 reinterpret_cast<float (*)[4]>(shadow_pixels.data())),
@@ -1173,9 +1127,6 @@ struct Renderer::Impl {
       down2_descriptors.set_uniform("fireflies", &bloomFireflies);
       down2_descriptors.set_uniform("invHighlight", &bloomInvHighlight);
 
-      // One descriptor set per bloom level: every set binds its own stable
-      // source, base and texel addresses instead of one shared slot that
-      // would be overwritten before the submit reads it.
       down9_pipeline = ::std::make_unique<::gl::GraphicsPipeline<Down9Program>>(
           Down9Program(1, 1), no_depth);
       down9_descriptors.resize(BLOOM_LEVELS - 1);
@@ -1233,22 +1184,12 @@ struct Renderer::Impl {
         update_camera();
       }
 
-      // The sky pass and every post pass cover their target completely, so
-      // no color clear is needed. The geometry pass clears depth to the far
-      // plane 1.0f, the standard Less clear value.
-      //
-      // Attachments are snapshotted when a command is recorded and
-      // render() receives a new BGRA target every frame, so the whole
-      // main/post chain is reset and recorded fresh per frame, then
-      // submitted synchronously. The HDR, bloom and scene data live in
-      // stable Impl members and never move.
       commands.reset();
 
       auto hdr_view = ::gl::ImageView::rgba32(
           width, height,
           reinterpret_cast<float (*)[4]>(hdr_color.data()));
 
-      // Sky first. It writes no depth, so it never occludes geometry.
       commands.begin_rendering(hdr_view, ::gl::DepthView{},
                                ::gl::LoadOp::Load, ::gl::LoadOp::Load);
       commands.bind_pipeline(*sky_pipeline);
@@ -1256,7 +1197,6 @@ struct Renderer::Impl {
       commands.draw_fullscreen();
       commands.end_rendering();
 
-      // Geometry over the sky's HDR target, with the depth cleared.
       commands.begin_rendering(hdr_view,
                                ::gl::DepthView{width, height,
                                                main_depth.data()},
@@ -1269,7 +1209,6 @@ struct Renderer::Impl {
         }
       commands.end_rendering();
 
-      // level 0: 512 -> 384 (threshold + fireflies)
       commands.begin_rendering(
           ::gl::ImageView::rgba32(::std::size_t(bloom_w[0]),
                                   ::std::size_t(bloom_h[0]),
@@ -1281,7 +1220,6 @@ struct Renderer::Impl {
       commands.draw_fullscreen();
       commands.end_rendering();
 
-      // levels 1..5: 9-tap downsample
       for (int l=1; l<BLOOM_LEVELS; ++l) {
         commands.begin_rendering(
             ::gl::ImageView::rgba32(::std::size_t(bloom_w[l]),
@@ -1295,7 +1233,6 @@ struct Renderer::Impl {
         commands.end_rendering();
       }
 
-      // upsample: additive 4-tap from level l into level l-1
       for (int l=BLOOM_LEVELS-1; l>=1; --l) {
         commands.begin_rendering(
             ::gl::ImageView::rgba32(::std::size_t(bloom_w[l - 1]),
@@ -1309,7 +1246,6 @@ struct Renderer::Impl {
         commands.end_rendering();
       }
 
-      // Final composite into the caller's BGRA8 target.
       commands.begin_rendering(::gl::ImageView::bgra8(width, height, buffer),
                                ::gl::DepthView{},
                                ::gl::LoadOp::Load, ::gl::LoadOp::Load);
@@ -1322,7 +1258,7 @@ struct Renderer::Impl {
     }
 };
 
-} // namespace helmet
+}
 
 namespace helmet {
 
@@ -1359,4 +1295,4 @@ Renderer::height() const {
   return static_cast<int>(impl_->height);
 }
 
-} // namespace helmet
+}

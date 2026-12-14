@@ -1,27 +1,5 @@
 #pragma once
 
-// Ray queries against a two-level BVH.
-//
-// A Tracing is a plain view of a built scene: one bottom-level BVH per mesh
-// and one top-level BVH over instances. The view holds pointers, so it copies
-// like a uniform and a fragment shader can declare it:
-//
-//   UNIFORM(tracing, ::gl::Tracing);
-//
-// Then a shader traces rays with RayQuery (compute stage) or RayQueryLanes
-// (fragment stage, one ray per lane). The query follows the GLSL ray query
-// state machine: initialize, proceed until a candidate arrives, confirm the
-// candidate, and read the committed hit after the traversal ends.
-//
-//   gl::RayQuery query;
-//   query.initialize(tracing, gl::RayQuery::FlagTerminateOnFirstHit,
-//                    0xFFu, origin, 0.001f, direction, 1e30f);
-//   while (query.proceed())
-//     query.confirm();
-//   bool blocked = query.committed();
-//
-// The builder copies the mesh data and builds both BVHs with binned SAH.
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,31 +18,27 @@
 
 namespace gl {
 
-  // A built scene: bottom-level BVHs for meshes, a top-level BVH for
-  // instances. Every pointer refers to storage owned by the TracingBuilder.
   struct Tracing {
-    // Four child boxes in structure-of-arrays order. Zero is an empty child.
-    // Positive references index nodes. Negative references encode leaf ranges.
     struct alignas(16) Node {
       float min[3][4], max[3][4];
       std::int32_t child[4];
     };
 
     struct Geometry {
-      float const *positions;        // three floats per vertex
-      float const *normals;          // three floats per vertex, may be null
-      std::uint32_t const *indices;  // three indices per primitive
+      float const *positions;
+      float const *normals;
+      std::uint32_t const *indices;
       Node const *nodes;
-      std::uint32_t const *order;    // BVH primitive order
+      std::uint32_t const *order;
       std::uint32_t primitive_count;
-      float bounds[6];               // min xyz, max xyz
+      float bounds[6];
     };
 
     struct Instance {
-      float world_to_object[12];     // row-major 3x4
+      float world_to_object[12];
       float object_to_world[12];
-      float normal_to_world[9];      // row-major 3x3, inverse transpose
-      float bounds[6];               // world-space bounds
+      float normal_to_world[9];
+      float bounds[6];
       std::uint32_t geometry;
       std::uint32_t mask;
       bool identity = false;
@@ -121,8 +95,6 @@ namespace gl {
                     0.5f * (b.min[2] + b.max[2]));
       }
 
-      // Large ranges are reduced in parallel, then independent subtrees
-      // share the renderer's work-stealing pool. All writes are disjoint.
       struct BvhBuilder {
         static constexpr unsigned BINS = 16;
         static constexpr unsigned BUILD_GRAIN = 4096;
@@ -168,8 +140,6 @@ namespace gl {
         void build(std::int32_t index, unsigned first, unsigned count, unsigned depth) {
           unsigned block_count = count < 2 * BIN_GRAIN ? 1 :
             std::min(count / BIN_GRAIN, unsigned(job_system().threads() + 1));
-          // A range uses at most one slot per complete BIN_GRAIN primitives.
-          // Its children can reuse those slots after this node is split.
           unsigned scratch_begin = first / BIN_GRAIN;
           auto summarize = [&](Range &range, unsigned begin, unsigned end) {
             for (unsigned i = begin; i < end; ++i) {
@@ -214,7 +184,6 @@ namespace gl {
                               0, int(BINS - 1));
           };
 
-          // Cap the SAH depth so even pathological scenes fit the query stack.
           if (depth < 24) {
             Bins bins;
             auto fill = [&](Bins &out, unsigned begin, unsigned end) {
@@ -319,8 +288,6 @@ namespace gl {
         }
       };
 
-      // Expand the largest internal child until the node has four children.
-      // Finish the collapse after the parallel builder has joined.
       inline std::vector<Tracing::Node>
       widen(std::vector<BvhBuilder::BinaryNode> const &binary) {
         std::vector<Tracing::Node> nodes;
@@ -374,8 +341,6 @@ namespace gl {
         return nodes;
       }
 
-      // Inverse of an affine matrix. Both transform rows and the normal
-      // matrix (inverse transpose) are written for the shader.
       inline bool
       invert_affine(mat4 const &m, float w[12], float o[12], float n[9]) {
         float a00 = m.c[0][0], a01 = m.c[1][0], a02 = m.c[2][0];
@@ -411,7 +376,6 @@ namespace gl {
         o[4] = a10; o[5] = a11; o[6] = a12; o[7] = ty;
         o[8] = a20; o[9] = a21; o[10] = a22; o[11] = tz;
 
-        // B transposed.
         n[0] = b00; n[1] = b10; n[2] = b20;
         n[3] = b01; n[4] = b11; n[5] = b21;
         n[6] = b02; n[7] = b12; n[8] = b22;
@@ -469,8 +433,6 @@ namespace gl {
           float t;
         };
         struct Leaf { unsigned first, count, instance; };
-        // Each wide node adds at most three pending entries. Binary build
-        // depth is bounded by 24 SAH levels plus a balanced median tail.
         Entry stack[320];
         unsigned size = 0;
 
@@ -530,7 +492,6 @@ namespace gl {
                 leaf = {first, count, unsigned(entry.instance)};
                 return true;
               }
-              // Every TLAS leaf is a single instance with a tested world box.
               unsigned id = scene.instance_order[first];
               if (scene.instances[id].mask & mask)
                 stack[size++] = {0, int(id), entry.t};
@@ -540,16 +501,24 @@ namespace gl {
         }
       };
 
-      // Reuse the four-wide SSE operations even with eight fragment lanes.
       namespace simd {
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
         using Ops = lane::sse;
+#elif defined(GL_LANE_NEON)
+        using Ops = lane::neon;
 #else
         using Ops = lane::scalar;
 #endif
         inline unsigned mask(Ops::reg x) {
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
           return unsigned(_mm_movemask_ps(x.v));
+#elif defined(GL_LANE_NEON)
+          auto nz = vmvnq_s32(vreinterpretq_s32_f32(vceqq_f32(x.v, vdupq_n_f32(0.0f))));
+          auto bits = vshrq_n_u32(vreinterpretq_u32_s32(nz), 31);
+          return unsigned(::std::bit_cast<int>(bits[0]))
+               | (unsigned(::std::bit_cast<int>(bits[1])) << 1)
+               | (unsigned(::std::bit_cast<int>(bits[2])) << 2)
+               | (unsigned(::std::bit_cast<int>(bits[3])) << 3);
 #else
           unsigned result = 0;
           for (unsigned i = 0; i < 4; ++i)
@@ -563,6 +532,14 @@ namespace gl {
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
           auto refs = _mm_load_si128(reinterpret_cast<__m128i const *>(node.child));
           return unsigned(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(refs, _mm_setzero_si128())))) ^ 15u;
+#elif defined(GL_LANE_NEON)
+          auto refs = vld1q_s32(node.child);
+          auto nz = vmvnq_s32(vceqq_s32(refs, vdupq_n_s32(0)));
+          auto bits = vshrq_n_u32(vreinterpretq_u32_s32(nz), 31);
+          return unsigned(::std::bit_cast<int>(bits[0]))
+               | (unsigned(::std::bit_cast<int>(bits[1])) << 1)
+               | (unsigned(::std::bit_cast<int>(bits[2])) << 2)
+               | (unsigned(::std::bit_cast<int>(bits[3])) << 3);
 #else
           unsigned active = 0;
           for (unsigned i = 0; i < 4; ++i)
@@ -573,8 +550,6 @@ namespace gl {
         }
       }
 
-      // Separating axis test for a world-space AABB and a triangle. Touching
-      // surfaces and degenerate triangles count as intersections.
       inline bool
       triangle_box(Bounds const &box, vec3 a, vec3 b, vec3 c) {
         for (int i = 0; i < 3; ++i)
@@ -610,12 +585,9 @@ namespace gl {
                     m[6] * n.x + m[7] * n.y + m[8] * n.z);
       }
 
-    } // namespace tracing
-  } // namespace detail
+    }
+  }
 
-  // Owns the BVH and vertex storage. build() must run after the last
-  // add_mesh/add_instance call; tracing() then stays valid until the builder
-  // changes again.
   class TracingBuilder {
   public:
     TracingBuilder() = default;
@@ -808,8 +780,6 @@ namespace gl {
     bool built_ = false;
   };
 
-  // One scalar ray. The shader API mirrors GLSL ray queries without the
-  // extension names: initialize, proceed, confirm, committed.
   class RayQuery {
   public:
     static constexpr std::uint32_t FlagNone = 0;
@@ -836,9 +806,6 @@ namespace gl {
       done_ = false;
     }
 
-    // Continues the traversal. Returns true when an uncommitted candidate
-    // waits for confirm(). FlagOpaque commits hits internally and returns
-    // after finding the nearest hit. FlagTerminateOnFirstHit stops at any hit.
     bool
     proceed() {
       candidate_valid_ = false;
@@ -998,7 +965,6 @@ namespace gl {
       return active & mask(Ops::le(near, far));
     }
 
-    // Moller-Trumbore, two sided.
     static bool
     intersect_triangle(Tracing::Geometry const &geometry, std::uint32_t primitive,
                        vec3 const &origin, vec3 const &direction,
@@ -1056,13 +1022,8 @@ namespace gl {
     bool done_ = true;
   };
 
-  // World-space axis-aligned box query. Each proceed() exposes one distinct
-  // intersecting triangle, including boundary contact. Stop after the first
-  // hit for an occupancy test; continue to enumerate all overlapping triangles.
   class BoxQuery {
   public:
-    // Candidate mode enumerates all triangles in overlapping BVH leaves.
-    // Use it when a later stage already tests each triangle against the region.
     enum class Mode { Exact, Candidates };
     void initialize(Tracing const &tracing, std::uint32_t mask, vec3 lo, vec3 hi,
                     Mode mode = Mode::Exact) {
@@ -1154,8 +1115,6 @@ namespace gl {
     std::int32_t current_instance_ = -1;
   };
 
-  // One ray per fragment lane. proceed() returns the lanes that have a
-  // candidate, confirm() commits them, and committed() reports the final hit.
   class RayQueryLanes {
   public:
     void
@@ -1242,8 +1201,6 @@ namespace gl {
     RayQuery query_[lane::width];
   };
 
-  // Convenience for shadow rays. Returns one per lane, 0 when the ray
-  // reaches tmax and 1 when something blocks it first.
   inline lane::f
   trace_occlusion(Tracing const &tracing, lane::vec3 const &origin, lane::f tmin,
                   lane::vec3 const &direction, lane::f tmax,
@@ -1256,4 +1213,4 @@ namespace gl {
     return query.committed();
   }
 
-} // namespace gl
+}

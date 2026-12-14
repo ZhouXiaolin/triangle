@@ -1,9 +1,3 @@
-// Offline render with ray queried shadows.
-//
-//   rayquery_bench [frames] [output.ppm]
-//
-// Before the first frame the bench checks the BVH against a linear scan.
-
 #include "rayquery_renderer.hpp"
 
 #include <algorithm>
@@ -57,8 +51,6 @@ ray_triangle(vec3 const &origin, vec3 const &direction,
   return t > 0.0f;
 }
 
-// Compares the BVH query with a linear scan. t must agree, and the instance
-// too unless two triangles tie at the same distance.
 bool
 check_bvh(::gl::Tracing const &tracing,
           std::vector<rayquery::WorldTriangle> const &triangles) {
@@ -146,7 +138,6 @@ check_bvh(::gl::Tracing const &tracing,
   return failed == 0;
 }
 
-// The ray stays on the upper y face of the box until it hits the edge.
 bool
 check_parallel_slab() {
   vec3 vertices[] = {{0, 0, 2}, {1, 1, 2}, {0, 1, 2}};
@@ -239,7 +230,7 @@ write_ppm(char const *path, std::vector<unsigned char> const &buffer,
   ::std::fclose(file);
 }
 
-} // namespace
+}
 
 int
 main(int argc, char **argv) {

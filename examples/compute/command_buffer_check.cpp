@@ -13,7 +13,6 @@ namespace {
 std::size_t aligned_allocations = 0;
 }
 
-// Count arena allocations without exposing the command buffer's internals.
 void* operator new(std::size_t size, std::align_val_t alignment) {
   auto align = static_cast<std::size_t>(alignment);
 #ifdef _WIN32
@@ -109,11 +108,6 @@ struct IdTask {
   void main() { gl_TaskCount = gl_WorkGroupID.x == 0 ? 1 : 0; }
 };
 
-// The ID scene. w sets the depth value but not the coverage: the NDC
-// corners scale with w, and the window z of every vertex is
-// (1/w + 1)/2, constant across the triangle. part selects the triangle:
-// 0 spans the whole target, 1 the corner triangle over pixels (0, 0),
-// (3, 0) and (0, 3).
 template<typename T>
 struct IdMesh {
   MESH_SHADER(IdMesh, T);
@@ -134,8 +128,6 @@ struct IdFragment {
   FRAGMENT_SHADER_UINT(IdFragment, T);
   UNIFORM(id, unsigned);
   void main() {
-    // Every lane gets its own ID: the draw base plus the lane index. The
-    // values never pass through float, so the high bits survive.
     unsigned values[gl::lane::width];
     for (int l = 0; l < gl::lane::width; ++l)
       values[l] = id + unsigned(l);
@@ -144,9 +136,6 @@ struct IdFragment {
 };
 using IdProgram = gl::RenderProgram<float, IdTask, IdMesh, IdFragment>;
 
-// The ID written at shader-space pixel (x, y) with y up: the draw base
-// plus the lane offset inside the fragment block. The checks use rows
-// y < 2, where the offset is independent of the lane width.
 unsigned id_at(unsigned base, int x, int y) {
   return base + unsigned(x & 1) + 2u * unsigned(y & 1);
 }
@@ -171,8 +160,6 @@ struct IndirectMesh {
 };
 using IndirectProgram = gl::RenderProgram<float, IndirectTask, IndirectMesh, Fragment>;
 
-// One coordinate record per compute invocation. The 2D/3D local-size
-// checks compare every field, so each invocation is distinguishable.
 struct GridId {
   unsigned lid[3];
   unsigned index;
@@ -203,8 +190,6 @@ void fill_grid_id(S const& s, GridId& id) {
   id.wgs[2] = s.gl_WorkGroupSize.z;
 }
 
-// An 8x8 workgroup. The barrier must cover all 64 invocations: tile_next
-// reads the slot written by the next invocation of the same workgroup.
 template<typename T>
 struct Grid2D {
   COMPUTE_SHADER(Grid2D, T, 8, 8, 1);
@@ -228,7 +213,6 @@ struct Grid2D {
 };
 using Grid2DProgram = gl::ComputeProgram<float, Grid2D>;
 
-// A 2x3x4 workgroup: the z dimension and the x-first linear index.
 template<typename T>
 struct Grid3D {
   COMPUTE_SHADER(Grid3D, T, 2, 3, 4);
@@ -248,9 +232,6 @@ struct Grid3D {
 };
 using Grid3DProgram = gl::ComputeProgram<float, Grid3D>;
 
-// --- compute image checks ---
-
-// Writes the pattern 1000 + x + 7*y into level 0 of an R32_SFLOAT image.
 template<typename T>
 struct PatternWrite {
   COMPUTE_SHADER(PatternWrite, T, 8, 8, 1);
@@ -264,7 +245,6 @@ struct PatternWrite {
 };
 using PatternWriteProgram = gl::ComputeProgram<float, PatternWrite>;
 
-// Reads level 0 back into a buffer, one invocation per texel.
 template<typename T>
 struct PatternRead {
   COMPUTE_SHADER(PatternRead, T, 8, 8, 1);
@@ -279,8 +259,6 @@ struct PatternRead {
 };
 using PatternReadProgram = gl::ComputeProgram<float, PatternRead>;
 
-// T2: writes every level of a mip chain. Texel (x, y) of level L holds
-// 10000*L + x + 7*y; the chain dimensions come from the bound image.
 template<typename T>
 struct MipWrite {
   COMPUTE_SHADER(MipWrite, T, 8, 8, 1);
@@ -299,9 +277,6 @@ struct MipWrite {
 };
 using MipWriteProgram = gl::ComputeProgram<float, MipWrite>;
 
-// T2: explicit per-level max reduce. One workgroup covers one 8x8 block
-// of every level; each invocation loads one texel and reduces it into
-// peaks[level] with atomicMax.
 template<typename T>
 struct MipMax {
   COMPUTE_SHADER(MipMax, T, 8, 8, 1);
@@ -322,8 +297,6 @@ struct MipMax {
 };
 using MipMaxProgram = gl::ComputeProgram<float, MipMax>;
 
-// T3: R32_UINT round trip. Every texel stores 0x80000000 | (y*64 + x),
-// so the sign bit and every index bit must survive the image.
 template<typename T>
 struct UintWrite {
   COMPUTE_SHADER(UintWrite, T, 8, 8, 1);
@@ -351,8 +324,6 @@ struct UintRead {
 };
 using UintReadProgram = gl::ComputeProgram<float, UintRead>;
 
-// T5: reads the depth attachment of a pass through a D32_SFLOAT image of
-// the same caller-owned storage, one invocation per texel.
 template<typename T>
 struct DepthRead {
   COMPUTE_SHADER(DepthRead, T, 8, 8, 1);
@@ -420,8 +391,6 @@ struct RgbaSwizzle {
 };
 using RgbaSwizzleProgram = gl::ComputeProgram<float, RgbaSwizzle>;
 
-// T5: writes gl_FragCoord.z and gl_FragCoord.w into an RGBA32 target so
-// the host can check the window depth and 1/w_clip per pixel.
 template<typename T>
 struct CoordFragment {
   FRAGMENT_SHADER(CoordFragment, T);
@@ -443,9 +412,6 @@ struct RampMesh {
 };
 using RampProgram = gl::RenderProgram<float, IdTask, RampMesh, CoordFragment>;
 
-// T5: one draw per compare op. The stored depth is 0.5 everywhere and
-// the fragment window z is 0.25 (z_clip/w = -0.5), so Less, LessEqual
-// and Equal-adjacent cases pass while the rest reject.
 template<typename T>
 struct FlatMesh {
   MESH_SHADER(FlatMesh, T);
@@ -484,7 +450,6 @@ struct ArgWriter {
 };
 using ArgWriterProgram = gl::ComputeProgram<float, ArgWriter>;
 
-// Stamps one value per workgroup: the group index plus ten.
 template<typename T>
 struct GroupStamp {
   COMPUTE_SHADER(GroupStamp, T, 1, 1, 1);
@@ -644,10 +609,6 @@ void attachments() {
   rejects([&] { commands.draw(1); });
 }
 
-// R32_UINT through the full recording path: clear, integer fragment
-// output with high-bit IDs, and the depth order. Shader-space pixel
-// (x, y) with y up lives at buffer index (height - 1 - y) * width + x;
-// the depth pixels use the row order without that flip.
 void uint_ids() {
   constexpr std::size_t width = 4, height = 4;
   std::array<unsigned, width * height> ids{};
@@ -655,7 +616,6 @@ void uint_ids() {
   gl::CommandBuffer commands;
   gl::Queue queue;
 
-  // The clear writes color_u32 to every pixel.
   commands.begin_rendering(gl::ImageView::r32uint(width, height, ids.data()),
                            gl::DepthView{}, gl::LoadOp::Clear,
                            gl::LoadOp::Load,
@@ -665,10 +625,6 @@ void uint_ids() {
   for (unsigned id : ids)
     check(id == 0xABCD1234u, "R32_UINT clear");
 
-  // Two draws store per-lane IDs side by side: the corner triangle
-  // overwrites pixels (0, 0), (1, 0) and (0, 1) — adjacent lanes of one
-  // fragment call — and the rest keeps the first draw's IDs. The bases
-  // carry the high bits.
   gl::PipelineState state{gl::Cull::None, false, false};
   gl::GraphicsPipeline<IdProgram> const pipeline{IdProgram(1, 1), state};
   std::fill(ids.begin(), ids.end(), 0u);
@@ -690,10 +646,6 @@ void uint_ids() {
   check(ids[10] == id_at(0xDEADBEE0u, 2, 1), "first ID survives outside");
   check(ids[15] == id_at(0xDEADBEE0u, 3, 0), "first ID survives in the column");
 
-  // Depth ordering under the standard semantics: the clear writes 1.0
-  // and Less passes while the window z is below the stored depth. The
-  // clip z stays 1.0, so the window z is (1/w + 1)/2: w = 8 stores
-  // 0.5625, w = 4 stores 0.625 and w = 16 stores 0.53125.
   gl::PipelineState depth_state{gl::Cull::None, true, true};
   gl::GraphicsPipeline<IdProgram> const depth_pipeline{
     IdProgram(1, 1), depth_state};
@@ -723,19 +675,13 @@ void uint_ids() {
   check(ids[8] == 0xDEADBEE2u, "near corner covers the second row");
   check(ids[10] == id_at(0x89ABCD00u, 2, 1), "far fill survives outside");
   check(ids[15] == id_at(0x89ABCD00u, 3, 0), "far fill survives in the column");
-  // The depth buffer follows the same rule. Pixel (0, 0) holds the near
-  // depth 0.5625 and pixel (3, 3) the far one 0.625, exact because the
-  // window z is constant across the triangle.
   check(depth[0] > 0.56f && depth[0] < 0.57f, "near depth written");
   check(depth[15] > 0.62f && depth[15] < 0.63f, "far depth kept");
 
-  // A repeat submit replays the same pass with the same result.
   queue.submit(commands);
   check(ids[12] == 0xDEADBEE0u, "repeat submit replays the integer pass");
   check(depth[15] > 0.62f && depth[15] < 0.63f, "repeat submit keeps the depth");
 
-  // Clear regression for the float formats: the integer clear field does
-  // not change their behavior.
   std::array<float, width * height * 4> hdr{};
   std::array<unsigned char, width * height * 4> bytes{};
   gl::ClearValue clear;
@@ -761,9 +707,6 @@ void uint_ids() {
           && bytes[i + 3] == 255, "BGRA8 clear regression");
 }
 
-// One recording switches color formats between passes and is submitted
-// twice. Each pass must write only its own target: a target kept from the
-// previous pass would corrupt the values checked here.
 void uint_formats() {
   constexpr std::size_t width = 4, height = 4;
   std::array<unsigned, width * height> ids{};
@@ -776,7 +719,6 @@ void uint_formats() {
   gl::GraphicsPipeline<GraphicsProgram> const float_pipeline{
     GraphicsProgram(4, 2), state};
 
-  // An R32_UINT draw followed by a BGRA8 draw, one recording.
   std::fill(ids.begin(), ids.end(), 0xFFFFFFFFu);
   for (auto& pixel : bytes) {
     pixel[0] = pixel[1] = pixel[2] = pixel[3] = 0xAA;
@@ -805,7 +747,6 @@ void uint_formats() {
     check(pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 255
           && pixel[3] == 255, "BGRA8 pass writes its bytes");
 
-  // An RGBA32 draw followed by an R32_UINT draw.
   std::fill(hdr.begin(), hdr.end(), 0.0f);
   std::fill(ids.begin(), ids.end(), 0xFFFFFFFFu);
   gl::lane::vec4 color(0.25f, 0.5f, 0.75f, 1.0f);
@@ -834,8 +775,6 @@ void uint_formats() {
             "RGBA32 then R32_UINT keeps each target");
 }
 
-// Wrong format combinations must be rejected with a clear error instead
-// of writing a wrong result silently.
 void uint_rejections() {
   constexpr std::size_t width = 4, height = 4;
   std::array<unsigned, width * height> ids{};
@@ -843,9 +782,6 @@ void uint_rejections() {
   gl::CommandBuffer commands;
   gl::Queue queue;
 
-  // Blending combines floats in [0, 1] and has no integer definition, so
-  // an enabled blend state on an R32_UINT target is rejected before the
-  // draw runs; neither the color nor the depth target is written.
   gl::PipelineState blend{gl::Cull::None, true, true};
   blend.blend.enable = true;
   gl::GraphicsPipeline<IdProgram> const blend_pipeline{IdProgram(1, 1), blend};
@@ -872,7 +808,6 @@ void uint_rejections() {
     check(d == 0.75f, "a rejected draw must not write depth");
   commands.reset();
 
-  // An integer output program on a float target is rejected.
   gl::PipelineState state{gl::Cull::None, false, false};
   gl::GraphicsPipeline<IdProgram> const int_pipeline{IdProgram(1, 1), state};
   commands.begin_rendering(gl::ImageView::bgra8(width, height, pixels));
@@ -893,7 +828,6 @@ void uint_rejections() {
     check(pixel[0] == 0 && pixel[3] == 0, "a rejected draw must not write BGRA8");
   commands.reset();
 
-  // An R32_UINT target with a float-only fragment shader is rejected.
   gl::GraphicsPipeline<GraphicsProgram> const float_pipeline{
     GraphicsProgram(1, 1), state};
   commands.begin_rendering(gl::ImageView::r32uint(width, height, ids.data()));
@@ -945,8 +879,6 @@ void indirect() {
         "indirect replay reads updated records");
 }
 
-// A 2D workgroup of 8x8 invocations through the full command path. Every
-// record is checked, so the output distinguishes each invocation.
 void local_size_2d() {
   constexpr unsigned groups_x = 2, groups_y = 3;
   std::array<GridId, groups_x * groups_y * 64> ids{};
@@ -985,9 +917,6 @@ void local_size_2d() {
       }
 }
 
-// A 3D workgroup of 2x3x4 invocations. The z dimension and the global
-// linear mapping (workGroupID * workGroupSize + localInvocationID) are
-// checked for every invocation.
 void local_size_3d() {
   constexpr unsigned groups_x = 2, groups_y = 2, groups_z = 2;
   std::array<GridId, groups_x * groups_y * groups_z * 24> ids{};
@@ -1025,10 +954,6 @@ void local_size_3d() {
         }
 }
 
-// dispatch_indirect reads the record at submit, so a compute command
-// earlier in the same recording can write it. Repeated submits re-read
-// the current values; zero counts are the no-op of dispatch and an
-// overflowing group product throws.
 void dispatch_indirect_check() {
   gl::DispatchIndirect args{};
   gl::DispatchIndirect* args_ptr = &args;
@@ -1048,8 +973,6 @@ void dispatch_indirect_check() {
   gl::CommandBuffer commands;
   gl::Queue queue;
 
-  // One recording: compute writes the record, then dispatch_indirect
-  // reads it. The recorded {0, 0, 0} would dispatch nothing.
   commands.bind_pipeline(writer);
   commands.bind_descriptor_set(writer_descriptors);
   commands.dispatch(1);
@@ -1065,8 +988,6 @@ void dispatch_indirect_check() {
     check(output[i] == i + 10u, "indirect dispatch read the recorded values");
   check(output[3] == 0, "groups beyond the record stay untouched");
 
-  // The same recording submits again with changed counts: the result
-  // follows the record, not the recording.
   commands.reset();
   commands.bind_pipeline(stamp);
   commands.bind_descriptor_set(stamp_descriptors);
@@ -1084,7 +1005,6 @@ void dispatch_indirect_check() {
   for (unsigned value : output)
     check(value == 7u, "zero counts dispatch nothing");
 
-  // An overflowing group product throws instead of wrapping.
   args = gl::DispatchIndirect{1u << 22, 1u << 22, 1u << 22};
   bool rejected = false;
   try {
@@ -1096,7 +1016,6 @@ void dispatch_indirect_check() {
   for (unsigned value : output)
     check(value == 7u, "a rejected dispatch writes nothing");
 
-  // Direct dispatch rejects the same overflow.
   commands.reset();
   commands.bind_pipeline(stamp);
   commands.bind_descriptor_set(stamp_descriptors);
@@ -1109,7 +1028,6 @@ void dispatch_indirect_check() {
   }
   check(rejected, "direct dispatch overflow is rejected");
 
-  // The error semantics of dispatch hold for the indirect form.
   commands.reset();
   gl::PipelineState state{gl::Cull::None, false, false};
   gl::GraphicsPipeline<GraphicsProgram> const graphics{GraphicsProgram(1, 1), state};
@@ -1122,8 +1040,6 @@ void dispatch_indirect_check() {
   rejects([&] { commands.dispatch_indirect(&args); });
 }
 
-// T1: one dispatch writes the pattern, another reads it back in the same
-// recording. Both see the caller-owned storage; no pixels are copied.
 void image_float() {
   float level0[64 * 64]{};
   float readback[64 * 64]{};
@@ -1159,7 +1075,6 @@ void image_float() {
       check(readback[y * 64 + x] == expected, "image load reads the texel");
     }
 
-  // A repeat submit replays both dispatches on the same storage.
   std::fill_n(readback, 64 * 64, 0.0f);
   queue.submit(commands);
   for (unsigned y = 0; y < 64; ++y)
@@ -1169,9 +1084,6 @@ void image_float() {
             "repeat submit replays the image pass");
 }
 
-// T2: a 64x64 image with a real 3-level chain. Every level is a separate
-// caller-owned array; the write fills all three, the max reduce proves
-// each level holds its own data.
 void image_mip() {
   float level0[64 * 64]{};
   float level1[32 * 32]{};
@@ -1202,7 +1114,6 @@ void image_mip() {
   commands.dispatch(8, 8);
   queue.submit(commands);
 
-  // Level dimensions: 64, 32 and 16. Each texel is distinguishable.
   for (unsigned level = 0; level < 3; ++level) {
     unsigned dim = 64u >> level;
     for (unsigned y = 0; y < dim; ++y)
@@ -1218,8 +1129,6 @@ void image_mip() {
   }
 }
 
-// T3: the R32_UINT image round trip. 0x80000000 | index must arrive
-// bit-exact: no float conversion, no sign loss.
 void image_uint() {
   unsigned level0[64 * 64]{};
   unsigned readback[64 * 64]{};
@@ -1434,8 +1343,6 @@ void image_rgba8_sampling() {
   }
 }
 
-// T4 and the render-to-compute path: graphics writes an R32_UINT color
-// image and a depth image, compute reads both back in the same recording.
 void image_render_compute() {
   constexpr unsigned dim = 64;
   std::array<unsigned, dim * dim> ids{};
@@ -1493,16 +1400,10 @@ void image_render_compute() {
   commands.dispatch(8, 8);
   queue.submit(commands);
 
-  // Row order: color index = y*width + x with y up; depth uses the
-  // raster row. The corner triangle covers shader rows y < 16.
   for (unsigned y = 0; y < dim; ++y)
     for (unsigned x = 0; x < dim; ++x) {
       unsigned lane_id = unsigned(x & 1)
                        + 2u * unsigned((y % (gl::lane::width / 2)));
-      // The corner triangle spans (0,0)-(48,0)-(0,48): pixel centers
-      // with x + y < 47 take the nearer depth 0.53125, the rest keep
-      // the fill 0.5625. Centers exactly on the hypotenuse (x + y == 47)
-      // fall to the uncovered side under the top-left fill rule.
       bool near = int(x) + int(y) < 47;
       unsigned expected = near ? 0xE0000000u + lane_id
                                : 0xF0000000u + lane_id;
@@ -1520,9 +1421,6 @@ void image_render_compute() {
     }
 }
 
-// T5: the eight compare ops. The stored depth is 0.5 and the fragment
-// window z is 0.25, so the ops below the fragment pass and the rest do
-// not. Each case runs in its own pass on a fresh target.
 void depth_compare_matrix() {
   constexpr unsigned dim = 8;
   struct Case { gl::DepthCompare op; bool pass; };
@@ -1559,9 +1457,6 @@ void depth_compare_matrix() {
     commands.end_rendering();
     queue.submit(commands);
 
-    // A passing op stores the fragment z in every covered pixel; a
-    // rejecting op leaves the 0.5 fill. The triangle covers the whole
-    // 8x8 target in window space.
     for (float v : depth)
       check(c.pass ? (v > 0.24f && v < 0.26f) : v == 0.5f,
             "depth compare op");
@@ -1571,9 +1466,6 @@ void depth_compare_matrix() {
   }
 }
 
-// T5: the two enable flags are independent. A disabled test passes every
-// fragment; a disabled write keeps the stored depth. Always is a
-// comparison that passes, not a replacement for the enable flag.
 void depth_enable_flags() {
   constexpr unsigned dim = 8;
   gl::CommandBuffer commands;
@@ -1598,28 +1490,23 @@ void depth_enable_flags() {
     queue.submit(commands);
   };
 
-  // Test off, write on: every fragment passes and writes 0.25.
   std::array<float, dim * dim> depth{};
   run(false, true, gl::DepthCompare::Never, depth);
   for (float v : depth)
     check(v > 0.24f && v < 0.26f, "disabled test writes without comparing");
 
-  // Test on, write off: Less passes but the stored depth stays 0.5.
   run(true, false, gl::DepthCompare::Less, depth);
   for (float v : depth)
     check(v == 0.5f, "disabled write keeps the stored depth");
 
-  // Always with write off: the comparison passes, the write still stops.
   run(true, false, gl::DepthCompare::Always, depth);
   for (float v : depth)
     check(v == 0.5f, "Always is not a write switch");
 
-  // Never with write on: nothing passes, nothing is written.
   run(true, true, gl::DepthCompare::Never, depth);
   for (float v : depth)
     check(v == 0.5f, "Never rejects every fragment");
 
-  // The default state is test on, write on, Less.
   gl::PipelineState defaults;
   check(defaults.depth_test && defaults.depth_write
           && defaults.depth_compare == gl::DepthCompare::Less,

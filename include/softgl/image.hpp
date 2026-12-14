@@ -1,19 +1,5 @@
 #pragma once
 
-// Compute image resources.
-//
-// gl::Image2D is a caller-owned, non-owning 2D image for compute shaders:
-// the image never allocates, copies or generates pixels. Every mip level is
-// a separate caller-owned array; one array must not back two levels. The
-// formats are the compute image formats: R32_SFLOAT and D32_SFLOAT store one
-// float per texel, R32_UINT stores one u32 and RGBA8_UNORM stores four
-// unsigned chars per texel in R, G, B, A order. D32_SFLOAT is read-only: the
-// rasterizer writes it as the depth attachment and compute only loads it.
-//
-// imageLoad and imageStore take integer coordinates and an explicit level.
-// A format mismatch, an out-of-bounds coordinate, an invalid level or a null
-// descriptor throws std::runtime_error; nothing wraps or clips silently.
-
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
@@ -22,9 +8,6 @@
 #include "math.hpp"
 
 namespace gl {
-  // Pixel formats shared by attachments and compute images. BGRA8_UNORM and
-  // RGBA32_SFLOAT exist for the render attachments only; a compute image is
-  // R32_SFLOAT, R32_UINT, D32_SFLOAT or RGBA8_UNORM.
   enum class ImageFormat {
     BGRA8_UNORM,
     RGBA32_SFLOAT,
@@ -34,7 +17,6 @@ namespace gl {
     RGBA8_UNORM
   };
 
-  // True for the formats a compute image may use.
   inline constexpr bool
   is_compute_image_format(ImageFormat format) {
     return format == ImageFormat::R32_SFLOAT
@@ -43,9 +25,6 @@ namespace gl {
         || format == ImageFormat::RGBA8_UNORM;
   }
 
-  // The complete mip chain count of one base size: the levels down to 1x1,
-  // floor(log2(max(width, height))) + 1. A chain longer than this has no
-  // dimensions left and is invalid.
   inline ::std::size_t
   image_mip_level_count(::std::size_t width, ::std::size_t height) {
     ::std::size_t levels = 1;
@@ -59,8 +38,6 @@ namespace gl {
     return levels;
   }
 
-  // The dimensions of one mip level: the base shifted down by the level,
-  // clamped to at least 1 texel per side.
   inline ::std::size_t
   image_level_width(::std::size_t width, ::std::size_t level) {
     return ::std::max(::std::size_t(1), width >> level);
@@ -71,13 +48,6 @@ namespace gl {
     return ::std::max(::std::size_t(1), height >> level);
   }
 
-  // One caller-owned 2D image with an explicit mip chain. Every level is a
-  // separate pixel array of image_level_width/height(size, level) texels,
-  // one texel per pixel according to the format. levels is the number of
-  // levels and must stay within image_mip_level_count(width, height); each
-  // levels[i] pointer must differ from every other, so one array can never
-  // fake a multi-level chain. The image owns nothing and never generates a
-  // level.
   struct Image2D {
     static constexpr ::std::size_t max_levels = 16;
 
@@ -87,8 +57,6 @@ namespace gl {
     ::std::size_t levels = 0;
     void *pixel[max_levels] = {};
 
-    // Wraps caller-owned per-level arrays. The arrays must stay alive and
-    // unmodified through Queue::submit.
     static Image2D create(ImageFormat format, ::std::size_t width,
                           ::std::size_t height, ::std::size_t levels,
                           void *const *pixels) {
@@ -104,9 +72,6 @@ namespace gl {
       return image;
     }
 
-    // Full validation: the format is a compute image format, the base size
-    // is positive, the chain is complete and no level pointer is null,
-    // duplicated or missing. A repeated submit replays the same view.
     bool valid() const {
       if (!::gl::is_compute_image_format(format))
         return false;
@@ -131,9 +96,6 @@ namespace gl {
   };
 
   namespace detail {
-    // Resolves one texel address of one level. The image must be valid and
-    // the level in range; the coordinate must stay inside the level
-    // dimensions. Every violation throws instead of wrapping or clipping.
     template<typename P>
     inline P *
     image_texel(Image2D const& image, ::std::size_t level,
@@ -170,11 +132,6 @@ namespace gl {
     }
   }
 
-  // Reads one texel with an integer coordinate and an explicit level. The
-  // template argument is the texel type the caller expects: float for
-  // R32_SFLOAT and D32_SFLOAT, unsigned for R32_UINT and vec<4,float> for
-  // RGBA8_UNORM, whose load divides each stored byte by 255. The types
-  // never convert; a format that does not match the type throws.
   template<typename T>
   inline T
   imageLoad(Image2D const& image, ::std::size_t level,
@@ -211,12 +168,6 @@ namespace gl {
     return *::gl::detail::image_texel<T>(image, level, x, y);
   }
 
-  // Writes one texel with an integer coordinate and an explicit level.
-  // Storage access covers R32_SFLOAT, R32_UINT and RGBA8_UNORM:
-  // D32_SFLOAT is read-only and every store to it throws. The texel type
-  // must match the format like imageLoad does; an RGBA8_UNORM store
-  // clamps each channel to [0, 1] and quantizes it to a byte with
-  // round-half-up.
   template<typename T>
   inline void
   imageStore(Image2D const& image, ::std::size_t level,

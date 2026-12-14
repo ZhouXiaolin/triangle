@@ -1,10 +1,13 @@
 #include "virtual_mesh_renderer.hpp"
 
+#include "canyon_scene.hpp"
+
 #include <MiniFB.h>
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <string>
 #include <vector>
@@ -12,6 +15,46 @@
 namespace {
 
 char const* kDefaultAsset = "build/vm-baseline/basalt-small.vgm";
+
+namespace canyon = virtual_mesh::canyon;
+
+struct CanyonBookmark {
+  char const* id;
+  float eye[3];
+  float target[3];
+  float fov;
+};
+
+constexpr CanyonBookmark kCanyonBookmarks[] = {
+    {"sanctum", {1.4f, 3.6f, 14.0f}, {0.0f, 5.0f, -5.0f}, 47.0f},
+    {"statue_closeup", {2.5f, 7.6f, 1.7f}, {-0.15f, 7.0f, -4.5f}, 38.0f},
+    {"canyon_gate", {-0.5f, 4.7f, -15.6f}, {0.0f, 10.5f, -88.0f}, 52.0f},
+    {"sentinel_colonnade", {5.5f, 6.2f, -52.0f}, {-8.0f, 10.5f, -138.0f}, 50.0f},
+    {"cliff_sanctuary", {11.5f, 19.5f, -130.0f}, {0.0f, 21.0f, -168.0f}, 44.0f},
+    {"valley_aerial", {13.5f, 22.0f, -32.0f}, {-1.0f, 12.0f, -156.0f}, 48.0f},
+};
+
+float canyon_trs[16];
+
+void build_canyon_trs(float const pos[3], float const rot[3], float const scale[3]) {
+  float const cx = ::std::cos(rot[0]), sx = ::std::sin(rot[0]);
+  float const cy = ::std::cos(rot[1]), sy = ::std::sin(rot[1]);
+  float const cz = ::std::cos(rot[2]), sz = ::std::sin(rot[2]);
+  float const m00 = (cy * cz + sy * sx * sz) * scale[0];
+  float const m10 = cx * sz * scale[0];
+  float const m20 = (-sy * cz + cy * sx * sz) * scale[0];
+  float const m01 = (-cy * sz + sy * sx * cz) * scale[1];
+  float const m11 = cx * cz * scale[1];
+  float const m21 = (sy * sz + cy * sx * cz) * scale[1];
+  float const m02 = sy * cx * scale[2];
+  float const m12 = -sx * scale[2];
+  float const m22 = cy * cx * scale[2];
+  canyon_trs[0] = m00; canyon_trs[1] = m10; canyon_trs[2] = m20; canyon_trs[3] = 0.0f;
+  canyon_trs[4] = m01; canyon_trs[5] = m11; canyon_trs[6] = m21; canyon_trs[7] = 0.0f;
+  canyon_trs[8] = m02; canyon_trs[9] = m12; canyon_trs[10] = m22; canyon_trs[11] = 0.0f;
+  canyon_trs[12] = pos[0]; canyon_trs[13] = pos[1]; canyon_trs[14] = pos[2];
+  canyon_trs[15] = 1.0f;
+}
 
 char const* mode_name(int mode) {
   switch (mode) {
@@ -27,11 +70,70 @@ char const* mode_name(int mode) {
 
 int
 main(int argc, char **argv) {
+  bool scene_canyon = false;
+  std::string asset_dir;
+  float lod_px = -1.0f;
+  int canyon_bookmark = 0;
+  bool no_hiz = false;
+  bool no_shadow = false;
+  bool no_stream = false;
+  int shot_mode = -1;
+  int shot_frames = 0;
+  bool headless = false;
+  bool use_ref = false;
   std::vector<std::string> assets;
   std::vector<std::string> textures;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "--textures") {
+    if (arg == "--scene") {
+      if (i + 1 >= argc) {
+        ::std::fprintf(stderr, "error: --scene needs a name\n");
+        return 1;
+      }
+      std::string name = argv[++i];
+      if (name == "canyon")
+        scene_canyon = true;
+      else {
+        ::std::fprintf(stderr, "error: unknown scene '%s'\n", name.c_str());
+        return 1;
+      }
+    } else if (arg == "--asset-dir") {
+      if (i + 1 >= argc) {
+        ::std::fprintf(stderr, "error: --asset-dir needs a path\n");
+        return 1;
+      }
+      asset_dir = argv[++i];
+    } else if (arg == "--lod-px") {
+      if (i + 1 >= argc) {
+        ::std::fprintf(stderr, "error: --lod-px needs a number\n");
+        return 1;
+      }
+      lod_px = ::std::atof(argv[++i]);
+    } else if (arg == "--no-hiz") {
+      no_hiz = true;
+    } else if (arg == "--no-shadow") {
+      no_shadow = true;
+    } else if (arg == "--no-stream") {
+      no_stream = true;
+    } else if (arg == "--shot") {
+      shot_mode = ::std::atoi(argv[++i]);
+    } else if (arg == "--shot-frames") {
+      shot_frames = ::std::atoi(argv[++i]);
+    } else if (arg == "--headless") {
+      headless = true;
+    } else if (arg == "--ref") {
+      use_ref = true;
+    } else if (arg == "--bookmark") {
+      if (i + 1 >= argc) {
+        ::std::fprintf(stderr, "error: --bookmark needs an index\n");
+        return 1;
+      }
+      canyon_bookmark = ::std::atoi(argv[++i]);
+      if (canyon_bookmark < 0 || canyon_bookmark >= 6) {
+        ::std::fprintf(stderr, "error: bookmark index out of range 0-5\n");
+        return 1;
+      }
+    } else if (arg == "--textures") {
       if (i + 3 >= argc) {
         ::std::fprintf(stderr, "error: --textures needs 3 paths\n");
         return 1;
@@ -42,49 +144,171 @@ main(int argc, char **argv) {
       assets.emplace_back(arg);
     }
   }
-  if (assets.empty())
+  if (!scene_canyon && assets.empty())
     assets.emplace_back(kDefaultAsset);
 
   virtual_mesh::Renderer renderer(960, 720);
   int const width = renderer.width();
   int const height = renderer.height();
 
-  try {
-    for (std::string const& path : assets)
-      renderer.asset(path);
-  } catch (std::exception const& e) {
-    ::std::fprintf(stderr, "error: %s\n", e.what());
-    return 1;
-  }
+  if (scene_canyon) {
+    if (asset_dir.empty()) {
+      ::std::fprintf(stderr, "error: --scene canyon needs --asset-dir PATH\n");
+      return 1;
+    }
+    try {
+      canyon::Builder builder;
+      builder.build();
+      std::vector<unsigned> asset_indices;
+      asset_indices.reserve(canyon::kAssets.size());
+      std::size_t total_budget_bytes = 0;
+      for (auto const& spec : canyon::kAssets)
+        total_budget_bytes += std::size_t(spec.pool_budget_mb) * 1024u * 1024u;
+      renderer.set_pool_budget_bytes(total_budget_bytes);
+      for (auto const& spec : canyon::kAssets) {
+        std::string vgm_path = asset_dir + "/" + spec.file + ".vgm";
+        unsigned index = renderer.asset(vgm_path);
+        asset_indices.push_back(index);
+        std::string diff = asset_dir + "/" + spec.diff;
+        std::string nor = asset_dir + "/" + spec.nor;
+        std::string arm = asset_dir + "/" + spec.arm;
+        renderer.set_material_textures(index, diff, nor, arm, spec.tri_scale);
+      }
+      renderer.set_floor_textures(asset_dir + "/cs_sandstone_diff.jpg",
+                                  asset_dir + "/cs_sandstone_nor.jpg");
+      for (auto const& inst : builder.instances) {
+        build_canyon_trs(inst.pos.data(), inst.rot.data(), inst.scale.data());
+        virtual_mesh::Renderer::Material mat;
+        mat.tint[0] = canyon::kAssets[inst.asset_index].albedo_tint[0];
+        mat.tint[1] = canyon::kAssets[inst.asset_index].albedo_tint[1];
+        mat.tint[2] = canyon::kAssets[inst.asset_index].albedo_tint[2];
+        mat.roughness_scale = canyon::kAssets[inst.asset_index].roughness_scale;
+        mat.max_scale = 0.0f;
+        mat.uniform_scale = 0.0f;
+        renderer.instance(asset_indices[inst.asset_index], canyon_trs, mat);
+      }
+      int bookmark_idx = canyon_bookmark;
+      auto const& bm = kCanyonBookmarks[bookmark_idx];
+      renderer.set_camera_eye_target(bm.eye, bm.target, bm.fov);
+      renderer.set_sun_dir(canyon::kSunDir.data());
+      renderer.set_floor_y(canyon::kFloorY);
+      renderer.set_fog_start(44.0f);
+      renderer.set_vol_strength(0.015f);
+      renderer.set_vol_max_ray_dist(62.0f);
+      float const beam[3] = {1.55f, 0.86f, 0.36f};
+      renderer.set_beam_color(beam);
+      float const shadow_center[3] = {0.0f, 10.0f, -70.0f};
+      renderer.set_shadow_focus(shadow_center, 120.0f, 420.0f);
+      renderer.set_vol_attenuation(1.0f);
+    } catch (std::exception const& e) {
+      ::std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  } else {
+    try {
+      for (std::string const& path : assets)
+        renderer.asset(path);
+    } catch (std::exception const& e) {
+      ::std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
 
-  if (!textures.empty()) {
+    if (!textures.empty()) {
+      try {
+        for (std::size_t i = 0; i < assets.size(); ++i)
+          renderer.set_material_textures(unsigned(i), textures[0], textures[1], textures[2]);
+      } catch (std::exception const& e) {
+        ::std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+      }
+    }
+
+    float const identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     try {
       for (std::size_t i = 0; i < assets.size(); ++i)
-        renderer.set_material_textures(unsigned(i), textures[0], textures[1], textures[2]);
+        renderer.instance(unsigned(i), identity, virtual_mesh::Renderer::Material{});
     } catch (std::exception const& e) {
       ::std::fprintf(stderr, "error: %s\n", e.what());
       return 1;
     }
   }
 
-  float const identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-  try {
-    for (std::size_t i = 0; i < assets.size(); ++i)
-      renderer.instance(unsigned(i), identity, virtual_mesh::Renderer::Material{});
-  } catch (std::exception const& e) {
-    ::std::fprintf(stderr, "error: %s\n", e.what());
-    return 1;
+  if (lod_px >= 0.0f)
+    renderer.set_lod_threshold(lod_px);
+  if (no_hiz)
+    renderer.set_use_hiz(false);
+  if (no_shadow)
+    renderer.set_shadow_enabled(false);
+  if (no_stream)
+    renderer.set_page_budget(0);
+  if (use_ref) {
+    try {
+      renderer.set_reference(true);
+    } catch (std::exception const& e) {
+      ::std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
   }
 
-  mfb_window *window = mfb_open("Virtual mesh  (drag: orbit, wheel: zoom, 1-5: diagnostics,"
-                                " x: culling, h: hiz, r: reference, [: lod down, ]: lod up,"
-                                " esc: quit)",
-                                static_cast<unsigned>(width), static_cast<unsigned>(height));
-  if (!window)
-    return 1;
+  mfb_window *window = nullptr;
+  if (!headless) {
+    window = mfb_open("Virtual mesh  (drag: orbit, wheel: zoom, 1-5: diagnostics,"
+                      " x: culling, h: hiz, r: reference, [: lod down, ]: lod up,"
+                      " F1-F6: bookmarks, esc: quit)",
+                      static_cast<unsigned>(width), static_cast<unsigned>(height));
+    if (!window)
+      return 1;
+  }
 
   ::std::vector<unsigned char> buffer(std::size_t(width) * height * 4);
   auto pixels = (unsigned char (*)[4])buffer.data();
+  ::std::fill(buffer.begin(), buffer.end(), 0x10);
+
+  auto write_ppm = [](char const* path, unsigned char const* data, int w, int h) {
+    if (FILE* f = ::std::fopen(path, "wb")) {
+      ::std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+      for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+        unsigned char rgb[3] = {data[i * 4 + 2], data[i * 4 + 1], data[i * 4 + 0]};
+        ::std::fwrite(rgb, 1, 3, f);
+      }
+      ::std::fclose(f);
+    }
+  };
+  if (shot_mode >= 0) {
+    try {
+      for (int s = 0; s <= shot_mode; ++s)
+        renderer.render(pixels, 0.0f);
+    } catch (std::exception const& e) {
+      ::std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+    char path[128];
+    ::std::snprintf(path, sizeof(path), "/tmp/triangle-shot-%d.ppm", shot_mode);
+    write_ppm(path, buffer.data(), width, height);
+    ::std::fprintf(stderr, "shot %d written\n", shot_mode);
+    if (window)
+      mfb_close(window);
+    return 0;
+  }
+
+  if (shot_frames > 0 || headless) {
+    try {
+      for (int s = 0; s < shot_frames; ++s)
+        renderer.render(pixels, 0.0f);
+    } catch (std::exception const& e) {
+      ::std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+    virtual_mesh::Renderer::Stats stats = renderer.stats();
+    ::std::fprintf(stderr,
+                   "final resident %zu req %zu vis %zu fb %zu tris %zu p2 %zu ms %.0f\n",
+                   stats.resident_pages, stats.requested_pages, stats.visible_clusters,
+                   stats.fallback_clusters, stats.surviving_triangles,
+                   stats.phase2_visible, stats.total_ms);
+    if (window)
+      mfb_close(window);
+    return 0;
+  }
 
   auto const start = ::std::chrono::steady_clock::now();
   auto previous = start;
@@ -134,6 +358,29 @@ main(int argc, char **argv) {
     if (rb_down && !rb_was_down)
       renderer.set_lod_threshold(renderer.lod_threshold() + 2.0f);
     rb_was_down = rb_down;
+
+    if (scene_canyon) {
+      for (int b = 0; b < 6; ++b) {
+        bool f_down = keys[b == 0 ? MFB_KB_KEY_F1
+                                 : b == 1 ? MFB_KB_KEY_F2
+                                 : b == 2 ? MFB_KB_KEY_F3
+                                 : b == 3 ? MFB_KB_KEY_F4
+                                 : b == 4 ? MFB_KB_KEY_F5
+                                          : MFB_KB_KEY_F6] != 0;
+        static bool f_was[6] = {};
+        if (f_down && !f_was[b]) {
+          auto const& bm = kCanyonBookmarks[b];
+          renderer.set_camera_eye_target(bm.eye, bm.target, bm.fov);
+          float atten = 1.0f - ::std::max(0.0f, ::std::min(1.0f, (-bm.eye[2] - 18.0f) / 36.0f)) * 0.65f;
+          renderer.set_vol_attenuation(atten);
+          float shadow_z = ::std::max(-140.0f, ::std::min(-68.0f, bm.target[2] * 0.55f + bm.eye[2] * 0.45f));
+          float shadow_x = ::std::max(-40.0f, ::std::min(40.0f, (bm.target[0] * 0.45f + bm.eye[0] * 0.55f) * 0.5f));
+          float center[3] = {shadow_x, 10.0f, shadow_z};
+          renderer.set_shadow_focus(center, 120.0f, 420.0f);
+        }
+        f_was[b] = f_down;
+      }
+    }
 
     int mouse_x = mfb_get_mouse_x(window);
     int mouse_y = mfb_get_mouse_y(window);

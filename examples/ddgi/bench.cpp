@@ -1,5 +1,3 @@
-// ddgi_bench [asset-dir] [frames] [output.ppm] [probe-dim] [rays]
-//            [warmup] [gi] [specular] [shadows] [light] [show-probes] [temporal]
 #include "ddgi_renderer.hpp"
 #include <algorithm>
 #include <cstdio>

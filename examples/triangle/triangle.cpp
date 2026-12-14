@@ -1,5 +1,3 @@
-// Minimal softgl example: one triangle, one task, one mesh invocation.
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -65,7 +63,7 @@ public:
 
 using Program = ::gl::RenderProgram<T, Task, Mesh, Fragment>;
 
-} // namespace
+}
 
 int
 main() {

@@ -20,9 +20,6 @@ using mat4 = ::gl::mat4;
 constexpr std::uint32_t kMaxClusterVertices = 64;
 constexpr std::uint32_t kMaxClusterPrimitives = 126;
 
-// One task workgroup handles one instance. It culls the clusters and emits
-// one mesh workgroup per visible cluster, or one per visible primitive in
-// the primitive pipeline. The payload carries the work item identity.
 struct MeshPayload {
   unsigned instance;
   unsigned cluster;
@@ -63,10 +60,6 @@ extract_planes(mat4 const& m, vec4* planes) {
     planes[i] = planes[i] / ::gl::length(vec3(planes[i]));
 }
 
-// Task stage: one workgroup per instance. The 32 invocations cull clusters in
-// a strided loop and compact the survivors into shared memory. Invocation 0
-// then emits one mesh workgroup per survivor. The payload copies the work item
-// identity into the mesh queue.
 template<typename T>
 struct TaskStage {
   TASK_SHADER_GROUP(TaskStage, T, 32, 1, 1);
@@ -88,8 +81,6 @@ struct TaskStage {
   SHARED(visible_count, 1, unsigned);
 
   GROUP_MAIN() {
-    // The indirect record supplies the base instance. gl_WorkGroupID.x is
-    // local to that record, and gl_DrawID selects the record.
     unsigned instance = gl_BaseInstance + gl_WorkGroupID.x;
     unsigned local = gl_LocalInvocationIndex;
 
@@ -117,8 +108,6 @@ struct TaskStage {
         }
       }
 
-      // Cull when the whole cone points away: dot(direction, axis) below
-      // -sin(cone angle) means every normal in the cone faces away.
       if (visible && (culling & 1)) {
         float bound = cluster.normal_angle.w;
         if (bound > -1.0f) {
@@ -135,8 +124,6 @@ struct TaskStage {
     co_await barrier();
 
     if (local == 0) {
-      // Compact in cluster order, so the emission order matches a serial
-      // scan. The expensive culling above is spread over the workgroup.
       unsigned count = 0;
       for (unsigned cluster_id = 0;
            cluster_id < cluster_count && cluster_id < kMaxVisible;
@@ -161,7 +148,6 @@ struct TaskStage {
       taskPayloadSharedEXT.cluster = cluster_id;
 
       if (primitive_mode) {
-        // One emission batch: the mesh workgroup index selects the primitive.
         EmitMeshTasks(clusters[cluster_id].num_primitives, 1, 1);
       } else {
         EmitMeshTasks(1, 1, 1);
@@ -172,11 +158,6 @@ struct TaskStage {
   }
 };
 
-// Mesh stage: one mesh workgroup per visible cluster. The 8 invocations write
-// disjoint vertices and primitives. Invocation 0 declares the output sizes,
-// and the barrier orders that write before the other invocations proceed. The
-// 64 vertices and 126 primitives are independent limits, and the rasterizer
-// sees a triangle list only after clipping.
 template<typename T>
 struct MeshStage {
   MESH_SHADER_INDEXED_GROUP(MeshStage, T, 8, 1, 1);
@@ -249,9 +230,6 @@ struct MeshStage {
   }
 };
 
-// Primitive stage: one mesh workgroup per triangle. The task emits a
-// workgroup for every primitive of a visible cluster, so this path draws the
-// same geometry with a different amount of work per workgroup.
 template<typename T>
 struct PrimitiveMeshStage {
   MESH_SHADER_INDEXED(PrimitiveMeshStage, T);
@@ -334,7 +312,6 @@ struct FragmentStage {
     auto diffuse = ::gl::lane::max(nd, f(T(0)));
     auto reflected = normal * (nd * T(2)) - direction;
 
-    // (max(dot(r, d), 0))^16 by repeated squaring.
     auto s = ::gl::lane::max(::gl::lane::dot(reflected, direction), f(T(0)));
     auto s2 = s * s;
     auto s4 = s2 * s2;
@@ -351,7 +328,7 @@ struct FragmentStage {
 using ClusterProgram = ::gl::RenderProgram<float, TaskStage, MeshStage, FragmentStage>;
 using PrimitiveProgram = ::gl::RenderProgram<float, TaskStage, PrimitiveMeshStage, FragmentStage>;
 
-} // namespace
+}
 
 struct Renderer::Impl {
   int width;
@@ -360,10 +337,6 @@ struct Renderer::Impl {
 
   meshlet::ClusterMesh clusters;
 
-  // The two pipelines own the two programs, each with its own descriptor
-  // set. The command buffer records the pass against the caller's
-  // attachments every frame; the queue replays it. The depth pixels live
-  // here and the caller owns the color pixels.
   std::unique_ptr<::gl::GraphicsPipeline<ClusterProgram>> cluster_pipeline;
   std::unique_ptr<::gl::GraphicsPipeline<PrimitiveProgram>> primitive_pipeline;
   ::gl::DescriptorSet<ClusterProgram> cluster_descriptors;
@@ -385,7 +358,6 @@ struct Renderer::Impl {
   std::vector<unsigned> visible_counts;
   unsigned* visible_counts_ptr = nullptr;
 
-  // The task dispatch comes from this buffer, not from the draw call.
   std::vector<::gl::MeshTasksIndirect> dispatch;
 
   meshlet::Cluster const* clusters_ptr = nullptr;
@@ -410,8 +382,6 @@ struct Renderer::Impl {
 
   Impl(int w, int h, int g)
     : width(w), height(h), grid(g) {
-    // The ring and tube resolution gives one instance about nine thousand
-    // triangles, so the 5x5 grid shows a few hundred thousand.
     clusters = meshlet::build_clusters(meshlet::make_torus(96, 48),
                                        kMaxClusterVertices, kMaxClusterPrimitives);
 
@@ -423,8 +393,6 @@ struct Renderer::Impl {
     visible_counts.assign(instances, 0);
     visible_counts_ptr = visible_counts.data();
 
-    // Two indirect records exercise gl_DrawID, gl_BaseInstance and the local
-    // task index inside each record.
     unsigned first = unsigned(instances / 2);
     dispatch.assign({
       ::gl::MeshTasksIndirect{first, 0u},
@@ -432,9 +400,6 @@ struct Renderer::Impl {
     });
     cluster_count = unsigned(clusters_per_instance);
 
-    // Every vector keeps this size for the life of the renderer, so the
-    // descriptor addresses below never dangle. update() only writes
-    // elements and never resizes.
     models.resize(instances);
     mvps.resize(instances);
     depth.resize(std::size_t(width) * std::size_t(height));
@@ -446,9 +411,6 @@ struct Renderer::Impl {
     mvps_ptr = mvps.data();
     planes_ptr = planes.data();
 
-    // Cap the work queue at one mesh workgroup per cluster and one per
-    // primitive. The task shader emits fewer when culling rejects items.
-    // Both programs stay dynamic and emitting; the draw stays indirect.
     ::gl::PipelineState state;
     state.cull = ::gl::Cull::Back;
     cluster_pipeline = std::make_unique<::gl::GraphicsPipeline<ClusterProgram>>(
@@ -458,10 +420,6 @@ struct Renderer::Impl {
                          instances),
         state);
 
-    // Every set binds the full uniform interface: the shared bindings, the
-    // task-stage bindings and the mesh-stage bindings. The addresses are the
-    // stable members and pointer variables above; bind_descriptor_set
-    // snapshots them when the frame is recorded.
     auto bind_uniforms = [&](auto& set) {
       set.set_uniform("clusters", &clusters_ptr);
       set.set_uniform("vertices", &vertices_ptr);
@@ -532,13 +490,6 @@ struct Renderer::Impl {
     std::uint32_t* pixels = reinterpret_cast<std::uint32_t*>(bgra);
     std::fill(pixels, pixels + std::size_t(width) * height, std::uint32_t(0xFF2A2418));
 
-    // The command buffer snapshots the attachments at record time, so the
-    // pass is recorded fresh against the caller's current target every
-    // frame and the depth pixels clear with the pass. The indirect records
-    // live in the dispatch vector, which keeps its storage until the
-    // renderer dies; the rasterizer reads them in order and never copies
-    // them. The dynamic values travel through the descriptor pointers, so
-    // re-recording never bakes in a stale camera or model matrix.
     commands.reset();
     commands.begin_rendering(
         ::gl::ImageView::bgra8(std::size_t(width), std::size_t(height), bgra),
@@ -647,4 +598,4 @@ Renderer::stats() const {
   return impl_->stats;
 }
 
-} // namespace meshlet
+}

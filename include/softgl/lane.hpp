@@ -1,14 +1,5 @@
 #pragma once
 
-// Wide scalar math used by fragment shaders. One source serves three
-// backends: AVX2 (8 lanes), SSE (4 lanes) and a portable scalar loop. Define
-// SOFTGL_LANE8 to pick the AVX2 backend. The public types are lane::f,
-// lane::vec2, lane::vec3 and lane::vec4.
-//
-// Lanes follow a 2-wide block: lane 2*y+x is pixel (x, y). So lane 1 is one
-// pixel to the right of lane 0, and lane 2 is one pixel below it. The
-// derivative helpers and the rasterizer rely on this order.
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -19,6 +10,9 @@
 #elif defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #define GL_LANE_SSE 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define GL_LANE_NEON 1
 #endif
 
 namespace gl {
@@ -27,7 +21,6 @@ namespace lane {
 struct f;
 template<int L> struct vec;
 
-// AVX2 backend: 8 lanes, one register per lane value.
 #ifdef GL_LANE_AVX
 
 struct avx {
@@ -77,7 +70,6 @@ struct avx {
   }
 };
 
-// SSE backend: 4 lanes.
 #endif
 
 #if defined(GL_LANE_SSE) || defined(GL_LANE_AVX)
@@ -144,7 +136,77 @@ using backend = avx;
 using backend = sse;
 #endif
 
-// Portable backend: 4 lanes, plain arrays.
+#elif defined(GL_LANE_NEON)
+
+struct neon {
+  static constexpr int width = 4;
+
+  struct reg { float32x4_t v; };
+  struct ireg { int32x4_t v; };
+
+  static reg zero() { return reg{vdupq_n_f32(0.0f)}; }
+  static reg set1(float x) { return reg{vdupq_n_f32(x)}; }
+  static reg add(reg a, reg b) { return reg{vaddq_f32(a.v, b.v)}; }
+  static reg sub(reg a, reg b) { return reg{vsubq_f32(a.v, b.v)}; }
+  static reg mul(reg a, reg b) { return reg{vmulq_f32(a.v, b.v)}; }
+  static reg div(reg a, reg b) { return reg{vdivq_f32(a.v, b.v)}; }
+  static reg sqrt(reg a) { return reg{vsqrtq_f32(a.v)}; }
+  static reg min(reg a, reg b) { return reg{vminq_f32(a.v, b.v)}; }
+  static reg max(reg a, reg b) { return reg{vmaxq_f32(a.v, b.v)}; }
+  static reg bitand_(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a.v),
+                                               vreinterpretq_u32_f32(b.v)))};
+  }
+  static reg bitor_(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(a.v),
+                                               vreinterpretq_u32_f32(b.v)))};
+  }
+  static reg bitandnot(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(b.v),
+                                               vreinterpretq_u32_f32(a.v)))};
+  }
+  static reg select(reg m, reg a, reg b) {
+    return reg{vbslq_f32(vreinterpretq_u32_f32(m.v), a.v, b.v)};
+  }
+  static reg lt(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vcltq_f32(a.v, b.v))};
+  }
+  static reg gt(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vcgtq_f32(a.v, b.v))};
+  }
+  static reg le(reg a, reg b) {
+    return reg{vreinterpretq_f32_u32(vcleq_f32(a.v, b.v))};
+  }
+  static reg floor(reg a) { return reg{vrndmq_f32(a.v)}; }
+  static reg load(float const *p) { return reg{vld1q_f32(p)}; }
+  static void store(float *p, reg a) { vst1q_f32(p, a.v); }
+
+  static ireg set1_i(int x) { return ireg{vdupq_n_s32(x)}; }
+  static ireg f2i(reg a) { return ireg{vcvtnq_s32_f32(a.v)}; }
+  static reg i2f(ireg a) { return reg{vcvtq_f32_s32(a.v)}; }
+  static ireg and_i(ireg a, ireg b) { return ireg{vandq_s32(a.v, b.v)}; }
+  static ireg or_i(ireg a, ireg b) { return ireg{vorrq_s32(a.v, b.v)}; }
+  static ireg add_i(ireg a, ireg b) { return ireg{vaddq_s32(a.v, b.v)}; }
+  static ireg sub_i(ireg a, ireg b) { return ireg{vsubq_s32(a.v, b.v)}; }
+  static ireg shl(ireg a, int n) {
+    return ireg{vshlq_s32(a.v, vdupq_n_s32(n))};
+  }
+  static ireg shr(ireg a, int n) {
+    auto shifted = vshlq_u32(vreinterpretq_u32_s32(a.v), vdupq_n_s32(-n));
+    return ireg{vreinterpretq_s32_u32(shifted)};
+  }
+  static reg f_bits(ireg a) { return reg{vreinterpretq_f32_s32(a.v)}; }
+  static ireg i_bits(reg a) { return ireg{vreinterpretq_s32_f32(a.v)}; }
+  static void store_i(unsigned *p, ireg a) {
+    vst1q_u32(p, vreinterpretq_u32_s32(a.v));
+  }
+  static ireg load_i(unsigned const *p) {
+    return ireg{vreinterpretq_s32_u32(vld1q_u32(p))};
+  }
+};
+
+using backend = neon;
+
 #else
 
 struct scalar {
@@ -363,20 +425,15 @@ struct f {
   void store(float *p) const { backend::store(p, v); }
 };
 
-// Builds one lane from one value per pixel.
 inline f
 pack(float const (&a)[width]) {
   return f(backend::load(a));
 }
 
-// One unsigned integer per lane, stored to an R32_UINT target unchanged
-// with no float conversion. IDs reach a shader as uniforms or per-lane
-// values from pack_u32; integer varyings are not interpolated.
 struct u32 {
   backend::ireg v;
 
   u32(): v(backend::set1_i(0)) {}
-  // The modular conversion keeps every bit of x; set1_i takes int.
   u32(unsigned x): v(backend::set1_i(int(x))) {}
   u32(backend::ireg x): v(x) {}
   unsigned operator[](int i) const {
@@ -387,7 +444,6 @@ struct u32 {
   void store(unsigned *p) const { backend::store_i(p, v); }
 };
 
-// Builds one u32 lane from one value per pixel.
 inline u32
 pack_u32(unsigned const (&a)[width]) {
   return u32(backend::load_i(a));
@@ -583,10 +639,6 @@ dFdy(vec<L> const& v) {
   return r;
 }
 
-// ---------------------------------------------------------------------------
-// scalar helpers for shader code
-// ---------------------------------------------------------------------------
-
 inline f
 absf(f x) {
   return f(backend::bitand_(x.v, backend::f_bits(backend::set1_i(0x7fffffff))));
@@ -624,7 +676,6 @@ exp2f(f x) {
   f xc = clamp(x, f(-126.0f), f(126.0f));
   f n = floorf(xc + f(0.5f));
   f t = xc - n;
-  // 2^t for |t| <= 0.5 (degree 6 minimax)
   f p = f(0.0001540353039338161f);
   p = p * t + f(0.0013333558146428443f);
   p = p * t + f(0.009618129107628477f);
@@ -662,7 +713,6 @@ powf(f x, f y) { return exp2f(y * log2f(x)); }
 
 inline f
 atan_poly(f z) {
-  // minimax odd polynomial, |z| <= 1, error < 2e-7
   f t = z * z;
   f p = f(-0.0040540580f);
   p = p * t + f(0.0218612288f);

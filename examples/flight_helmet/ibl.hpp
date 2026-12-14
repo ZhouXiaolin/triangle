@@ -1,16 +1,5 @@
 #pragma once
 
-// Image-based lighting helpers for physically based rendering:
-//
-//   EnvMap      KTX1 + R11G11B10F cubemap converted to an equirectangular
-//               mip chain, sampled with trilinear filtering.
-//   SH9         spherical harmonics read from the "sh" KTX metadata key.
-//   DfgLut      prefiltered split-sum BRDF lookup table (multiscatter variant).
-//   ShadowMap   light-space depth map and a 3x3 PCF visibility query.
-//
-// These helpers belong to the example; the core rasterizer does not depend
-// on them.
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -27,14 +16,10 @@
 
 namespace gl {
 
-// ---------------------------------------------------------------------------
-// images
-// ---------------------------------------------------------------------------
-
 struct FloatImage {
   int width = 0;
   int height = 0;
-  ::std::vector<float> data;  // width * height * 3
+  ::std::vector<float> data;
 
   void reset(int w, int h) {
     width = w;
@@ -54,26 +39,22 @@ struct EnvMap {
 
 struct DfgLut {
   int size = 0;
-  ::std::vector<float> data;  // size * size * 2 (R, G)
+  ::std::vector<float> data;
 };
 
 struct SH9 {
   ::gl::lane::vec3 c[9];
-  float plain[27] = {};  // same data as scalars, for direction/colour estimates
+  float plain[27] = {};
 };
 
 struct ShadowMap {
-  float const *data = nullptr;   // size*size RGBA float, linear light-space depth in x
+  float const *data = nullptr;
   int size = 0;
   ::gl::mat4 lightVP = ::gl::mat4(1.0f);
   float texelWorld = 0.001f;
   float constantBias = 0.001f;
   float normalBias = 1.0f;
 };
-
-// ---------------------------------------------------------------------------
-// KTX1 cubemap loading
-// ---------------------------------------------------------------------------
 
 namespace detail {
 
@@ -118,7 +99,7 @@ read_ktx(char const *path) {
   k.kv.assign(k.bytes.begin() + 64, k.bytes.begin() + 64 + bytes_of_kv);
   k.data_offset = 64 + bytes_of_kv;
 
-  if (k.glType != 0x8C3A)  // GL_R11F_G11F_B10F
+  if (k.glType != 0x8C3A)
     throw ::std::runtime_error("unsupported KTX pixel type");
   return k;
 }
@@ -139,7 +120,7 @@ decode_r10(uint32_t v) {
 
 struct CubeMip {
   int dim = 0;
-  ::std::vector<float> face[6];  // dim*dim*3 each
+  ::std::vector<float> face[6];
 };
 
 inline CubeMip
@@ -170,8 +151,6 @@ decode_cube_mip(Ktx const &k, uint32_t level, ::std::size_t &offset) {
   return m;
 }
 
-// Cube lookup with rotation (-x, y, -z) baked in (Filament IBL rotation of pi
-// around Y). Bilinear within the face, clamped at the edges.
 inline void
 cube_sample(CubeMip const &m, float x, float y, float z, float *out) {
   float ax = ::std::fabs(x), ay = ::std::fabs(y), az = ::std::fabs(z);
@@ -208,10 +187,8 @@ cube_sample(CubeMip const &m, float x, float y, float z, float *out) {
   }
 }
 
-} // namespace detail
+}
 
-// Builds an equirectangular version of a KTX1 cubemap, using 4*dim x 2*dim
-// texels per level and baking the pi-around-Y IBL rotation into the lookup.
 inline EnvMap
 load_env(char const *path) {
   detail::Ktx k = detail::read_ktx(path);
@@ -245,7 +222,6 @@ load_env(char const *path) {
   return env;
 }
 
-// Reads the 9 RGB coefficients stored in the "sh" key of an IBL KTX.
 inline SH9
 load_sh9(char const *path) {
   detail::Ktx k = detail::read_ktx(path);
@@ -283,10 +259,6 @@ load_sh9(char const *path) {
   }
   return sh;
 }
-
-// ---------------------------------------------------------------------------
-// prefiltered DFG LUT (Filament multiscatter variant)
-// ---------------------------------------------------------------------------
 
 inline void
 bake_dfg(DfgLut &lut, int size = 128, int num_samples = 1024) {
@@ -347,10 +319,6 @@ bake_dfg(DfgLut &lut, int size = 128, int num_samples = 1024) {
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// sampling helpers used by the fragment shaders
-// ---------------------------------------------------------------------------
 
 inline void
 sample_level(FloatImage const &img, float u, float v, float *out) {
@@ -435,7 +403,6 @@ sample_dfg(DfgLut const &lut, ::gl::lane::f NoV, ::gl::lane::f pr) {
   return ::gl::lane::vec2(pack(out[0]), pack(out[1]));
 }
 
-// Filament reads the SH with the rotated normal (-x, y, -z).
 inline ::gl::lane::vec3
 sh_irradiance(SH9 const &sh, ::gl::lane::vec3 const &n) {
   using namespace ::gl::lane;
@@ -462,7 +429,6 @@ mul(::gl::mat4 const &m, ::gl::lane::vec3 const &p, ::gl::lane::f w) {
     m[0][3] * p.x + m[1][3] * p.y + m[2][3] * p.z + m[3][3] * w);
 }
 
-// 3x3 PCF of the light-space linear depth map.
 inline ::gl::lane::f
 shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
                   ::gl::lane::vec3 const &n) {
@@ -495,4 +461,4 @@ shadow_visibility(ShadowMap const &smap, ::gl::lane::vec3 const &p,
   return sum * f(1.0f / 9.0f);
 }
 
-} // namespace gl
+}

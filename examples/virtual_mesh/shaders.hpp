@@ -162,6 +162,8 @@ struct vm_scene_uniforms {
   unsigned tile_stride;
   unsigned inv_pos_max_bits;
   float inv_pos_max;
+  vm_vec3 beam_color;
+  float pad_beam;
   vm_mat4 shadow_view_proj;
   vm_mat4 inv_proj;
   vm_mat4 inv_view_proj;
@@ -177,7 +179,6 @@ struct vm_scene_uniforms {
   float shadow_proj_scale;
   float shadow_error_threshold;
 };
-
 
 inline float
 vm_project_error(float world_err, vm_vec4 sphere, vm_vec3 cam_pos, float proj_scale) {
@@ -388,22 +389,36 @@ inline vm_vec3
 vm_eval_scene_sky(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
   float up = ::std::clamp(dir.y, -0.1f, 1.0f);
   float sun_dot = ::std::max(::gl::dot(dir, sun_dir), 0.0f);
-  float t = ::std::pow(1.0f - ::std::clamp(up, 0.0f, 1.0f), 2.2f);
-  vm_vec3 sky = mix3(vm_vec3(0.045f, 0.14f, 0.38f), vm_vec3(0.42f, 0.56f, 0.72f), t);
-  float glow = ::std::pow(sun_dot, 12.0f) * 0.45f;
-  sky = vm_vec3(sky.x + 1.2f * glow, sky.y + 0.92f * glow, sky.z + 0.65f * glow);
+  vm_vec3 zenith(0.032f, 0.135f, 0.44f);
+  vm_vec3 mid(0.15f, 0.34f, 0.64f);
+  vm_vec3 dust_horiz(1.15f, 0.66f, 0.36f);
+  vm_vec3 cool_horiz(0.52f, 0.56f, 0.68f);
+  vm_vec3 sky = mix3(zenith, mid, ::std::pow(1.0f - ::std::clamp(up, 0.0f, 1.0f), 1.45f));
+  vm_vec3 h_tint = mix3(cool_horiz, dust_horiz,
+                        ::std::pow(sun_dot, 1.4f) * 0.78f + 0.22f);
+  sky = mix3(sky, h_tint, ::std::pow(1.0f - ::std::clamp(up, 0.0f, 1.0f), 4.2f) * 0.88f);
+  float glow6 = ::std::pow(sun_dot, 6.0f) * 0.48f;
+  sky = vm_vec3(sky.x + 1.65f * glow6, sky.y + 0.92f * glow6, sky.z + 0.40f * glow6);
+  float glow44 = ::std::pow(sun_dot, 44.0f) * 1.10f;
+  sky = vm_vec3(sky.x + 2.80f * glow44, sky.y + 1.72f * glow44, sky.z + 0.82f * glow44);
   float disk = smoothstep(0.9990f, 0.9998f, sun_dot);
-  return vm_vec3(sky.x + 10.0f * disk, sky.y + 8.8f * disk, sky.z + 7.2f * disk);
+  return vm_vec3(sky.x + 16.0f * disk, sky.y + 11.0f * disk, sky.z + 6.0f * disk);
 }
 
 inline vm_vec3
 vm_eval_horizon_haze(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
   float up = ::std::clamp(dir.y, 0.0f, 1.0f);
   float sun_dot = ::std::max(::gl::dot(dir, sun_dir), 0.0f);
-  float t = ::std::pow(1.0f - up, 2.2f);
-  vm_vec3 haze = mix3(vm_vec3(0.045f, 0.14f, 0.38f), vm_vec3(0.42f, 0.56f, 0.72f), t);
-  float glow = ::std::pow(sun_dot, 12.0f) * 0.45f;
-  return vm_vec3(haze.x + 1.2f * glow, haze.y + 0.92f * glow, haze.z + 0.65f * glow);
+  vm_vec3 zenith(0.032f, 0.135f, 0.44f);
+  vm_vec3 mid(0.15f, 0.34f, 0.64f);
+  vm_vec3 dust_horiz(1.15f, 0.66f, 0.36f);
+  vm_vec3 cool_horiz(0.52f, 0.56f, 0.68f);
+  vm_vec3 base = mix3(zenith, mid, ::std::pow(1.0f - up, 1.45f));
+  vm_vec3 h_tint = mix3(cool_horiz, dust_horiz,
+                        ::std::pow(sun_dot, 1.4f) * 0.78f + 0.22f);
+  vm_vec3 haze = mix3(base, h_tint, ::std::pow(1.0f - up, 4.2f) * 0.88f);
+  float glow6 = ::std::pow(sun_dot, 6.0f) * 0.48f;
+  return vm_vec3(haze.x + 1.65f * glow6, haze.y + 0.92f * glow6, haze.z + 0.40f * glow6);
 }
 
 inline float
@@ -489,21 +504,38 @@ vm_shade_surface_core(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const&
   vm_vec3 to_cam = cam_pos - world_pos;
   float dist = ::gl::length(to_cam);
   vm_vec3 v = to_cam / ::std::max(dist, 0.001f);
-  vm_vec3 sun_col(4.2f, 3.9f, 3.4f);
+  vm_vec3 sun_col(5.40f, 3.65f, 2.02f);
   vm_vec3 lo =
       vm_eval_sun_cook_torrance(n, v, sun_dir, albedo, roughness, norm_var, f0, sun_col, sun_vis);
-  vm_vec3 sky_fill = vm_vec3(0.14f, 0.22f, 0.34f) * ::std::clamp(n.y * 0.5f + 0.5f, 0.08f, 1.0f);
-  vm_vec3 ground_fill = vm_vec3(0.16f, 0.14f, 0.12f) * ::std::clamp(-n.y * 0.5f + 0.5f, 0.0f, 1.0f);
-  vm_vec3 indirect = (sky_fill + ground_fill) * albedo * ao_combined;
+  float outside_factor = 1.0f - smoothstep(-28.0f, -10.0f, world_pos.z);
+  vm_vec3 sky_col = mix3(vm_vec3(0.018f, 0.036f, 0.082f), vm_vec3(0.11f, 0.21f, 0.42f),
+                         outside_factor);
+  vm_vec3 sky_fill = sky_col * ::std::clamp(n.y * 0.5f + 0.5f, 0.06f, 1.0f);
+  vm_vec3 floor_bounce = vm_vec3(0.34f, 0.14f, 0.062f) *
+                         ::std::clamp(-n.y * 0.6f + 0.45f, 0.0f, 1.0f) *
+                         (0.35f + 0.65f * outside_factor);
+  vm_vec3 portal_dir = ::gl::normalize(vm_vec3(0.08f, -0.15f, -0.98f));
+  vm_vec3 portal_bounce = vm_vec3(0.42f, 0.17f, 0.075f) *
+                          ::std::max(::gl::dot(n, portal_dir) * 0.55f + 0.45f, 0.0f);
+  vm_vec3 bounce_spot(0.4f, 0.8f, -4.5f);
+  vm_vec3 to_bounce = bounce_spot - world_pos;
+  float b_dist = ::gl::length(to_bounce);
+  vm_vec3 b_dir = to_bounce / ::std::max(b_dist, 0.25f);
+  float b_atten = 1.0f / (1.0f + b_dist * b_dist * 0.018f);
+  float b_ndot = ::std::max(::gl::dot(n, b_dir) * 0.65f + 0.35f, 0.0f);
+  vm_vec3 cavern_sun_bounce = vm_vec3(1.28f, 0.68f, 0.32f) * b_atten * b_ndot * 1.15f;
+  vm_vec3 indirect = (sky_fill + floor_bounce + portal_bounce * 0.42f + cavern_sun_bounce) *
+                     albedo * ao_combined;
   vm_vec3 color = lo + indirect;
   if (dist > fog_start) {
     vm_vec3 view_dir = -v;
     vm_vec3 haze = vm_eval_horizon_haze(
         ::gl::normalize(vm_vec3(view_dir.x, ::std::max(view_dir.y, 0.03f), view_dir.z)),
         sun_dir);
-    float fog_amt =
-        ::std::clamp((1.0f - ::std::exp(-(dist - fog_start) * 0.0018f)) * 0.45f, 0.0f, 0.45f);
-    color = mix3(color, haze * 0.55f, fog_amt);
+    vm_vec3 dust_col = mix3(vm_vec3(0.72f, 0.38f, 0.20f), haze * 0.58f, 0.42f);
+    float fog_amt = ::std::clamp(
+        (1.0f - ::std::exp(-(dist - fog_start) * 0.0022f)) * 0.48f, 0.0f, 0.48f);
+    color = mix3(color, dust_col, fog_amt);
   }
   return color;
 }
@@ -612,7 +644,6 @@ vm_perturb_normal_cotangent(vm_vec3 const& n, vm_vec3 const& dp1, vm_vec3 const&
   float invmax = 1.0f / ::std::sqrt(::std::max(::gl::dot(t, t), ::gl::dot(b, b)) + 1e-8f);
   return ::gl::normalize(t * (invmax * map_n.x) + b * (invmax * map_n.y) + n * map_n.z);
 }
-
 
 template<typename T>
 struct VmReset {
@@ -1809,10 +1840,11 @@ struct VmVolMarch {
         if (ry >= sh)
           ry = sh - 1u;
         float stored = shadow_map[(sh - 1u - ry) * sw + tx];
-        if (stored >= ref_z) {
-          float density = ::std::exp(-::std::max(wp.y - 0.5f, 0.0f) * 0.048f);
-          accum += density;
-        }
+      if (stored >= ref_z) {
+        float h_dens = ::std::exp(-::std::max(wp.y - 0.5f, 0.0f) * 0.048f);
+        float zone = smoothstep(-28.0f, -10.0f, wp.z) * (1.0f - smoothstep(4.0f, 20.0f, wp.z));
+        accum += h_dens * (0.28f + 1.45f * zone);
+      }
       }
       suv_x += uv_dir_x;
       suv_y += uv_dir_y;
@@ -1824,16 +1856,15 @@ struct VmVolMarch {
 
     float beam_strength = accum * dt * phase * strength;
     float m = ::std::min(beam_strength, 1.15f);
-    vm_vec3 beam_color(1.38f, 1.18f, 0.74f);
+    vm_vec3 beam_col(u.beam_color.x, u.beam_color.y, u.beam_color.z);
     unsigned o = (gy * half_w + gx) * 4u;
-    vol_out[o + 0] = beam_color.x * m;
-    vol_out[o + 1] = beam_color.y * m;
-    vol_out[o + 2] = beam_color.z * m;
+    vol_out[o + 0] = beam_col.x * m;
+    vol_out[o + 1] = beam_col.y * m;
+    vol_out[o + 2] = beam_col.z * m;
     vol_out[o + 3] = 1.0f;
   }
 };
 using VmVolMarchProgram = ::gl::ComputeProgram<float, VmVolMarch>;
-
 
 struct VmVisPayload {
   unsigned packed_vis;
@@ -1922,7 +1953,6 @@ struct VmShadowDepthFragment {
 
 using VmShadowVisProgram =
     ::gl::RenderProgram<float, VmVisTask, VmVisMesh, VmShadowDepthFragment>;
-
 
 struct VmResolvePayload {
   unsigned packed_tile;
@@ -2196,6 +2226,8 @@ struct VmResolveFragment {
             float nor_z = ::std::sqrt(::std::max(1.0f - (nor_x * nor_x + nor_y * nor_y), 0.04f));
             float inst_var = mix(0.88f, 1.12f, inst.inst_info.y);
             surf_albedo = vm_vec3(diff.x, diff.y, diff.z) * tint * inst_var;
+            float sand_dust = smoothstep(0.58f, 0.92f, ::std::clamp(base_n.y, 0.0f, 1.0f));
+            surf_albedo = mix3(surf_albedo, vm_vec3(0.42f, 0.24f, 0.13f), sand_dust * 0.26f);
             vm_vec3 map_n = ::gl::normalize(vm_vec3(nor_x * 1.15f, nor_y * 1.15f, nor_z));
             surf_n = vm_perturb_normal_cotangent(base_n, dwp_dx, dwp_dy, du_dx, dv_dx,
                                                  du_dy, dv_dy, map_n);
@@ -2251,12 +2283,20 @@ struct VmResolveFragment {
             }
             float c01 = ::std::clamp(cavity, 0.0f, 1.0f);
             float cav_pow = c01 * mix(::std::sqrt(c01), c01, 0.30f);
-            surf_albedo = tri_diff * tint * mix(0.35f, 1.15f, cav_pow);
-            surf_n = ::gl::normalize(base_n + tri_perturb * 0.25f);
+            vm_vec3 dark_crevice(0.08f, 0.055f, 0.042f);
+            vm_vec3 carved_stone = tri_diff * tint * 1.55f;
+            vm_vec3 worn_edge = vm_vec3(0.58f, 0.44f, 0.30f) * tint;
+            vm_vec3 tri_albedo = mix3(dark_crevice, carved_stone,
+                                      smoothstep(0.08f, 0.65f, cav_pow));
+            tri_albedo = mix3(tri_albedo, worn_edge,
+                              smoothstep(0.68f, 0.96f, cavity) * 0.42f);
+            float dust_mask = smoothstep(0.55f, 0.92f, ::std::clamp(base_n.y, 0.0f, 1.0f));
+            surf_albedo = mix3(tri_albedo, vm_vec3(0.46f, 0.27f, 0.15f), dust_mask * 0.28f);
+            surf_n = ::gl::normalize(base_n + tri_perturb * 0.26f);
             surf_rough = ::std::clamp(inst.mat_params.x -
-                                      0.18f * smoothstep(0.55f, 0.95f, cavity),
-                                      0.20f, 0.92f);
-            surf_ao = mix(0.25f, 1.0f, cav_pow);
+                                      0.22f * smoothstep(0.55f, 0.95f, cavity),
+                                      0.28f, 0.88f);
+            surf_ao = mix(0.22f, 1.0f, cav_pow);
           }
         } else {
           float norm_y = ::std::clamp(
@@ -2432,6 +2472,8 @@ struct VmBgFillCompute {
   UNIFORM(u, vm_floor_uniforms);
   UNIFORM(gtao_buf, float const*);
   UNIFORM(shadow_map, float const*);
+  UNIFORM(floor_diff_tex, ::gl::Texture2D);
+  UNIFORM(floor_nor_tex, ::gl::Texture2D);
   BUFFER(vis_buf, unsigned const*);
   BUFFER(depth_buf, float const*);
   BUFFER(hdr_out, float*);
@@ -2458,6 +2500,18 @@ struct VmBgFillCompute {
     if (ground) {
       vm_vec3 n(0.0f, 1.0f, 0.0f);
       vm_vec3 albedo = vm_srgb_to_linear(vm_vec3(0.5f)) * 0.72f;
+      if (floor_diff_tex.data != nullptr) {
+        float const tu = wp.x * 0.14f;
+        float const tv = wp.z * 0.14f;
+        vm_vec4 d = vm_sample_tex_grad(floor_diff_tex, tu, tv, 0.0f, 0.0f, 0.0f, 0.0f);
+        albedo = vm_vec3(d.x * 0.82f, d.y * 0.54f, d.z * 0.36f);
+        if (floor_nor_tex.data != nullptr) {
+          vm_vec4 nr = vm_sample_tex_grad(floor_nor_tex, tu, tv, 0.0f, 0.0f, 0.0f, 0.0f);
+          float nx = nr.x * 2.0f - 1.0f;
+          float ny = nr.y * 2.0f - 1.0f;
+          n = ::gl::normalize(vm_vec3(nx * 0.65f, 1.0f, ny * 0.65f));
+        }
+      }
       float gtao = vm_sample_gtao(gtao_buf, static_cast<unsigned>(u.screen_info.z),
                                   static_cast<unsigned>(u.screen_info.w), fx / w, fy / h);
       float sun_vis = vm_shadow_pcf(wp, n, u.sun_dir, shadow_map, u.shadow_w, u.shadow_h,

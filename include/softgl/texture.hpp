@@ -1,15 +1,5 @@
 #pragma once
 
-// Texture sampling for shader code.
-//
-//   Texture2D  one texture resource with a runtime format and an optional mip
-//              chain. RGBA8 and RGBA32F differ in format, not in type.
-//
-// Sampling is bilinear and clamps to the edge. All functions are 4-wide so a
-// fragment shader can evaluate four pixels at once. The format decides how a
-// texel becomes vec4: RGBA8 is normalized, RGBA8_sRGB is decoded to linear
-// light, and RGBA32F is used as-is.
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -56,8 +46,6 @@ mip_level_count(::std::size_t width, ::std::size_t height) {
 
 namespace detail {
 
-// Builds a box-filtered mip chain. The input pixels stay
-// owned by the caller; the mip levels are written to `storage`.
 template<typename T>
   requires (::std::is_same_v<T, unsigned char> || ::std::is_same_v<T, float>)
 inline void
@@ -223,7 +211,7 @@ sample_2d(Texture2D const& s, lane::vec2 const& uv) {
   });
 }
 
-} // namespace detail
+}
 
 inline void
 build_mipmaps(Texture2D& s, ::std::vector<unsigned char>& storage) {
@@ -237,9 +225,6 @@ build_mipmaps(Texture2D& s, ::std::vector<float>& storage) {
 
 namespace lane {
 
-// Bilinear sampling. Level of detail comes from the screen-space derivatives
-// of the texture coordinates, so the caller must pass a packed quad where
-// lanes 0..3 are the four fragment positions.
 inline vec<4>
 texture(Texture2D const& s, vec<2> const& uv) {
   float u[lane::width], v[lane::width];
@@ -275,7 +260,6 @@ texture(Texture2D const& s, vec<2> const& uv) {
   });
 }
 
-// GL coordinates use texel centers and put v = 0 on the bottom row.
 inline vec<4>
 texture_gl(Texture2D const& s, vec<2> const& uv) {
   return detail::sample_2d<detail::Sampling2D::Linear>(s, uv);
@@ -286,13 +270,11 @@ texture_gl_nearest(Texture2D const& s, vec<2> const& uv) {
   return detail::sample_2d<detail::Sampling2D::Nearest>(s, uv);
 }
 
-} // namespace lane
+}
 
-// Convenience overload for shader code that names the texture in the gl
-// namespace rather than gl::lane.
 inline lane::vec4
 texture(Texture2D const& s, lane::vec2 const& uv) {
   return lane::texture(s, uv);
 }
 
-} // namespace gl
+}
