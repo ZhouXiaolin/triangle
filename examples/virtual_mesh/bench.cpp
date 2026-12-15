@@ -21,10 +21,10 @@ char const* kUsage =
     "usage: virtual_mesh_bench [--asset PATH]... [--frames N] [--width W] [--height H]\n"
     "                          [--output PATH] [--pool-pages N] [--page-budget N]\n"
     "                          [--lod X] [--mode N] [--instances N] [--orbit X]\n"
-    "                          [--textures DIFF NORMAL ARM] [--no-hiz] [--reference]\n"
-    "                          [--pool-mb N] [--help]\n"
-    "  default asset: build/vm-baseline/basalt-small.vgm; mode 0-4 = shaded, cluster-id,\n"
-    "  lod, normal, page-age; orbit = azimuth degrees per frame.\n";
+    "                          [--textures DIFF NORMAL ARM] [--no-hiz]\n"
+    "                          [--pool-mb N] [--dump-dir DIR] [--force-redraw] [--help]\n"
+    "  default asset: build/vm-baseline/basalt-small.vgm; mode 0-1 = shaded,\n"
+    "  orbit = azimuth degrees per frame.\n";
 
 bool
 parse_long(char const* text, long* out) {
@@ -71,9 +71,10 @@ struct Options {
   long instances = 1;
   float orbit = 0.0f;
   bool no_hiz = false;
-  bool reference = false;
   long pool_mb = 0;
   bool pool_mb_set = false;
+  std::string dump_dir;
+  bool force_redraw = false;
 };
 
 bool
@@ -178,8 +179,6 @@ parse_args(int argc, char** argv, Options* opt) {
       i += 3;
     } else if (arg == "--no-hiz") {
       opt->no_hiz = true;
-    } else if (arg == "--reference") {
-      opt->reference = true;
     } else if (arg == "--pool-mb") {
       char const* v = need_value(i, "--pool-mb");
       if (!v || !parse_long(v, &opt->pool_mb)) {
@@ -188,6 +187,13 @@ parse_args(int argc, char** argv, Options* opt) {
       }
       opt->pool_mb_set = true;
       ++i;
+    } else if (arg == "--dump-dir") {
+      char const* v = need_value(i, "--dump-dir");
+      if (!v) return false;
+      opt->dump_dir = v;
+      ++i;
+    } else if (arg == "--force-redraw") {
+      opt->force_redraw = true;
     } else {
       ::std::fprintf(stderr, "error: unknown argument '%s'\n", arg.c_str());
       ::std::fprintf(stderr, "%s", kUsage);
@@ -215,8 +221,8 @@ parse_args(int argc, char** argv, Options* opt) {
     ::std::fprintf(stderr, "error: --lod must be >= 0\n");
     return false;
   }
-  if (opt->mode < 0 || opt->mode > 4) {
-    ::std::fprintf(stderr, "error: --mode must be in 0..4\n");
+  if (opt->mode < 0 || opt->mode > 1) {
+    ::std::fprintf(stderr, "error: --mode must be in 0..1\n");
     return false;
   }
   if (opt->pool_mb_set && opt->pool_mb < 1) {
@@ -251,7 +257,6 @@ main(int argc, char** argv) {
     renderer.set_lod_threshold(opt.lod);
   renderer.set_mode(int(opt.mode));
   renderer.set_use_hiz(!opt.no_hiz);
-  renderer.set_reference(opt.reference);
   if (opt.pool_mb_set)
     renderer.set_pool_budget_bytes(std::size_t(opt.pool_mb) * 1024u * 1024u);
 
@@ -318,8 +323,10 @@ main(int argc, char** argv) {
   double sum_evicted = 0.0;
 
   for (long i = 0; i < opt.frames; ++i) {
-    if (orbit_dx != 0.0)
+    if (orbit_dx != 0.0f)
       renderer.orbit(float(orbit_dx), 0.0f);
+    if (opt.force_redraw)
+      renderer.orbit(0.0f, 0.0f);
     auto const t0 = ::std::chrono::high_resolution_clock::now();
     try {
       renderer.render(pixels, 1.0f / 60.0f);
@@ -328,7 +335,8 @@ main(int argc, char** argv) {
       return 1;
     }
     auto const t1 = ::std::chrono::high_resolution_clock::now();
-    times.push_back(::std::chrono::duration<double, ::std::milli>(t1 - t0).count());
+    double const frame_ms = ::std::chrono::duration<double, ::std::milli>(t1 - t0).count();
+    times.push_back(frame_ms);
 
     virtual_mesh::Renderer::Stats stats = renderer.stats();
     if (stats.installed_pages > peak_installed)
@@ -340,6 +348,28 @@ main(int argc, char** argv) {
     avg_phase2 += double(stats.phase2_visible);
     avg_surv += double(stats.surviving_triangles);
     avg_installed += double(stats.installed_pages);
+
+    if (!opt.dump_dir.empty()) {
+      char name[600];
+      ::std::snprintf(name, sizeof(name), "%s/f%03ld.ppm", opt.dump_dir.c_str(), i);
+      FILE* df = ::std::fopen(name, "wb");
+      if (!df) {
+        ::std::fprintf(stderr, "error: cannot open '%s'\n", name);
+        return 1;
+      }
+      ::std::fprintf(df, "P6\n%d %d\n255\n", width, height);
+      for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+          unsigned char const* p = &buffer[(std::size_t(y) * width + x) * 4];
+          unsigned char rgb[3] = {p[2], p[1], p[0]};
+          ::std::fwrite(rgb, 1, 3, df);
+        }
+      ::std::fclose(df);
+      ::std::printf("frame %ld: %.2f ms vis %zu surv %zu p2 %zu occ %zu inst %zu ev %zu\n",
+                    i, frame_ms, stats.visible_clusters, stats.surviving_triangles,
+                    stats.phase2_visible, stats.occluded_culled,
+                    stats.installed_pages, stats.evicted_pages);
+    }
   }
 
   virtual_mesh::Renderer::Stats last = renderer.stats();
@@ -359,13 +389,6 @@ main(int argc, char** argv) {
   if (last.pool_capacity_bytes > 0)
     ::std::printf("shared pool: used %zu / capacity %zu bytes\n",
                   last.pool_used_bytes, last.pool_capacity_bytes);
-  if (opt.reference) {
-    if (last.reference_missing_pages == 0)
-      ::std::printf("reference: complete, all LOD0 pages resident\n");
-    else
-      ::std::printf("reference: incomplete, %zu LOD0 pages not resident\n",
-                    last.reference_missing_pages);
-  }
 
   FILE* f = ::std::fopen(opt.output.c_str(), "wb");
   if (!f) {

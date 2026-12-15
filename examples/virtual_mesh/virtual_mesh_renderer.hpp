@@ -61,8 +61,6 @@ public:
   unsigned page_budget() const;
   void set_use_hiz(bool enabled);
   bool use_hiz() const;
-  void set_reference(bool enabled);
-  bool reference() const;
   void set_shadow_enabled(bool enabled);
   bool shadow_enabled() const;
 
@@ -102,11 +100,12 @@ public:
     std::size_t phase2_visible = 0;
     std::size_t surviving_triangles = 0;
     std::size_t overflow_triangles = 0;
+    std::size_t shadow_overflow_triangles = 0;
+    unsigned visibility_retries = 0;
     std::size_t requested_pages = 0;
     std::size_t installed_pages = 0;
     std::size_t evicted_pages = 0;
     std::size_t rejected_pages = 0;
-    std::size_t reference_missing_pages = 0;
     std::size_t resident_pages = 0;
     std::size_t max_slots = 0;
     std::size_t pool_used_bytes = 0;

@@ -99,6 +99,7 @@ namespace gl {
       { P::has_flat_varyings } -> ::std::convertible_to<bool>;
       p.gl_ProvokingVertex;
       p.mesh_group_count();
+      p.active_invocations(n);
       p.active_group(n, n);
       p.emitted(n);
       p.task_attribute;
@@ -216,6 +217,21 @@ namespace gl {
       return true;
     }
 
+    template<typename T>
+    void
+    triangle_pixel_box(::gl::vec<4,T> const& v0, ::gl::vec<4,T> const& v1, ::gl::vec<4,T> const& v2,
+                       ::std::size_t width, ::std::size_t height,
+                       int& minx, int& miny, int& maxx, int& maxy) {
+      T lox = ::std::clamp(::std::min({v0.x, v1.x, v2.x}), T(-1), T(width));
+      T hix = ::std::clamp(::std::max({v0.x, v1.x, v2.x}), T(-1), T(width));
+      T loy = ::std::clamp(::std::min({v0.y, v1.y, v2.y}), T(-1), T(height));
+      T hiy = ::std::clamp(::std::max({v0.y, v1.y, v2.y}), T(-1), T(height));
+      minx = int(::std::floor(lox));
+      miny = int(::std::floor(loy));
+      maxx = int(::std::floor(hix + T(0.004) - T(0.5)));
+      maxy = int(::std::floor(hiy + T(0.004) - T(0.5)));
+    }
+
     class Rasterizer;
 
     template<GraphicsProgram Prog>
@@ -312,8 +328,6 @@ namespace gl {
         static_assert(P::dynamic,
                       "indirect dispatch needs an emitting task shader");
 
-        p.reset_task_draws();
-
         ::std::size_t tasks = 0;
 
         if (records) {
@@ -349,8 +363,10 @@ namespace gl {
 
         ::std::size_t groups = ::std::size_t(x) * y * z;
 
+        auto images = p.image.checked_images();
+
         bool serial = groups >= 4 * (job_system().threads() + 1);
-        parallel_for(groups, [&p,x,y,z,serial](::std::size_t group) {
+        parallel_for(groups, [&p,x,y,z,serial,&images](::std::size_t group) {
           StageStorage<Shader, local, P::shared_bytes> storage;
           auto stages = storage.stages;
 
@@ -377,7 +393,7 @@ namespace gl {
 
             p.uniform.bind(s);
             p.buffer.bind(s);
-            p.image.bind(s);
+            p.image.bind(s, images);
 
             if constexpr (P::shared_bytes > 0)
               p.bind_shared(s, storage.shared);
@@ -405,6 +421,9 @@ namespace gl {
         check_draw_target<P>(state);
         run_tasks(p, task_count);
 
+        if (!task_count)
+          return;
+
         if (++bin_generation == 0) {
           for (auto& bin : local_bins)
             bin.generation = 0;
@@ -413,12 +432,13 @@ namespace gl {
 
         using T = typename P::Float;
 
-        ::std::size_t const invocations = p.invocations;
+        ::std::size_t const invocations = p.active_invocations(task_count);
+        ::std::size_t const active = invocations < slices ? invocations : slices;
         ::std::size_t const tiles = tiles_x * tiles_y;
 
-        parallel_for(slices, [&p,this,invocations,tiles,triangles_per_task,&state](::std::size_t k) {
-          ::std::size_t const begin = invocations * k / slices;
-          ::std::size_t const end = invocations * (k + 1) / slices;
+        parallel_for(active, [&p,this,invocations,active,tiles,triangles_per_task,&state](::std::size_t k) {
+          ::std::size_t const begin = invocations * k / active;
+          ::std::size_t const end = invocations * (k + 1) / active;
           Bin* out = local_bins.data() + k * tiles;
 
           for (::std::size_t i=begin; i<end; ++i) {
@@ -439,10 +459,12 @@ namespace gl {
               if (!accept_triangle<T>(v0, v1, v2, state))
                 continue;
 
-              int minx = ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x}))));
-              int miny = ::std::max(0, int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
-              int maxx = ::std::min(int(width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x}))));
-              int maxy = ::std::min(int(height) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y}))));
+              int minx, miny, maxx, maxy;
+              triangle_pixel_box(v0, v1, v2, width, height, minx, miny, maxx, maxy);
+              minx = ::std::max(0, minx);
+              miny = ::std::max(0, miny);
+              maxx = ::std::min(int(width) - 1, maxx);
+              maxy = ::std::min(int(height) - 1, maxy);
 
               if (minx > maxx || miny > maxy)
                 continue;
@@ -464,14 +486,14 @@ namespace gl {
             }
           }
         });
-        parallel_for(tiles, [&p,this,tiles,&state](::std::size_t tile_index) {
+        parallel_for(tiles, [&p,this,tiles,active,&state](::std::size_t tile_index) {
           int tx = int(tile_index % tiles_x), ty = int(tile_index / tiles_x);
           int x0 = tx * int(bin_tile_size);
           int x1 = int(::std::min(width, ::std::size_t(x0) + bin_tile_size));
           int y0 = ty * int(bin_tile_size);
           int y1 = int(::std::min(height, ::std::size_t(y0) + bin_tile_size));
 
-          for (::std::size_t k=0; k<slices; ++k) {
+          for (::std::size_t k=0; k<active; ++k) {
             Bin const& bin = local_bins[k * tiles + tile_index];
 
             if (bin.generation != this->bin_generation)
@@ -486,7 +508,7 @@ namespace gl {
                             x0, x1, y0, y1, state);
             }
           }
-        });
+        }, active < slices ? 4 : 1);
       }
 
       template<GraphicsProgram P>
@@ -540,7 +562,7 @@ namespace gl {
       void
       run_tasks(P& p, ::std::size_t task_count) {
         if constexpr (P::dynamic)
-          p.reset_emissions();
+          p.reset_emissions(task_count);
         parallel_for(task_count, [&p,this](::std::size_t i) {
           run_task(p, i);
         }, P::task_group ? 1 : 64);
@@ -825,15 +847,14 @@ namespace gl {
       bool tl1 = e1x > 0 || (e1x == 0 && e1y > 0);
       bool tl2 = e2x > 0 || (e2x == 0 && e2y > 0);
 
-      T z0 = prog.gl_Position[i0].z;
-      T z1 = prog.gl_Position[i1].z;
-      T z2 = prog.gl_Position[i2].z;
+      T z0 = v0.z, z1 = v1.z, z2 = v2.z;
       T iw0 = v0.w, iw1 = v1.w, iw2 = v2.w;
 
       T dax = e0x * iw0 + e1x * iw1 + e2x * iw2;
       T day = e0y * iw0 + e1y * iw1 + e2y * iw2;
-      T zax = e0x * z0 + e1x * z1 + e2x * z2;
-      T zay = e0y * z0 + e1y * z1 + e2y * z2;
+      T dz1 = z1 - z0, dz2 = z2 - z0;
+      T zax = e1x * dz1 + e2x * dz2;
+      T zay = e1y * dz1 + e2y * dz2;
 
       T bias = T(0);
       if (state.depth_bias) {
@@ -853,10 +874,12 @@ namespace gl {
           bias = ::std::max(bias, T(state.depth_bias_clamp));
       }
 
-      int minx = ::std::max(int(col_begin), ::std::max(0, int(::std::floor(::std::min({v0.x, v1.x, v2.x})))));
-      int miny = ::std::max(int(row_begin), int(::std::floor(::std::min({v0.y, v1.y, v2.y}))));
-      int maxx = ::std::min(int(col_end) - 1, ::std::min(int(rasterizer.width) - 1, int(::std::ceil(::std::max({v0.x, v1.x, v2.x})))));
-      int maxy = ::std::min(int(row_end) - 1, ::std::min(int(rasterizer.height) - 1, int(::std::ceil(::std::max({v0.y, v1.y, v2.y})))));
+      int minx, miny, maxx, maxy;
+      triangle_pixel_box(v0, v1, v2, rasterizer.width, rasterizer.height, minx, miny, maxx, maxy);
+      minx = ::std::max(int(col_begin), ::std::max(0, minx));
+      miny = ::std::max(int(row_begin), miny);
+      maxx = ::std::min(int(col_end) - 1, ::std::min(int(rasterizer.width) - 1, maxx));
+      maxy = ::std::min(int(row_end) - 1, ::std::min(int(rasterizer.height) - 1, maxy));
 
       minx = ::std::max(int(col_begin), minx & ~1);
       miny = ::std::max(int(row_begin), miny & ~1);
@@ -889,7 +912,7 @@ namespace gl {
           return;
 
         T rd = r0 * iw0 + r1 * iw1 + r2 * iw2;
-        T zd = r0 * z0 + r1 * z1 + r2 * z2;
+        T zd = r1 * dz1 + r2 * dz2;
 
         unsigned mask = 0;
 
@@ -912,7 +935,7 @@ namespace gl {
 
           if (inside && x1p <= r.x1 && y1p <= r.y1) {
             T iw = wd * inv_area;
-            T d = zsum * inv_area;
+            T d = z0 + zsum * inv_area;
             if (state.depth_bias)
               d += bias;
 

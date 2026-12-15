@@ -4,6 +4,8 @@ target_link_libraries(virtual_mesh_renderer PUBLIC softgl)
 
 add_executable(virtual_mesh_view view.cpp)
 target_link_libraries(virtual_mesh_view PRIVATE virtual_mesh_renderer minifb::minifb)
+target_compile_definitions(virtual_mesh_view PRIVATE
+  VGM_DERIVED_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 add_executable(virtual_mesh_bench bench.cpp)
 target_link_libraries(virtual_mesh_bench PRIVATE virtual_mesh_renderer)

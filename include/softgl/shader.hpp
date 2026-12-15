@@ -2,6 +2,7 @@
 
 #include <new>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <concepts>
 #include <coroutine>
@@ -489,10 +490,9 @@ namespace gl {
         bool found = false, mismatch = false;
 
         auto f = [&](auto field) {
-          using Member = decltype(field);
-          using Key = typename Member::NAME;
+          using Key = decltype(field)::NAME;
           if (!found && ::std::strcmp(name, Key::VALUE.data) == 0) {
-            if constexpr (::std::is_same_v<typename Member::TYPE*, V>)
+            if constexpr (::std::is_same_v<V, ::gl::Image2D *>)
               this->data.ptr[INDEX_OF<Key, typename F::NAME...>] = p;
             else
               mismatch = true;
@@ -508,31 +508,61 @@ namespace gl {
           throw ::std::runtime_error("shader member type mismatch");
       }
 
-      template<typename Field, typename T, typename... L>
+      template<typename Data, ::std::size_t I>
+      static
+      ::gl::CheckedImage2D
+      image_slot(Data const& data) {
+        auto *const slot =
+          static_cast<::gl::Image2D **>(data.ptr[I]);
+        if (slot == nullptr || *slot == nullptr)
+          throw ::std::runtime_error("the image descriptor is invalid");
+        return ::gl::CheckedImage2D(**slot);
+      }
+
+      template<typename Data, ::std::size_t... I>
+      static
+      ::std::array<::gl::CheckedImage2D, sizeof...(I)>
+      collect_images(Data const& data, ::std::index_sequence<I...>) {
+        return ::std::array<::gl::CheckedImage2D, sizeof...(I)>{
+          image_slot<Data, I>(data)...
+        };
+      }
+
+      template<typename... F>
+      static
+      auto
+      collect_images(BINDING_DATA<LIST<F...>> const& data) {
+        return collect_images(data,
+          ::std::make_index_sequence<sizeof...(F)>{});
+      }
+
+      auto
+      checked_images() const {
+        return collect_images(this->data);
+      }
+
+      template<typename Field, typename T, typename Views, typename... L>
       inline
       void
-      bind_one(T *x, LIST<L...>) const {
+      bind_one(T *x, Views& views, LIST<L...>) const {
         ::std::size_t const index =
           INDEX_OF<typename Field::NAME, typename L::NAME...>;
-        auto *const slot =
-          static_cast<typename Field::TYPE **>(this->data.ptr[index]);
-        if (slot == nullptr || *slot == nullptr || !(*slot)->valid())
-          throw ::std::runtime_error("the image descriptor is invalid");
-        x->*(Field::POINTER) = *slot;
+        x->*(Field::POINTER) = &views[index];
       }
 
-      template<typename T, typename... L>
+      template<typename T, typename Views, typename... L>
       inline
       void
-      bind(T *x, size_t n, LIST<L...>) const {
-        (bind_one<L, T>(x, LIST<L...>{}), ...);
+      bind(T *x, Views& views, LIST<L...>) const {
+        (bind_one<L, T>(x, views, LIST<L...>{}), ...);
       }
 
-      template<typename T, typename L = LOOKUP_T<T, LIST<M...>>>
+      template<typename T, typename Views,
+               typename L = LOOKUP_T<T, LIST<M...>>>
       inline
       void
-      bind(T *v, size_t n=0) const {
-        bind(v, n, L());
+      bind(T *v, Views& views) const {
+        bind(v, views, L());
       }
     };
 
@@ -999,6 +1029,7 @@ namespace gl {
       ::std::vector<unsigned char> emit_payload;
       ::std::vector<unsigned> emit_count;
       ::std::vector<detail::TaskEmitContext> emit_context;
+      size_t emit_used = 0;
 
       RenderProgram(size_t groups, size_t task_count)
         : mesh_groups(groups), tasks(task_count) {
@@ -1068,7 +1099,9 @@ namespace gl {
           task_base_instance(::std::move(other.task_base_instance)),
           emit_payload(::std::move(other.emit_payload)),
           emit_count(::std::move(other.emit_count)),
-          emit_context(::std::move(other.emit_context)) {
+          emit_context(::std::move(other.emit_context)),
+          emit_used(other.emit_used) {
+        other.emit_used = 0;
         other.mesh_groups = other.tasks = other.invocations = other.emit_per_task = 0;
         other.gl_Position = nullptr;
         other.gl_VertexCount = nullptr;
@@ -1128,10 +1161,12 @@ namespace gl {
       }
 
       void
-      reset_emissions() {
-        if constexpr (dynamic)
-          for (unsigned& c : emit_count)
-            c = 0;
+      reset_emissions(size_t used) {
+        if constexpr (dynamic) {
+          for (size_t i=0; i<used; ++i)
+            emit_count[i] = 0;
+          emit_used = used;
+        }
       }
 
       void
@@ -1151,7 +1186,7 @@ namespace gl {
             return false;
 
           size_t task = i / emit_per_task;
-          return task < tasks && (i - task * emit_per_task) < emit_count[task];
+          return task < emit_used && (i - task * emit_per_task) < emit_count[task];
         } else {
           (void)i;
           return true;
@@ -1177,10 +1212,20 @@ namespace gl {
       mesh_group_count() const {
         if constexpr (dynamic) {
           size_t n = 0;
-          for (unsigned c : emit_count)
-            n += c;
+          for (size_t i=0; i<emit_used; ++i)
+            n += emit_count[i];
           return n;
         } else {
+          return invocations;
+        }
+      }
+
+      size_t
+      active_invocations(size_t used_tasks) const {
+        if constexpr (dynamic)
+          return used_tasks < tasks ? used_tasks * emit_per_task : invocations;
+        else {
+          (void)used_tasks;
           return invocations;
         }
       }
@@ -1191,7 +1236,8 @@ namespace gl {
           if (triangles_per_task == 0)
             throw ::std::runtime_error("triangles_per_task must be positive");
         size_t n = 0;
-        for (size_t i=0; i<invocations; ++i)
+        size_t const limit = active_invocations(emit_used);
+        for (size_t i=0; i<limit; ++i)
           if (active_group(i, triangles_per_task))
             n += gl_TriangleCount[i];
         return n;
@@ -1557,7 +1603,8 @@ namespace gl {
 #define VARYING_OUT(v, ...) _VAR_OUT(::gl::shader::kind::varying, v, __VA_ARGS__)
 #define FLAT_VARYING(v, ...) _VAR_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
 #define FLAT_VARYING_OUT(v, ...) _VAR_OUT_QUALIFIED(::gl::shader::kind::varying, v, true, __VA_ARGS__)
-#define IMAGE(v, ...) _VAR(::gl::shader::kind::image, v, __VA_ARGS__)
+#define IMAGE(v, ...)                                                     \
+  _VAR(::gl::shader::kind::image, v, ::gl::checked_image_t<__VA_ARGS__>)
 
 #define SHARED(v, N, ...)                                               \
   union {                                                               \

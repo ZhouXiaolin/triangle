@@ -2049,6 +2049,182 @@ void image_binding_check() {
   float wrong = 0.0f;
   rejects([&] { descriptors.set_image("view", &wrong); });
 }
+
+template<typename T>
+struct BarrierImageStore {
+  COMPUTE_SHADER(BarrierImageStore, T, 8, 8, 1);
+  IMAGE(view, gl::Image2D);
+  SHARED(tiles, 64, float);
+
+  GROUP_MAIN() {
+    tiles[gl_LocalInvocationIndex] =
+      float(gl_GlobalInvocationID.x) + float(gl_GlobalInvocationID.y);
+    co_await barrier();
+
+    if (gl_LocalInvocationIndex == 0) {
+      float sum = 0.0f;
+      for (unsigned i = 0; i < 64; ++i)
+        sum += tiles[i];
+      imageStore(view, 0, 0, 0, sum);
+    }
+    co_return;
+  }
+};
+using BarrierImageStoreProgram = gl::ComputeProgram<float, BarrierImageStore>;
+
+void image_barrier_shader() {
+  constexpr unsigned dim = 64;
+  std::array<float, dim * dim> level0{};
+  void *levels[] = {level0.data()};
+  gl::Image2D image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                          dim, dim, 1, levels);
+  gl::Image2D *image_ptr = &image;
+
+  gl::ComputePipeline<BarrierImageStoreProgram> program{
+    BarrierImageStoreProgram{}};
+  gl::DescriptorSet<BarrierImageStoreProgram> descriptors;
+  descriptors.set_image("view", &image_ptr);
+
+  gl::CommandBuffer commands;
+  gl::Queue queue;
+  commands.bind_pipeline(program);
+  commands.bind_descriptor_set(descriptors);
+  commands.dispatch(1, 1);
+  queue.submit(commands);
+
+  check(level0[0] == 448.0f, "the barrier shader stores the tile sum");
+  check(level0[1] == 0.0f, "the barrier shader leaves other texels alone");
+}
+
+void image_descriptor_rechecks() {
+  constexpr unsigned dim = 64;
+  std::array<float, dim * dim> level0{};
+  std::array<float, dim * dim> level1{};
+  std::array<float, dim * dim> readback{};
+  level0.fill(5.0f);
+  level1.fill(9.0f);
+  void *levels[] = {level0.data(), level1.data()};
+  gl::Image2D image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                          dim, dim, 2, levels);
+  void *null_levels[] = {nullptr};
+  gl::Image2D broken = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                           dim, dim, 1, null_levels);
+  gl::Image2D *image_ptr = &image;
+
+  gl::ComputePipeline<PatternReadProgram> reader{PatternReadProgram{}};
+  gl::DescriptorSet<PatternReadProgram> descriptors;
+  float *output = readback.data();
+  descriptors.set_image("view", &image_ptr);
+  descriptors.set_buffer("output", &output);
+
+  gl::CommandBuffer commands;
+  gl::Queue queue;
+  commands.bind_pipeline(reader);
+  commands.bind_descriptor_set(descriptors);
+  commands.dispatch(8, 8);
+
+  queue.submit(commands);
+  for (float v : readback)
+    check(v == 5.0f, "the bound image reads level 0");
+
+  image.levels = 3;
+  rejects([&] { queue.submit(commands); });
+  image.levels = 2;
+
+  image.pixel[1] = level0.data();
+  rejects([&] { queue.submit(commands); });
+  image.pixel[1] = level1.data();
+
+  image_ptr = &broken;
+  rejects([&] { queue.submit(commands); });
+  image_ptr = &image;
+
+  queue.submit(commands);
+  for (float v : readback)
+    check(v == 5.0f, "every resubmit rechecks the image");
+
+  readback.fill(0.0f);
+  level0.fill(6.0f);
+  queue.submit(commands);
+  for (float v : readback)
+    check(v == 6.0f, "the replay sees texel updates");
+}
+
+void image_direct_descriptor_checks() {
+  constexpr unsigned dim = 8;
+  std::array<float, dim * dim> level0{};
+  std::array<float, dim * dim> level1{};
+
+  void *null_levels[] = {nullptr};
+  gl::Image2D null_image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                               dim, dim, 1, null_levels);
+  rejects([&] { gl::imageLoad<float>(null_image, 0, 0, 0); });
+  rejects([&] { gl::imageStore(null_image, 0, 0, 0, 1.0f); });
+
+  void *dup_levels[] = {level0.data(), level0.data()};
+  gl::Image2D dup_image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                              dim, dim, 2, dup_levels);
+  rejects([&] { gl::imageLoad<float>(dup_image, 0, 0, 0); });
+  rejects([&] { gl::imageStore(dup_image, 1, 0, 0, 1.0f); });
+  check(level0[0] == 0.0f, "the rejected store writes nothing");
+
+  void *good_levels[] = {level0.data(), level1.data()};
+  gl::Image2D image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                          dim, dim, 2, good_levels);
+  gl::CheckedImage2D checked(image);
+  gl::imageStore(checked, 0, 1, 2, 4.0f);
+  check(gl::imageLoad<float>(checked, 0, 1, 2) == 4.0f,
+        "the checked view stores and loads texels");
+  gl::imageStore(checked, 1, 0, 0, 3.0f);
+  check(gl::imageLoad<float>(image, 1, 0, 0) == 3.0f,
+        "the checked view shares the level buffers");
+  rejects([&] { gl::imageLoad<float>(checked, 2, 0, 0); });
+  rejects([&] { gl::imageLoad<float>(checked, 0, dim, 0); });
+  rejects([&] { gl::imageStore(checked, 0, 0, dim, 1.0f); });
+  rejects([&] { gl::imageLoad<unsigned>(checked, 0, 0, 0); });
+
+  gl::Image2D widened = image;
+  widened.levels = 3;
+  rejects([&] { gl::imageLoad<float>(widened, 0, 0, 0); });
+  rejects([&] { gl::imageStore(widened, 0, 0, 0, 1.0f); });
+}
+
+void checked_image_construction_checks() {
+  constexpr unsigned dim = 8;
+  std::array<float, dim * dim> level0{};
+  std::array<float, dim * dim> level1{};
+
+  void *good_levels[] = {level0.data(), level1.data()};
+  gl::Image2D good = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                         dim, dim, 2, good_levels);
+  gl::CheckedImage2D checked(good);
+  check(checked.levels == 2 && checked.width == dim
+          && checked.height == dim
+          && checked.format == gl::ImageFormat::R32_SFLOAT,
+        "a valid descriptor constructs a checked snapshot");
+  gl::imageStore(checked, 0, 0, 0, 4.0f);
+  check(gl::imageLoad<float>(checked, 0, 0, 0) == 4.0f,
+        "the checked snapshot reads and writes through its levels");
+  check(gl::imageLoad<float>(good, 0, 0, 0) == 4.0f,
+        "the snapshot shares the level buffers with the source image");
+
+  gl::Image2D empty{};
+  rejects([&] { gl::CheckedImage2D{empty}; });
+
+  void *null_levels[] = {nullptr};
+  gl::Image2D null_image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                               dim, dim, 1, null_levels);
+  rejects([&] { gl::CheckedImage2D{null_image}; });
+
+  void *dup_levels[] = {level0.data(), level0.data()};
+  gl::Image2D dup_image = gl::Image2D::create(gl::ImageFormat::R32_SFLOAT,
+                                              dim, dim, 2, dup_levels);
+  rejects([&] { gl::CheckedImage2D{dup_image}; });
+
+  gl::Image2D bad_format = gl::Image2D::create(gl::ImageFormat::BGRA8_UNORM,
+                                               dim, dim, 1, good_levels);
+  rejects([&] { gl::CheckedImage2D{bad_format}; });
+}
 }
 
 int main() {
@@ -2064,6 +2240,10 @@ int main() {
     local_size_3d();
     dispatch_indirect_check();
     image_binding_check();
+    image_barrier_shader();
+    image_descriptor_rechecks();
+    image_direct_descriptor_checks();
+    checked_image_construction_checks();
     image_float();
     image_mip();
     image_uint();

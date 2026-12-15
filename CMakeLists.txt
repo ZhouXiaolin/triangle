@@ -13,6 +13,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(SOFTGL_BUILD_EXAMPLES "Build the example programs" ON)
 option(SOFTGL_FAST_MATH "Enable fast floating-point math" ON)
 option(SOFTGL_NATIVE "Optimize for the host CPU" OFF)
+option(SOFTGL_LANE8 "Use 8-wide AVX2 float lanes on x86" OFF)
 
 include(CTest)
 
@@ -53,6 +54,18 @@ else()
   endif()
   if (SOFTGL_NATIVE)
     target_compile_options(softgl INTERFACE -march=native)
+  endif()
+endif()
+
+if (SOFTGL_LANE8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" AND
+    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(ARM|ARM64)$")
+  target_compile_definitions(softgl INTERFACE SOFTGL_LANE8)
+  if (NOT SOFTGL_NATIVE)
+    if (MSVC)
+      target_compile_options(softgl INTERFACE /arch:AVX2)
+    else()
+      target_compile_options(softgl INTERFACE -mavx2)
+    endif()
   endif()
 endif()
 

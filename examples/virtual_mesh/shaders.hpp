@@ -5,6 +5,8 @@
 #include "mesh_decode.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 
 namespace virtual_mesh {
@@ -96,12 +98,17 @@ struct vm_surv_triangle {
   unsigned packed_idx;
 };
 
+inline constexpr unsigned kVmVisBatch = 8u;
+
+inline constexpr unsigned vm_vis_batch_count(unsigned tris) {
+  return (tris + kVmVisBatch - 1u) / kVmVisBatch;
+}
+
 struct vm_occ_candidate {
   unsigned cluster_id;
   unsigned global_inst;
-  unsigned is_fallback;
-  unsigned own_err_bits;
-  unsigned page_slot;
+  unsigned group_id;
+  unsigned priority;
 };
 
 struct vm_scene_control {
@@ -145,29 +152,20 @@ struct vm_scene_uniforms {
   unsigned max_visible;
   unsigned instance_count;
   unsigned has_uvs;
-  unsigned pos15;
-  unsigned hiz_w0;
-  unsigned hiz_h0;
-  unsigned max_mip;
-  unsigned use_hiz;
   float near_plane;
   float viewport_w;
   float viewport_h;
-  vm_vec3 mat_tint;
   float triplanar_scale;
   unsigned group_index;
   vm_vec3 sun_dir;
   unsigned global_inst_offset;
   unsigned max_surv_tris;
   unsigned tile_stride;
-  unsigned inv_pos_max_bits;
   float inv_pos_max;
   vm_vec3 beam_color;
-  float pad_beam;
   vm_mat4 shadow_view_proj;
   vm_mat4 inv_proj;
   vm_mat4 inv_view_proj;
-  vm_vec4 shadow_planes[6];
   vm_vec4 light_info;
   vm_vec4 scene_info;
   float fog_start;
@@ -175,9 +173,6 @@ struct vm_scene_uniforms {
   unsigned shadow_map_h;
   unsigned ao_half_w;
   unsigned ao_half_h;
-  unsigned shadow_stop_lod;
-  float shadow_proj_scale;
-  float shadow_error_threshold;
 };
 
 inline float
@@ -238,17 +233,43 @@ vm_is_backface_culled(vm_vec4 local_sphere, unsigned cone_packed, vm_mat4 const&
   return (c * cos_t - s * cutoff) > local_sphere.w;
 }
 
+inline float
+vm_hiz_radius_scale(unsigned flags) {
+  return (flags & 64u) != 0u ? 1.14f : 1.03f;
+}
+
 inline bool
-vm_is_occluded_by_hiz(vm_vec4 sphere, ::gl::Image2D const& hiz, unsigned hiz_w0,
-                      unsigned hiz_h0, unsigned max_mip, vm_mat4 const& view_mat,
-                      vm_mat4 const& proj_mat, float near_plane, unsigned flags) {
+vm_hiz_rect(::gl::CheckedImage2D const& hiz, float x0, float y0, float x1, float y1,
+            float nearest, bool triangle) {
+  float extent = ::std::max((x1 - x0) * float(hiz.width), (y1 - y0) * float(hiz.height));
+  float scale = triangle ? 1.0f : 3.0f;
+  unsigned mip = extent > scale ? unsigned(::std::ceil(::std::log2(extent / scale))) : 0u;
+  mip = ::std::min(mip, unsigned(hiz.levels - 1));
+  unsigned w = unsigned(::gl::image_level_width(hiz.width, mip));
+  unsigned h = unsigned(::gl::image_level_height(hiz.height, mip));
+  unsigned left = ::std::min(unsigned(x0 * w), w - 1u);
+  unsigned right = ::std::min(unsigned(x1 * w), w - 1u);
+  unsigned bottom = ::std::min(unsigned(y0 * h), h - 1u);
+  unsigned top = ::std::min(unsigned(y1 * h), h - 1u);
+  for (unsigned y = bottom; y <= top; ++y)
+    for (unsigned x = left; x <= right; ++x) {
+      float d = ::gl::imageLoad<float>(hiz, mip, x, y);
+      float limit = triangle ? d + (1.0f - d) * 0.001f + 0.00001f : d + 0.00003f;
+      if (nearest <= limit)
+        return false;
+    }
+  return true;
+}
+
+inline bool
+vm_is_occluded_by_hiz(vm_vec4 sphere, ::gl::CheckedImage2D const& hiz, vm_mat4 const& view_mat,
+                      vm_mat4 const& proj_mat, float near_plane, unsigned flags,
+                      float radius_scale) {
   if ((flags & 16u) == 0u)
-    return false;
-  if (hiz_w0 == 0u || hiz_h0 == 0u)
     return false;
 
   vm_vec4 vc = view_mat * vm_vec4(sphere.x, sphere.y, sphere.z, 1.0f);
-  float r = sphere.w;
+  float r = sphere.w * radius_scale;
   float z = -vc.z;
   if (z - r <= near_plane + 0.01f)
     return false;
@@ -258,40 +279,29 @@ vm_is_occluded_by_hiz(vm_vec4 sphere, ::gl::Image2D const& hiz, unsigned hiz_w0,
   if (::std::abs(p00) < 1e-9f || ::std::abs(p11) < 1e-9f)
     return false;
 
-  float cx = vc.x;
-  float lx2 = cx * cx + z * z;
-  float min_ndc_x = -1.0f, max_ndc_x = 1.0f;
-  if (lx2 > r * r) {
-    float inv_l = 1.0f / ::std::sqrt(lx2);
-    float ux = cx * inv_l, uz = z * inv_l;
+  auto tangent_span = [&](float c, float p, float& lo, float& hi) {
+    lo = -1.0f;
+    hi = 1.0f;
+    float l2 = c * c + z * z;
+    if (l2 <= r * r)
+      return;
+    float inv_l = 1.0f / ::std::sqrt(l2);
+    float u = c * inv_l, uz = z * inv_l;
     float sin_a = r * inv_l;
     float cos_a = ::std::sqrt(::std::max(0.0f, 1.0f - sin_a * sin_a));
-    float left_x = ux * cos_a - uz * sin_a;
-    float left_z = uz * cos_a + ux * sin_a;
-    float right_x = ux * cos_a + uz * sin_a;
-    float right_z = uz * cos_a - ux * sin_a;
-    if (left_z > 1e-4f)
-      min_ndc_x = p00 * (left_x / left_z);
-    if (right_z > 1e-4f)
-      max_ndc_x = p00 * (right_x / right_z);
-  }
-  float cy = vc.y;
-  float ly2 = cy * cy + z * z;
-  float min_ndc_y = -1.0f, max_ndc_y = 1.0f;
-  if (ly2 > r * r) {
-    float inv_l = 1.0f / ::std::sqrt(ly2);
-    float uy = cy * inv_l, uz = z * inv_l;
-    float sin_a = r * inv_l;
-    float cos_a = ::std::sqrt(::std::max(0.0f, 1.0f - sin_a * sin_a));
-    float bot_y = uy * cos_a - uz * sin_a;
-    float bot_z = uz * cos_a + uy * sin_a;
-    float top_y = uy * cos_a + uz * sin_a;
-    float top_z = uz * cos_a - uy * sin_a;
-    if (bot_z > 1e-4f)
-      min_ndc_y = p11 * (bot_y / bot_z);
-    if (top_z > 1e-4f)
-      max_ndc_y = p11 * (top_y / top_z);
-  }
+    float lo_a = u * cos_a - uz * sin_a;
+    float lo_z = uz * cos_a + u * sin_a;
+    float hi_a = u * cos_a + uz * sin_a;
+    float hi_z = uz * cos_a - u * sin_a;
+    if (lo_z > 1e-4f)
+      lo = p * (lo_a / lo_z);
+    if (hi_z > 1e-4f)
+      hi = p * (hi_a / hi_z);
+  };
+  float min_ndc_x = 0.0f, max_ndc_x = 0.0f;
+  tangent_span(vc.x, p00, min_ndc_x, max_ndc_x);
+  float min_ndc_y = 0.0f, max_ndc_y = 0.0f;
+  tangent_span(vc.y, p11, min_ndc_y, max_ndc_y);
 
   float uv_min_x = ::std::clamp(min_ndc_x * 0.5f + 0.5f, 0.0f, 1.0f);
   float uv_max_x = ::std::clamp(max_ndc_x * 0.5f + 0.5f, 0.0f, 1.0f);
@@ -305,43 +315,7 @@ vm_is_occluded_by_hiz(vm_vec4 sphere, ::gl::Image2D const& hiz, unsigned hiz_w0,
   float ndc_z_min = clip_z / z_near_sphere;
   float win_z_min = 0.5f * ndc_z_min + 0.5f;
 
-  float rect_w = (uv_max_x - uv_min_x) * static_cast<float>(hiz_w0);
-  float rect_h = (uv_max_y - uv_min_y) * static_cast<float>(hiz_h0);
-  float max_rect = ::std::max(rect_w, rect_h);
-  unsigned mip = 0u;
-  if (max_rect > 3.0f) {
-    float lg = ::std::ceil(::std::log2(max_rect * (1.0f / 3.0f)));
-    mip = static_cast<unsigned>(::std::clamp(lg, 1.0f, static_cast<float>(max_mip)));
-  }
-  unsigned mip_w = ::std::max(1u, hiz_w0 >> mip);
-  unsigned mip_h = ::std::max(1u, hiz_h0 >> mip);
-  unsigned x0 = ::std::min(static_cast<unsigned>(uv_min_x * static_cast<float>(mip_w)), mip_w - 1u);
-  unsigned x1 = ::std::min(static_cast<unsigned>(uv_max_x * static_cast<float>(mip_w)), mip_w - 1u);
-  unsigned y0 = ::std::min(static_cast<unsigned>(uv_min_y * static_cast<float>(mip_h)), mip_h - 1u);
-  unsigned y1 = ::std::min(static_cast<unsigned>(uv_max_y * static_cast<float>(mip_h)), mip_h - 1u);
-
-  float d00 = ::gl::imageLoad<float>(hiz, mip, x0, y0);
-  if (win_z_min <= d00 + 0.00003f)
-    return false;
-  if (x0 != x1 || y0 != y1) {
-    float d10 = ::gl::imageLoad<float>(hiz, mip, x1, y0);
-    float d01 = ::gl::imageLoad<float>(hiz, mip, x0, y1);
-    float d11 = ::gl::imageLoad<float>(hiz, mip, x1, y1);
-    float max_corner = ::std::max(::std::max(d10, d01), d11);
-    if (win_z_min <= max_corner + 0.00003f)
-      return false;
-    if (x1 - x0 > 1u || y1 - y0 > 1u) {
-      for (unsigned y = y0; y <= y1; ++y)
-        for (unsigned x = x0; x <= x1; ++x) {
-          if ((x == x0 || x == x1) && (y == y0 || y == y1))
-            continue;
-          float d = ::gl::imageLoad<float>(hiz, mip, x, y);
-          if (win_z_min <= d + 0.00003f)
-            return false;
-        }
-    }
-  }
-  return true;
+  return vm_hiz_rect(hiz, uv_min_x, uv_min_y, uv_max_x, uv_max_y, win_z_min, false);
 }
 
 inline unsigned
@@ -371,11 +345,73 @@ vm_srgb_to_linear(vm_vec3 c) {
 }
 
 inline float
+vm_gamma_22(float x) {
+  constexpr unsigned kN = 4096u;
+  static std::array<float, kN + 1u> const lut = [] {
+    std::array<float, kN + 1u> t{};
+    for (unsigned i = 0; i <= kN; ++i)
+      t[i] = ::std::pow(float(i) / float(kN), 1.0f / 2.2f);
+    return t;
+  }();
+  float f = (::std::clamp(x, 0.0f, 1.0f)) * float(kN);
+  if (f >= float(kN))
+    return lut[kN];
+  unsigned i = unsigned(f);
+  float const fr = f - float(i);
+  return lut[i] + (lut[i + 1u] - lut[i]) * fr;
+}
+
+inline float
 vm_ign(float px, float py) {
   float d = px * 0.06711056f + py * 0.00583715f;
   float f = d - ::std::floor(d);
   float g = 52.9829189f * f;
   return g - ::std::floor(g);
+}
+
+inline float
+vm_pow_tab(float x, float const* lut, unsigned n) {
+  float f = ::std::clamp(x, 0.0f, 1.0f) * float(n - 1u);
+  unsigned i = unsigned(f);
+  if (i + 1u >= n)
+    return lut[n - 1u];
+  return lut[i] + (lut[i + 1u] - lut[i]) * (f - float(i));
+}
+
+#define VM_SKY_POW_LUT(fn, exp)                                                \
+  inline float fn(float x) {                                                   \
+    constexpr unsigned n = 513u;                                               \
+    static std::array<float, n> const lut = [] {                               \
+      std::array<float, n> t{};                                                \
+      for (unsigned i = 0; i < n; ++i)                                         \
+        t[i] = ::std::pow(float(i) / float(n - 1u), exp);                      \
+      return t;                                                                \
+    }();                                                                       \
+    return vm_pow_tab(x, lut.data(), n);                                       \
+  }
+
+VM_SKY_POW_LUT(vm_pow_14, 1.4f)
+VM_SKY_POW_LUT(vm_pow_145, 1.45f)
+VM_SKY_POW_LUT(vm_pow_42, 4.2f)
+#undef VM_SKY_POW_LUT
+
+struct vm_trig64 {
+  float c[64];
+  float s[64];
+};
+
+inline vm_trig64 const&
+vm_trig64_tab() {
+  static vm_trig64 const t = [] {
+    vm_trig64 r{};
+    for (unsigned i = 0; i < 64u; ++i) {
+      float const a = (float(i) + 0.5f) * 0.09817477f;
+      r.c[i] = ::std::cos(a);
+      r.s[i] = ::std::sin(a);
+    }
+    return r;
+  }();
+  return t;
 }
 
 inline float
@@ -386,20 +422,31 @@ vm_lin_depth(float d, vm_mat4 const& inv_proj) {
 }
 
 inline vm_vec3
-vm_eval_scene_sky(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
-  float up = ::std::clamp(dir.y, -0.1f, 1.0f);
+vm_eval_sky_base(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
   float sun_dot = ::std::max(::gl::dot(dir, sun_dir), 0.0f);
+  float const t = 1.0f - ::std::clamp(dir.y, 0.0f, 1.0f);
   vm_vec3 zenith(0.032f, 0.135f, 0.44f);
   vm_vec3 mid(0.15f, 0.34f, 0.64f);
   vm_vec3 dust_horiz(1.15f, 0.66f, 0.36f);
   vm_vec3 cool_horiz(0.52f, 0.56f, 0.68f);
-  vm_vec3 sky = mix3(zenith, mid, ::std::pow(1.0f - ::std::clamp(up, 0.0f, 1.0f), 1.45f));
-  vm_vec3 h_tint = mix3(cool_horiz, dust_horiz,
-                        ::std::pow(sun_dot, 1.4f) * 0.78f + 0.22f);
-  sky = mix3(sky, h_tint, ::std::pow(1.0f - ::std::clamp(up, 0.0f, 1.0f), 4.2f) * 0.88f);
-  float glow6 = ::std::pow(sun_dot, 6.0f) * 0.48f;
-  sky = vm_vec3(sky.x + 1.65f * glow6, sky.y + 0.92f * glow6, sky.z + 0.40f * glow6);
-  float glow44 = ::std::pow(sun_dot, 44.0f) * 1.10f;
+  vm_vec3 sky = mix3(zenith, mid, vm_pow_145(t));
+  vm_vec3 h_tint = mix3(cool_horiz, dust_horiz, vm_pow_14(sun_dot) * 0.78f + 0.22f);
+  sky = mix3(sky, h_tint, vm_pow_42(t) * 0.88f);
+  float sd2 = sun_dot * sun_dot;
+  float glow6 = sd2 * sd2 * sd2 * 0.48f;
+  return vm_vec3(sky.x + 1.65f * glow6, sky.y + 0.92f * glow6, sky.z + 0.40f * glow6);
+}
+
+inline vm_vec3
+vm_eval_scene_sky(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
+  vm_vec3 sky = vm_eval_sky_base(dir, sun_dir);
+  float sun_dot = ::std::max(::gl::dot(dir, sun_dir), 0.0f);
+  float sd2 = sun_dot * sun_dot;
+  float sd4 = sd2 * sd2;
+  float sd8 = sd4 * sd4;
+  float sd16 = sd8 * sd8;
+  float sd32 = sd16 * sd16;
+  float glow44 = sd32 * sd8 * sd4 * 1.10f;
   sky = vm_vec3(sky.x + 2.80f * glow44, sky.y + 1.72f * glow44, sky.z + 0.82f * glow44);
   float disk = smoothstep(0.9990f, 0.9998f, sun_dot);
   return vm_vec3(sky.x + 16.0f * disk, sky.y + 11.0f * disk, sky.z + 6.0f * disk);
@@ -407,18 +454,25 @@ vm_eval_scene_sky(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
 
 inline vm_vec3
 vm_eval_horizon_haze(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
-  float up = ::std::clamp(dir.y, 0.0f, 1.0f);
-  float sun_dot = ::std::max(::gl::dot(dir, sun_dir), 0.0f);
-  vm_vec3 zenith(0.032f, 0.135f, 0.44f);
-  vm_vec3 mid(0.15f, 0.34f, 0.64f);
-  vm_vec3 dust_horiz(1.15f, 0.66f, 0.36f);
-  vm_vec3 cool_horiz(0.52f, 0.56f, 0.68f);
-  vm_vec3 base = mix3(zenith, mid, ::std::pow(1.0f - up, 1.45f));
-  vm_vec3 h_tint = mix3(cool_horiz, dust_horiz,
-                        ::std::pow(sun_dot, 1.4f) * 0.78f + 0.22f);
-  vm_vec3 haze = mix3(base, h_tint, ::std::pow(1.0f - up, 4.2f) * 0.88f);
-  float glow6 = ::std::pow(sun_dot, 6.0f) * 0.48f;
-  return vm_vec3(haze.x + 1.65f * glow6, haze.y + 0.92f * glow6, haze.z + 0.40f * glow6);
+  return vm_eval_sky_base(dir, sun_dir);
+}
+
+template<typename T, typename At>
+inline T
+vm_bilinear_clamped(At const& at, unsigned w, unsigned h, float u, float v, T const& fallback) {
+  if (w == 0u || h == 0u)
+    return fallback;
+  float px = u * float(w) - 0.5f;
+  float py = v * float(h) - 0.5f;
+  int x0 = static_cast<int>(::std::floor(px));
+  int y0 = static_cast<int>(::std::floor(py));
+  float fx = px - static_cast<float>(x0);
+  float fy = py - static_cast<float>(y0);
+  T tl = at(x0, y0), tr = at(x0 + 1, y0);
+  T top = tl + (tr - tl) * fx;
+  T bl = at(x0, y0 + 1), br = at(x0 + 1, y0 + 1);
+  T bot = bl + (br - bl) * fx;
+  return top + (bot - top) * fy;
 }
 
 inline float
@@ -426,13 +480,12 @@ vm_shadow_tap(float const* shadow_map, unsigned w, unsigned h, float su, float s
               float z_ref) {
   if (w == 0u || h == 0u)
     return 1.0f;
-  float cu = ::std::clamp(su, 0.0f, 1.0f);
-  float cv = ::std::clamp(sv, 0.0f, 1.0f);
-  unsigned x = ::std::min(w - 1u, static_cast<unsigned>(cu * float(w)));
-  unsigned ry = static_cast<unsigned>(cv * float(h));
-  if (ry >= h)
-    ry = h - 1u;
-  return shadow_map[(h - 1u - ry) * w + x] >= z_ref ? 1.0f : 0.0f;
+  auto at = [&](int x, int y) {
+    unsigned cx = x < 0 ? 0u : (unsigned(x) >= w ? w - 1u : unsigned(x));
+    unsigned cy = y < 0 ? 0u : (unsigned(y) >= h ? h - 1u : unsigned(y));
+    return shadow_map[(h - 1u - cy) * w + cx] >= z_ref ? 1.0f : 0.0f;
+  };
+  return vm_bilinear_clamped(at, w, h, su, sv, 1.0f);
 }
 
 inline float
@@ -447,17 +500,18 @@ vm_shadow_pcf(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const& sun_dir
   vm_vec4 ndc4 = shadow_vp * vm_vec4(bp, 1.0f);
   float su = ndc4.x * 0.5f + 0.5f;
   float sv = 0.5f - ndc4.y * 0.5f;
-  float dw = 0.5f * ndc4.z + 0.5f;
+  float dw = ndc4.z;
   float in_box = smoothstep(0.0f, 0.06f, su) * smoothstep(0.0f, 0.06f, 1.0f - su) *
                  smoothstep(0.0f, 0.06f, sv) * smoothstep(0.0f, 0.06f, 1.0f - sv) *
                  (dw >= 0.0f && dw <= 1.0f ? 1.0f : 0.0f);
   if (in_box <= 0.001f)
     return 1.0f;
-  float z_ref = ::std::clamp(dw - 0.00055f, 0.0f, 1.0f);
+  float z_ref = 0.5f * dw + 0.5f - 0.000275f;
   float rad = inv_shadow_size * 1.65f;
-  float ang = vm_ign(px, py) * 6.2831853f;
-  float ca = ::std::cos(ang) * rad;
-  float sa = ::std::sin(ang) * rad;
+  unsigned ti = unsigned(vm_ign(px, py) * 64.0f) & 63u;
+  vm_trig64 const& tr = vm_trig64_tab();
+  float ca = tr.c[ti] * rad;
+  float sa = tr.s[ti] * rad;
   float cu = ::std::clamp(su, 0.002f, 0.998f);
   float cv = ::std::clamp(sv, 0.002f, 0.998f);
   float sum = vm_shadow_tap(shadow_map, shadow_w, shadow_h, cu, cv, z_ref);
@@ -514,7 +568,7 @@ vm_shade_surface_core(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const&
   vm_vec3 floor_bounce = vm_vec3(0.34f, 0.14f, 0.062f) *
                          ::std::clamp(-n.y * 0.6f + 0.45f, 0.0f, 1.0f) *
                          (0.35f + 0.65f * outside_factor);
-  vm_vec3 portal_dir = ::gl::normalize(vm_vec3(0.08f, -0.15f, -0.98f));
+  static vm_vec3 const portal_dir = ::gl::normalize(vm_vec3(0.08f, -0.15f, -0.98f));
   vm_vec3 portal_bounce = vm_vec3(0.42f, 0.17f, 0.075f) *
                           ::std::max(::gl::dot(n, portal_dir) * 0.55f + 0.45f, 0.0f);
   vm_vec3 bounce_spot(0.4f, 0.8f, -4.5f);
@@ -526,7 +580,12 @@ vm_shade_surface_core(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const&
   vm_vec3 cavern_sun_bounce = vm_vec3(1.28f, 0.68f, 0.32f) * b_atten * b_ndot * 1.15f;
   vm_vec3 indirect = (sky_fill + floor_bounce + portal_bounce * 0.42f + cavern_sun_bounce) *
                      albedo * ao_combined;
-  vm_vec3 color = lo + indirect;
+  float ndotv = ::std::max(::gl::dot(n, v), 0.001f);
+  float r1 = 1.0f - ndotv;
+  float r2 = r1 * r1;
+  float rim = (r2 * r2) * ::std::max(::gl::dot(n, sun_dir) * 0.5f + 0.5f, 0.0f) *
+              (0.08f + 0.42f * sun_vis);
+  vm_vec3 color = lo + indirect + vm_vec3(1.05f, 0.52f, 0.18f) * rim * ao_combined * 0.28f;
   if (dist > fog_start) {
     vm_vec3 view_dir = -v;
     vm_vec3 haze = vm_eval_horizon_haze(
@@ -542,43 +601,23 @@ vm_shade_surface_core(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const&
 
 inline float
 vm_sample_gtao(float const* ao_buf, unsigned half_w, unsigned half_h, float u, float v) {
-  if (half_w == 0u || half_h == 0u)
-    return 1.0f;
-  float px = u * float(half_w) - 0.5f;
-  float py = v * float(half_h) - 0.5f;
-  int x0 = static_cast<int>(::std::floor(px));
-  int y0 = static_cast<int>(::std::floor(py));
-  float fx = px - static_cast<float>(x0);
-  float fy = py - static_cast<float>(y0);
   auto at = [&](int x, int y) {
     unsigned cx = x < 0 ? 0u : (unsigned(x) >= half_w ? half_w - 1u : unsigned(x));
     unsigned cy = y < 0 ? 0u : (unsigned(y) >= half_h ? half_h - 1u : unsigned(y));
     return ao_buf[cy * half_w + cx];
   };
-  float a = mix(at(x0, y0), at(x0 + 1, y0), fx);
-  float b = mix(at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx);
-  return mix(a, b, fy);
+  return vm_bilinear_clamped(at, half_w, half_h, u, v, 1.0f);
 }
 
 inline vm_vec3
 vm_bilinear_rgb(float const* buf, unsigned w, unsigned h, float u, float v) {
-  if (w == 0u || h == 0u)
-    return vm_vec3(0.0f);
-  float px = u * float(w) - 0.5f;
-  float py = v * float(h) - 0.5f;
-  int x0 = static_cast<int>(::std::floor(px));
-  int y0 = static_cast<int>(::std::floor(py));
-  float fx = px - static_cast<float>(x0);
-  float fy = py - static_cast<float>(y0);
   auto at = [&](int x, int y) {
     unsigned cx = x < 0 ? 0u : (unsigned(x) >= w ? w - 1u : unsigned(x));
     unsigned cy = y < 0 ? 0u : (unsigned(y) >= h ? h - 1u : unsigned(y));
     unsigned o = (cy * w + cx) * 4u;
     return vm_vec3(buf[o], buf[o + 1], buf[o + 2]);
   };
-  vm_vec3 top = mix3(at(x0, y0), at(x0 + 1, y0), fx);
-  vm_vec3 bot = mix3(at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx);
-  return mix3(top, bot, fy);
+  return vm_bilinear_clamped(at, w, h, u, v, vm_vec3(0.0f));
 }
 
 inline vm_vec4
@@ -612,7 +651,12 @@ vm_sample_tex_grad(::gl::Texture2D const& tex, float u, float v, float du_dx, fl
   float fx = x - float(x0), fy = y - float(y0);
   unsigned wx0 = x0 < 0 ? lw - 1u : unsigned(x0);
   unsigned wy0 = y0 < 0 ? lh - 1u : unsigned(y0);
-  unsigned wx1 = (wx0 + 1u) % lw, wy1 = (wy0 + 1u) % lh;
+  unsigned wx1 = wx0 + 1u;
+  if (wx1 >= lw)
+    wx1 = 0u;
+  unsigned wy1 = wy0 + 1u;
+  if (wy1 >= lh)
+    wy1 = 0u;
   auto fetch = [&](unsigned xi, unsigned yi) -> vm_vec4 {
     std::size_t o = (std::size_t(yi) * lw + xi) * 4u;
     if (tex.format == ::gl::TextureFormat::RGBA32F) {
@@ -650,24 +694,13 @@ struct VmReset {
   COMPUTE_SHADER(VmReset, T, 64, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(ctrl, vm_scene_control*);
+  BUFFER(tile_args, ::gl::MeshTasksIndirect*);
   void main() {
-    if (gl_LocalInvocationIndex == 0) {
-      ctrl->total_vis_clusters = 0;
-      ctrl->total_surv_tris = 0;
-      ctrl->p1_vis_count = 0;
-      ctrl->vis_start_idx = 0;
-      ctrl->clamped_vis_clusters = 0;
-      ctrl->occluded_count = 0;
-      ctrl->visible_clusters = 0;
-      ctrl->visible_triangles = 0;
-      ctrl->frustum_culled = 0;
-      ctrl->backface_culled = 0;
-      ctrl->fallback_clusters = 0;
-      ctrl->requested_groups = 0;
-      ctrl->occluded_culled = 0;
-      ctrl->phase2_rescued = 0;
-      ctrl->overflow_tris = 0;
-      ctrl->surv_total = 0;
+    if (gl_LocalInvocationIndex == 0)
+      *ctrl = {};
+    if (gl_LocalInvocationIndex < 31u) {
+      tile_args[gl_LocalInvocationIndex].task_count = 0;
+      tile_args[gl_LocalInvocationIndex].base_instance = 0;
     }
   }
 };
@@ -722,9 +755,24 @@ vm_pack_visible_cluster(unsigned cid, unsigned vis_slot, unsigned slot,
   return true;
 }
 
+inline void
+vm_request_group(vm_scene_control* ctrl, unsigned* group_requests, unsigned grp,
+                 unsigned prio) {
+  if (::gl::atomicMax(&group_requests[grp], prio) == 0u)
+    ::gl::atomicAdd(&ctrl->requested_groups, 1u);
+}
+
+inline void
+vm_record_visible_stats(vm_scene_control* ctrl, unsigned tri_cnt, bool is_fallback) {
+  ::gl::atomicAdd(&ctrl->visible_clusters, 1u);
+  ::gl::atomicAdd(&ctrl->visible_triangles, tri_cnt);
+  if (is_fallback)
+    ::gl::atomicAdd(&ctrl->fallback_clusters, 1u);
+}
+
 template<typename T>
 struct VmCullScene {
-  COMPUTE_SHADER(VmCullScene, T, 64, 1, 1);
+  COMPUTE_SHADER(VmCullScene, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(clusters_raw, unsigned*);
   BUFFER(page_table, unsigned*);
@@ -737,23 +785,26 @@ struct VmCullScene {
   BUFFER(occ_candidates, vm_occ_candidate*);
   IMAGE(hiz_prev, ::gl::Image2D);
 
-  void
-  cluster_body(unsigned cid, unsigned vis_slot, unsigned const* clusters_raw,
-               unsigned const* page_table, vm_mesh_instance const* instances,
-               vm_visible_cluster* visible_list, vm_scene_control* ctrl,
-               unsigned* group_requests, unsigned* page_last_used,
-               unsigned const* page_pool, vm_occ_candidate* occ_candidates,
-               ::gl::Image2D const& hiz_prev) {
+  UNIFORM(warmup, unsigned);
+
+  void main() {
+    unsigned start = gl_WorkGroupID.x * 64u;
+    for (unsigned i = start; i < start + 64u; ++i)
+      select_cluster(i);
+  }
+
+  void select_cluster(unsigned cid) {
+    unsigned vis_slot = gl_GlobalInvocationID.y;
     unsigned total_clusters = u.total_clusters;
     unsigned instance_count = static_cast<unsigned>(u.instance_count);
     if (cid >= total_clusters || vis_slot >= instance_count)
       return;
     unsigned flags = u.flags;
     unsigned frame_index = u.frame_index;
-    bool reference_mode = (flags & 4u) != 0u;
     bool enable_hiz = (flags & 16u) != 0u;
     bool prev_hiz_ready = (flags & 32u) != 0u;
     bool has_bypass = (flags & 256u) != 0u;
+    bool no_feedback = (flags & 1024u) != 0u;
     bool waiting_hiz_warmup = enable_hiz && !prev_hiz_ready;
 
     unsigned hot_base = cid * 6u;
@@ -773,265 +824,116 @@ struct VmCullScene {
     unsigned page_id = 0, slot = 0, cluster_data_off = 0, tri_cnt = 0;
     float own_err_px = 0.0f, parent_err_px = 0.0f;
 
-    if (reference_mode) {
-      if (own_lod != 0u)
-        return;
-      unsigned cold_base = total_clusters * 6u + cid * 14u;
-      page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
-      slot = page_table[page_id];
-      if (slot == vm_page_not_resident_u)
-        return;
-      cluster_data_off = clusters_raw[cold_base + 12u];
-      tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
-    } else {
-      vm_vec4 parent_sphere(
-          ::std::bit_cast<float>(clusters_raw[hot_base + 0u]),
-          ::std::bit_cast<float>(clusters_raw[hot_base + 1u]),
-          ::std::bit_cast<float>(clusters_raw[hot_base + 2u]),
-          ::std::bit_cast<float>(clusters_raw[hot_base + 3u]));
-      float parent_error = ::std::bit_cast<float>(clusters_raw[hot_base + 4u]);
-      vm_vec4 w_parent = vm_transform_sphere(parent_sphere, model, sc);
-      parent_err_px = vm_project_error(parent_error * sc, w_parent, cull_cam_pos, proj_scale);
-      if (parent_err_px <= error_threshold) {
-        if (!has_bypass ||
-            (vm_group_state(own_group_id, page_table, u.group_bits_word_offset) & 2u) == 0u)
-          return;
-      }
-
-      unsigned cold_base = total_clusters * 6u + cid * 14u;
-      page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
-      slot = page_table[page_id];
-      unsigned own_state = vm_group_state(own_group_id, page_table, u.group_bits_word_offset);
-      bool own_grp_ready = (own_state & 1u) != 0u;
-      if (slot == vm_page_not_resident_u && own_grp_ready)
-        return;
-      bool is_ready = (slot != vm_page_not_resident_u) && own_grp_ready;
-      if (!is_ready && waiting_hiz_warmup)
-        return;
-
-      vm_vec4 cull_sphere(
-          ::std::bit_cast<float>(clusters_raw[cold_base + 0u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 1u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 2u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 3u]));
-      vm_vec4 own_sphere(
-          ::std::bit_cast<float>(clusters_raw[cold_base + 4u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 5u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 6u]),
-          ::std::bit_cast<float>(clusters_raw[cold_base + 7u]));
-      float own_error = ::std::bit_cast<float>(clusters_raw[cold_base + 8u]);
-      unsigned normal_cone = clusters_raw[cold_base + 9u];
-      unsigned child_group_id = clusters_raw[cold_base + 11u];
-      cluster_data_off = clusters_raw[cold_base + 12u];
-      tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
-
-      vm_vec4 w_own = vm_transform_sphere(own_sphere, model, sc);
-      own_err_px = vm_project_error(own_error * sc, w_own, cull_cam_pos, proj_scale);
-      bool wants_finer = child_group_id != vm_invalid_group_u &&
-          (own_err_px > error_threshold ||
-           (has_bypass &&
-         (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 2u) != 0u));
-
-      vm_vec4 w_cull = vm_transform_sphere(cull_sphere, model, sc);
-
-      if (!is_ready) {
-        if (wants_finer)
-          return;
-        if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f))
-          return;
-        if ((flags & 2u) != 0u &&
-            vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
-                                  cull_cam_pos))
-          return;
-        if (enable_hiz && prev_hiz_ready &&
-            vm_is_occluded_by_hiz(w_cull, hiz_prev, u.hiz_w0, u.hiz_h0, u.max_mip,
-                                  u.prev_view, u.prev_proj, u.near_plane, flags))
-          return;
-        unsigned prio = vm_pack_stream_priority(parent_err_px) | 0x80000000u;
-        unsigned prev = ::gl::atomicMax(&group_requests[own_group_id], prio);
-        if (prev == 0u)
-          ::gl::atomicAdd(&ctrl->requested_groups, 1u);
-        return;
-      }
-
-      if (wants_finer) {
-        if ((vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u)
-          return;
-        is_fallback = true;
-      }
-
-      bool record_stats = is_ready && ((flags & 128u) != 0u);
-      if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f)) {
-        if (record_stats)
-          ::gl::atomicAdd(&ctrl->frustum_culled, 1u);
-        return;
-      }
-      if ((flags & 2u) != 0u &&
-          vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
-                                cull_cam_pos)) {
-        if (record_stats)
-          ::gl::atomicAdd(&ctrl->backface_culled, 1u);
-        return;
-      }
-      if (enable_hiz && prev_hiz_ready &&
-          vm_is_occluded_by_hiz(w_cull, hiz_prev, u.hiz_w0, u.hiz_h0, u.max_mip,
-                                u.prev_view, u.prev_proj, u.near_plane, flags)) {
-        if (record_stats && (flags & 512u) == 0u)
-          ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
-        if ((flags & 512u) == 0u) {
-          unsigned occ_idx = ::gl::atomicAdd(&ctrl->occluded_count, 1u);
-          if (occ_idx < u.max_visible) {
-            occ_candidates[occ_idx].cluster_id = cid;
-            occ_candidates[occ_idx].global_inst = vis_slot;
-            occ_candidates[occ_idx].is_fallback = is_fallback ? 1u : 0u;
-            occ_candidates[occ_idx].own_err_bits = ::std::bit_cast<unsigned>(own_err_px);
-            occ_candidates[occ_idx].page_slot = slot;
-          }
-        }
-        return;
-      }
-
-      if (!waiting_hiz_warmup && page_last_used[page_id] != frame_index)
-        page_last_used[page_id] = frame_index;
-      if (is_fallback && child_group_id != vm_invalid_group_u && !waiting_hiz_warmup) {
-        unsigned prio = vm_pack_stream_priority(own_err_px);
-        unsigned prev = ::gl::atomicMax(&group_requests[child_group_id], prio);
-        if (prev == 0u)
-          ::gl::atomicAdd(&ctrl->requested_groups, 1u);
-      }
-    }
-
-    if (vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
-                                clusters_raw, page_pool, visible_list, ctrl)) {
-      if ((flags & 128u) != 0u) {
-        ::gl::atomicAdd(&ctrl->visible_clusters, 1u);
-        ::gl::atomicAdd(&ctrl->visible_triangles, tri_cnt);
-        if (is_fallback)
-          ::gl::atomicAdd(&ctrl->fallback_clusters, 1u);
-      }
-    }
-  }
-
-  void main() {
-    unsigned cid = gl_GlobalInvocationID.x;
-    unsigned vis_slot = gl_GlobalInvocationID.y;
-    cluster_body(cid, vis_slot, clusters_raw, page_table, instances, visible_list, ctrl,
-                 group_requests, page_last_used, page_pool, occ_candidates, hiz_prev);
-  }
-};
-using VmCullSceneProgram = ::gl::ComputeProgram<float, VmCullScene>;
-
-template<typename T>
-struct VmWarmupRequests {
-  COMPUTE_SHADER(VmWarmupRequests, T, 64, 1, 1);
-  UNIFORM(u, vm_scene_uniforms);
-  BUFFER(clusters_raw, unsigned*);
-  BUFFER(page_table, unsigned*);
-  BUFFER(instances, vm_mesh_instance*);
-  BUFFER(group_requests, unsigned*);
-  BUFFER(page_last_used, unsigned*);
-  BUFFER(ctrl, vm_scene_control*);
-  IMAGE(hiz, ::gl::Image2D);
-
-  void main() {
-    unsigned cid = gl_GlobalInvocationID.x;
-    unsigned total_clusters = u.total_clusters;
-    if (cid >= total_clusters)
-      return;
-    unsigned vis_slot = gl_GlobalInvocationID.y;
-    unsigned instance_count = static_cast<unsigned>(u.instance_count);
-    if (vis_slot >= instance_count)
-      return;
-    unsigned flags = u.flags;
-    if ((flags & 4u) != 0u)
-      return;
-    bool has_bypass = (flags & 256u) != 0u;
-    vm_mesh_instance const& inst = instances[vis_slot];
-    vm_mat4 model = inst.model;
-    float sc = inst.inst_info.x;
-    vm_vec3 inst_pos(model[3].x, model[3].y, model[3].z);
-    vm_vec3 cull_cam_pos = u.cull_cam_pos;
-    float error_threshold = u.error_threshold;
-    float proj_scale = u.proj_scale;
-
-    unsigned hot_base = cid * 6u;
-    unsigned lod_and_group = clusters_raw[hot_base + 5u];
-    unsigned own_group_id = (lod_and_group >> 8) & 0xFFFFFFu;
     vm_vec4 parent_sphere(
         ::std::bit_cast<float>(clusters_raw[hot_base + 0u]),
         ::std::bit_cast<float>(clusters_raw[hot_base + 1u]),
         ::std::bit_cast<float>(clusters_raw[hot_base + 2u]),
         ::std::bit_cast<float>(clusters_raw[hot_base + 3u]));
-    float parent_err_px = vm_project_error(
-        ::std::bit_cast<float>(clusters_raw[hot_base + 4u]) * sc,
-        vm_transform_sphere(parent_sphere, model, sc), cull_cam_pos, proj_scale);
-    if (parent_err_px <= error_threshold &&
-        (!has_bypass ||
-         (vm_group_state(own_group_id, page_table, u.group_bits_word_offset) & 2u) == 0u))
-      return;
+    float parent_error = ::std::bit_cast<float>(clusters_raw[hot_base + 4u]);
+    vm_vec4 w_parent = vm_transform_sphere(parent_sphere, model, sc);
+    parent_err_px = vm_project_error(parent_error * sc, w_parent, cull_cam_pos, proj_scale);
+    if (parent_err_px <= error_threshold) {
+      if (!has_bypass ||
+          (vm_group_state(own_group_id, page_table, u.group_bits_word_offset) & 2u) == 0u)
+        return;
+    }
 
     unsigned cold_base = total_clusters * 6u + cid * 14u;
-    unsigned page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
-    unsigned slot = page_table[page_id];
-    bool own_grp_ready =
-        (vm_group_state(own_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u;
+    page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
+    slot = page_table[page_id];
+    unsigned own_state = vm_group_state(own_group_id, page_table, u.group_bits_word_offset);
+    bool own_grp_ready = (own_state & 1u) != 0u;
     if (slot == vm_page_not_resident_u && own_grp_ready)
       return;
     bool is_ready = (slot != vm_page_not_resident_u) && own_grp_ready;
-
-    vm_vec4 own_sphere(
-        ::std::bit_cast<float>(clusters_raw[cold_base + 4u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 5u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 6u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 7u]));
-    unsigned normal_cone = clusters_raw[cold_base + 9u];
-    unsigned child_group_id = clusters_raw[cold_base + 11u];
-    float own_err_px = vm_project_error(::std::bit_cast<float>(clusters_raw[cold_base + 8u]) * sc,
-                                        vm_transform_sphere(own_sphere, model, sc), cull_cam_pos,
-                                        proj_scale);
-    bool child_ready = child_group_id != vm_invalid_group_u &&
-        (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u;
-    bool wants_finer = child_group_id != vm_invalid_group_u &&
-        (own_err_px > error_threshold ||
-         (has_bypass &&
-          (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 2u) != 0u));
-    bool needs_req = (!is_ready && !wants_finer) || (is_ready && wants_finer && !child_ready);
-    bool is_renderable_leaf = is_ready && (!wants_finer || !child_ready);
-    if (!needs_req && !is_renderable_leaf)
-      return;
 
     vm_vec4 cull_sphere(
         ::std::bit_cast<float>(clusters_raw[cold_base + 0u]),
         ::std::bit_cast<float>(clusters_raw[cold_base + 1u]),
         ::std::bit_cast<float>(clusters_raw[cold_base + 2u]),
         ::std::bit_cast<float>(clusters_raw[cold_base + 3u]));
+    vm_vec4 own_sphere(
+        ::std::bit_cast<float>(clusters_raw[cold_base + 4u]),
+        ::std::bit_cast<float>(clusters_raw[cold_base + 5u]),
+        ::std::bit_cast<float>(clusters_raw[cold_base + 6u]),
+        ::std::bit_cast<float>(clusters_raw[cold_base + 7u]));
+    float own_error = ::std::bit_cast<float>(clusters_raw[cold_base + 8u]);
+    unsigned normal_cone = clusters_raw[cold_base + 9u];
+    unsigned child_group_id = clusters_raw[cold_base + 11u];
+    cluster_data_off = clusters_raw[cold_base + 12u];
+    tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
+
+    vm_vec4 w_own = vm_transform_sphere(own_sphere, model, sc);
+    own_err_px = vm_project_error(own_error * sc, w_own, cull_cam_pos, proj_scale);
+    bool wants_finer = child_group_id != vm_invalid_group_u &&
+        (own_err_px > error_threshold ||
+         (has_bypass &&
+       (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 2u) != 0u));
+
     vm_vec4 w_cull = vm_transform_sphere(cull_sphere, model, sc);
-    if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f))
-      return;
-    if ((flags & 2u) != 0u &&
-        vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
-                              cull_cam_pos))
-      return;
-    if (vm_is_occluded_by_hiz(w_cull, hiz, u.hiz_w0, u.hiz_h0, u.max_mip, u.cur_view,
-                              u.cur_proj, u.near_plane, flags))
+
+    if (wants_finer) {
+      if (!is_ready || (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u))
+        return;
+      is_fallback = true;
+    }
+    if (!is_ready && (no_feedback || (waiting_hiz_warmup && !warmup)))
       return;
 
-    if (is_renderable_leaf && page_last_used[page_id] != u.frame_index)
-      page_last_used[page_id] = u.frame_index;
-    if (!needs_req)
+    bool record_stats = !warmup && is_ready && ((flags & 128u) != 0u);
+    if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f)) {
+      if (record_stats)
+        ::gl::atomicAdd(&ctrl->frustum_culled, 1u);
       return;
-    if (!is_ready) {
-      unsigned prio = vm_pack_stream_priority(parent_err_px) | 0x80000000u;
-      if (::gl::atomicMax(&group_requests[own_group_id], prio) == 0u)
-        ::gl::atomicAdd(&ctrl->requested_groups, 1u);
-    } else {
-      unsigned prio = vm_pack_stream_priority(own_err_px);
-      if (::gl::atomicMax(&group_requests[child_group_id], prio) == 0u)
-        ::gl::atomicAdd(&ctrl->requested_groups, 1u);
+    }
+    if ((flags & 2u) != 0u &&
+        vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
+                              cull_cam_pos)) {
+      if (record_stats)
+        ::gl::atomicAdd(&ctrl->backface_culled, 1u);
+      return;
+    }
+    unsigned grp = own_group_id;
+    unsigned prio = 0u;
+    if (!is_ready)
+      prio = vm_pack_stream_priority(parent_err_px) | 0x80000000u;
+    else if (is_fallback) {
+      grp = child_group_id;
+      prio = vm_pack_stream_priority(own_err_px);
+    }
+    if (enable_hiz && prev_hiz_ready &&
+          vm_is_occluded_by_hiz(w_cull, hiz_prev, u.prev_view, u.prev_proj, u.near_plane, flags,
+                                vm_hiz_radius_scale(flags))) {
+      if ((flags & 512u) != 0u) {
+        unsigned occ_idx = ::gl::atomicAdd(&ctrl->occluded_count, 1u);
+        if (occ_idx < u.max_visible)
+          occ_candidates[occ_idx] = vm_occ_candidate{cid, vis_slot, grp, prio};
+      } else if (record_stats) {
+        ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+      }
+      return;
+    }
+
+    if (warmup && vm_is_occluded_by_hiz(w_cull, hiz_prev, u.cur_view, u.cur_proj, u.near_plane, flags, 1.0f))
+      return;
+    if (!no_feedback && (warmup || !waiting_hiz_warmup)) {
+      if (is_ready)
+        ::gl::atomicMax(&page_last_used[page_id], frame_index);
+      if (prio != 0u)
+        vm_request_group(ctrl, group_requests, grp, prio);
+    }
+    if (warmup || !is_ready)
+      return;
+
+    if (vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
+                                clusters_raw, page_pool, visible_list, ctrl)) {
+      if ((flags & 128u) != 0u)
+        vm_record_visible_stats(ctrl, tri_cnt, is_fallback);
     }
   }
+
 };
-using VmWarmupRequestsProgram = ::gl::ComputeProgram<float, VmWarmupRequests>;
+using VmCullSceneProgram = ::gl::ComputeProgram<float, VmCullScene>;
 
 template<typename T>
 struct VmTriCullPrepare {
@@ -1039,6 +941,7 @@ struct VmTriCullPrepare {
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(ctrl, vm_scene_control*);
   BUFFER(tri_cull_args, ::gl::DispatchIndirect*);
+  BUFFER(vis_args, ::gl::MeshTasksIndirect*);
   UNIFORM(tri_phase, unsigned);
   void main() {
     unsigned total = ctrl->total_vis_clusters;
@@ -1047,20 +950,24 @@ struct VmTriCullPrepare {
     unsigned start = tri_phase ? ctrl->p1_vis_count : 0u;
     ctrl->vis_start_idx = start;
     ctrl->clamped_vis_clusters = end;
-    if (!tri_phase)
+    if (!tri_phase) {
       ctrl->p1_vis_count = end;
+      ctrl->total_surv_tris = 0u;
+      vis_args->base_instance = 0u;
+    } else {
+      vis_args->base_instance = ::std::min(ctrl->total_surv_tris, u.max_surv_tris);
+    }
     unsigned cnt = (end > start) ? (end - start) : 0u;
     tri_cull_args->x = ::std::min(cnt, 65535u);
     tri_cull_args->y = 1u;
     tri_cull_args->z = 1u;
-    ctrl->total_surv_tris = 0u;
   }
 };
 using VmTriCullPrepareProgram = ::gl::ComputeProgram<float, VmTriCullPrepare>;
 
 template<typename T>
 struct VmTriCull {
-  COMPUTE_SHADER(VmTriCull, T, 128, 1, 1);
+  COMPUTE_SHADER(VmTriCull, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(visible_list, vm_visible_cluster*);
   BUFFER(page_pool, unsigned*);
@@ -1069,38 +976,21 @@ struct VmTriCull {
   BUFFER(surv_tris, vm_surv_triangle*);
   IMAGE(hiz_cur, ::gl::Image2D);
 
-  SHARED(sm_pos, 256, ::gl::vec4);
-  SHARED(sm_mask, 4, unsigned);
-  SHARED(sm_start, 1, unsigned);
-  SHARED(sm_end, 1, unsigned);
-  SHARED(sm_base, 1, unsigned);
-
-  GROUP_MAIN() {
-    unsigned lid = gl_LocalInvocationIndex;
-    if (lid == 0) {
-      sm_start[0] = ctrl->vis_start_idx;
-      sm_end[0] = ctrl->clamped_vis_clusters;
-    }
-    co_await barrier();
-    unsigned start_cl = sm_start[0];
-    unsigned end_cl = sm_end[0];
+  void main() {
+    unsigned start_cl = ctrl->vis_start_idx;
+    unsigned end_cl = ctrl->clamped_vis_clusters;
     float vp_w = u.viewport_w;
     float vp_h = u.viewport_h;
-    float hiz_wf = static_cast<float>(u.hiz_w0);
-    float hiz_hf = static_cast<float>(u.hiz_h0);
-    float max_mip_f = static_cast<float>(u.max_mip);
-    bool do_tri_hiz = (start_cl == 0u) && (u.use_hiz != 0u) && (u.flags & 16u) != 0u &&
-                      (u.flags & 32u) != 0u && u.hiz_w0 > 0u && u.hiz_h0 > 0u;
+    bool do_tri_hiz = start_cl == 0u && (u.flags & 48u) == 48u &&
+                      (u.flags & 2048u) != 0u;
     unsigned max_surv = u.max_surv_tris;
 
     for (unsigned vis_idx = start_cl + gl_WorkGroupID.x; vis_idx < end_cl;
          vis_idx += 65535u) {
       vm_visible_cluster const vis = visible_list[vis_idx];
-      if (lid < 4u)
-        sm_mask[lid] = 0u;
       unsigned global_inst_idx = vis.global_inst_and_vert & 0x3FFFu;
       unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
-      unsigned tri_count = (vis.inst_and_tri >> 12) & 0xFFu;
+      unsigned tri_count = ::std::min(128u, (vis.inst_and_tri >> 12) & 0xFFu);
       unsigned group_id_plus_1 = (vis.inst_and_tri >> 20) & 31u;
       unsigned data_base_word = vis.data_base_word;
       unsigned h0 = vis.h0, h1 = vis.h1, h2p = vis.h2_packed;
@@ -1111,128 +1001,69 @@ struct VmTriCull {
 
       vm_mat4 mvp = inst_mvp_norm[global_inst_idx];
 
-      for (unsigned vi = lid; vi < vert_count; vi += 128u) {
+      vm_vec4 pos[256];
+      for (unsigned vi = 0; vi < vert_count; ++vi) {
         vm_grid_pos gp = vm_decode_grid_pos(page_pool, data_base_word, vi, vert_bits, cw);
         vm_vec4 cp = mvp * vm_vec4(static_cast<float>(gp.x), static_cast<float>(gp.y),
                                    static_cast<float>(gp.z), 1.0f);
         if (cp.w > 1e-4f) {
           float inv_w = 1.0f / cp.w;
-          sm_pos[vi] = vm_vec4(cp.x * inv_w, cp.y * inv_w, 0.5f * (cp.z * inv_w) + 0.5f,
-                               cp.w);
+          pos[vi] = vm_vec4(cp.x * inv_w, cp.y * inv_w, 0.5f * (cp.z * inv_w) + 0.5f,
+                            cp.w);
         } else {
-          sm_pos[vi] = cp;
+          pos[vi] = cp;
         }
       }
-      co_await barrier();
 
-      bool keep = false;
-      unsigned packed_vis = 0, packed_idx = 0;
-      if (lid < tri_count) {
+      unsigned keep_vis[128], keep_idx[128];
+      unsigned cnt = 0u;
+      for (unsigned t = 0; t < tri_count; ++t) {
         unsigned tri_bits = idx_bits + 2u * tri_delta_bits;
-        unsigned t_bit_pos = tri_bit_off + lid * tri_bits;
+        unsigned t_bit_pos = tri_bit_off + t * tri_bits;
         unsigned t_raw = vm_read_pool_u32(page_pool, data_base_word, t_bit_pos);
         unsigned i0, i1, i2;
         vm_decode_tri_indices(t_raw, idx_bits, tri_delta_bits, i0, i1, i2);
 
-        keep = (i0 < vert_count && i1 < vert_count && i2 < vert_count);
-        if (keep) {
-          vm_vec4 p0 = sm_pos[i0], p1 = sm_pos[i1], p2 = sm_pos[i2];
-          if (p0.w > 1e-4f && p1.w > 1e-4f && p2.w > 1e-4f) {
-            float det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-            if (det <= 0.0f) {
-              keep = false;
-            } else {
-              float min_nx = ::std::min(::std::min(p0.x, p1.x), p2.x);
-              float max_nx = ::std::max(::std::max(p0.x, p1.x), p2.x);
-              float min_ny = ::std::min(::std::min(p0.y, p1.y), p2.y);
-              float max_ny = ::std::max(::std::max(p0.y, p1.y), p2.y);
-              float min_nz = ::std::min(::std::min(p0.z, p1.z), p2.z);
-              float max_nz = ::std::max(::std::max(p0.z, p1.z), p2.z);
-              if (max_nx < -1.0f || min_nx > 1.0f || max_ny < -1.0f || min_ny > 1.0f ||
-                  max_nz < 0.0f || min_nz > 1.0f) {
-                keep = false;
-              } else {
-                float uv_x0 = min_nx * 0.5f + 0.5f;
-                float uv_x1 = max_nx * 0.5f + 0.5f;
-                float uv_y0 = 0.5f + min_ny * 0.5f;
-                float uv_y1 = 0.5f + max_ny * 0.5f;
-                if (::std::ceil(uv_x0 * vp_w - 0.504f) > ::std::floor(uv_x1 * vp_w - 0.496f) ||
-                    ::std::ceil(uv_y0 * vp_h - 0.504f) > ::std::floor(uv_y1 * vp_h - 0.496f)) {
-                  keep = false;
-                } else if (do_tri_hiz) {
-                  float uv_min_x = ::std::clamp(uv_x0, 0.0f, 1.0f);
-                  float uv_max_x = ::std::clamp(uv_x1, 0.0f, 1.0f);
-                  float uv_min_y = ::std::clamp(uv_y0, 0.0f, 1.0f);
-                  float uv_max_y = ::std::clamp(uv_y1, 0.0f, 1.0f);
-                  float rw = (uv_max_x - uv_min_x) * hiz_wf;
-                  float rh = (uv_max_y - uv_min_y) * hiz_hf;
-                  float max_dim = ::std::max(rw, rh);
-                  unsigned mip = 0u, mw = u.hiz_w0, mh = u.hiz_h0;
-                  if (max_dim > 1.0f) {
-                    mip = static_cast<unsigned>(
-                        ::std::clamp(::std::ceil(::std::log2(max_dim)), 1.0f, max_mip_f));
-                    mw = ::std::max(1u, u.hiz_w0 >> mip);
-                    mh = ::std::max(1u, u.hiz_h0 >> mip);
-                  }
-                  unsigned x0 = ::std::min(static_cast<unsigned>(uv_min_x * mw), mw - 1u);
-                  unsigned x1 = ::std::min(static_cast<unsigned>(uv_max_x * mw), mw - 1u);
-                  unsigned y0 = ::std::min(static_cast<unsigned>(uv_min_y * mh), mh - 1u);
-                  unsigned y1 = ::std::min(static_cast<unsigned>(uv_max_y * mh), mh - 1u);
-                  float d0 = ::gl::imageLoad<float>(hiz_cur, mip, x0, y0);
-                  if (min_nz > d0 + (1.0f - d0) * 0.001f + 0.00001f) {
-                    float max_d = d0;
-                    if (x0 != x1 || y0 != y1) {
-                      float d1 = ::gl::imageLoad<float>(hiz_cur, mip, x1, y0);
-                      float d2 = ::gl::imageLoad<float>(hiz_cur, mip, x0, y1);
-                      float d3 = ::gl::imageLoad<float>(hiz_cur, mip, x1, y1);
-                      max_d = ::std::max(::std::max(d0, d1), ::std::max(d2, d3));
-                    }
-                    if (min_nz > max_d + (1.0f - max_d) * 0.001f + 0.00001f)
-                      keep = false;
-                  }
-                }
-              }
-            }
-          }
+        if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
+          continue;
+        vm_vec4 p0 = pos[i0], p1 = pos[i1], p2 = pos[i2];
+        if (p0.w > 1e-4f && p1.w > 1e-4f && p2.w > 1e-4f) {
+          float det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+          if (det <= 0.0f)
+            continue;
+          float x0 = ::std::min({p0.x, p1.x, p2.x}) * 0.5f + 0.5f;
+          float x1 = ::std::max({p0.x, p1.x, p2.x}) * 0.5f + 0.5f;
+          float y0 = ::std::min({p0.y, p1.y, p2.y}) * 0.5f + 0.5f;
+          float y1 = ::std::max({p0.y, p1.y, p2.y}) * 0.5f + 0.5f;
+          float z0 = ::std::min({p0.z, p1.z, p2.z});
+          if (x1 < 0.0f || x0 > 1.0f || y1 < 0.0f || y0 > 1.0f || z0 > 1.0f ||
+              ::std::max({p0.z, p1.z, p2.z}) < 0.0f)
+            continue;
+          if (::std::ceil(x0 * vp_w - 0.504f) > ::std::floor(x1 * vp_w - 0.496f) ||
+              ::std::ceil(y0 * vp_h - 0.504f) > ::std::floor(y1 * vp_h - 0.496f))
+            continue;
+          if (do_tri_hiz && vm_hiz_rect(hiz_cur, ::std::max(x0, 0.0f), ::std::max(y0, 0.0f),
+                                         ::std::min(x1, 1.0f), ::std::min(y1, 1.0f), z0, true))
+            continue;
         }
-        if (keep) {
-          packed_vis = (group_id_plus_1 << 27) | ((vis_idx & 0xFFFFFu) << 7) | (lid & 0x7Fu);
-          packed_idx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10) | ((i2 & 0x3FFu) << 20);
-          ::gl::atomicOr(&sm_mask[lid >> 5], 1u << (lid & 31u));
-        }
+        keep_vis[cnt] = (group_id_plus_1 << 27) | (vis_idx << 7) | t;
+        keep_idx[cnt] = i0 | (i1 << 10) | (i2 << 20);
+        ++cnt;
       }
-      co_await barrier();
-
-      unsigned m0 = sm_mask[0], m1 = sm_mask[1], m2 = sm_mask[2], m3 = sm_mask[3];
-      unsigned c0 = ::std::popcount(m0), c1 = ::std::popcount(m1), c2 = ::std::popcount(m2);
-      unsigned cnt = c0 + c1 + c2 + ::std::popcount(m3);
-      if (lid == 0 && cnt > 0u)
-        sm_base[0] = ::gl::atomicAdd(&ctrl->total_surv_tris, cnt);
-      co_await barrier();
-
-      if (keep) {
-        unsigned w_idx = lid >> 5, bit = lid & 31u;
-        unsigned mask_below = (bit == 0u) ? 0u : ((1u << bit) - 1u);
-        unsigned w_mask = m0, prefix = 0u;
-        if (w_idx == 1u) {
-          w_mask = m1;
-          prefix = c0;
-        } else if (w_idx == 2u) {
-          w_mask = m2;
-          prefix = c0 + c1;
-        } else if (w_idx == 3u) {
-          w_mask = m3;
-          prefix = c0 + c1 + c2;
-        }
-        unsigned dst = sm_base[0] + prefix + ::std::popcount(w_mask & mask_below);
+      if (cnt == 0u)
+        continue;
+      unsigned base = ::gl::atomicAdd(&ctrl->total_surv_tris, cnt);
+      unsigned dropped = 0u;
+      for (unsigned k = 0; k < cnt; ++k) {
+        unsigned dst = base + k;
         if (dst < max_surv)
-          surv_tris[dst] = vm_surv_triangle{packed_vis, packed_idx};
+          surv_tris[dst] = vm_surv_triangle{keep_vis[k], keep_idx[k]};
         else
-          ::gl::atomicAdd(&ctrl->overflow_tris, 1u);
+          ++dropped;
       }
-      co_await barrier();
+      if (dropped != 0u)
+        ::gl::atomicAdd(&ctrl->overflow_tris, dropped);
     }
-    co_return;
   }
 };
 using VmTriCullProgram = ::gl::ComputeProgram<float, VmTriCull>;
@@ -1245,16 +1076,16 @@ struct VmVisFinalize {
   BUFFER(vis_args, ::gl::MeshTasksIndirect*);
   void main() {
     unsigned surv = ::std::min(ctrl->total_surv_tris, u.max_surv_tris);
-    ctrl->surv_total += surv;
-    vis_args->task_count = surv;
-    vis_args->base_instance = 0u;
+    unsigned base = ::std::min(vis_args->base_instance, surv);
+    ctrl->surv_total += surv - base;
+    vis_args->task_count = vm_vis_batch_count(surv - base);
   }
 };
 using VmVisFinalizeProgram = ::gl::ComputeProgram<float, VmVisFinalize>;
 
 template<typename T>
 struct VmCullPhase2 {
-  COMPUTE_SHADER(VmCullPhase2, T, 64, 1, 1);
+  COMPUTE_SHADER(VmCullPhase2, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(clusters_raw, unsigned*);
   BUFFER(page_table, unsigned*);
@@ -1268,13 +1099,20 @@ struct VmCullPhase2 {
   IMAGE(hiz_cur, ::gl::Image2D);
 
   void main() {
-    unsigned cand = gl_GlobalInvocationID.x;
+    unsigned start = gl_WorkGroupID.x * 64u;
+    for (unsigned i = start; i < start + 64u; ++i)
+      select_cluster(i);
+  }
+
+  void select_cluster(unsigned cand) {
     unsigned count = ::std::min(ctrl->occluded_count, u.max_visible);
     if (cand >= count)
       return;
     vm_occ_candidate c = occ_candidates[cand];
     unsigned cid = c.cluster_id;
     unsigned vis_slot = c.global_inst;
+    unsigned group = c.group_id;
+    unsigned prio = c.priority;
     unsigned total_clusters = u.total_clusters;
     unsigned cold_base = total_clusters * 6u + cid * 14u;
     vm_vec4 cull_sphere(
@@ -1284,314 +1122,99 @@ struct VmCullPhase2 {
         ::std::bit_cast<float>(clusters_raw[cold_base + 3u]));
     vm_mesh_instance const& inst = instances[vis_slot];
     vm_vec4 w_cull = vm_transform_sphere(cull_sphere, inst.model, inst.inst_info.x);
-    if (vm_is_occluded_by_hiz(w_cull, hiz_cur, u.hiz_w0, u.hiz_h0, u.max_mip,
-                              u.cur_view, u.cur_proj, u.near_plane, u.flags)) {
-      ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+    bool ready = (prio & 0x80000000u) == 0u;
+    if (vm_is_occluded_by_hiz(w_cull, hiz_cur, u.cur_view, u.cur_proj, u.near_plane, u.flags,
+                              1.0f)) {
+      if (ready && (u.flags & 128u) != 0u)
+        ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+      return;
+    }
+    bool no_feedback = (u.flags & 1024u) != 0u;
+    if (!ready) {
+      if (!no_feedback)
+        vm_request_group(ctrl, group_requests, group, prio);
       return;
     }
 
     unsigned page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
-    unsigned child_group_id = clusters_raw[cold_base + 11u];
     unsigned cluster_data_off = clusters_raw[cold_base + 12u];
     unsigned tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
+    if (!no_feedback)
+      ::gl::atomicMax(&page_last_used[page_id], u.frame_index);
+
+    bool is_fallback = prio != 0u;
+    if (is_fallback && !no_feedback)
+      vm_request_group(ctrl, group_requests, group, prio);
+
     unsigned slot = page_table[page_id];
-    unsigned frame_index = u.frame_index;
-    if (page_last_used[page_id] != frame_index)
-      page_last_used[page_id] = frame_index;
-
-    bool is_fallback = c.is_fallback != 0u;
-    if (is_fallback && child_group_id != vm_invalid_group_u) {
-      float own_err_px = ::std::bit_cast<float>(c.own_err_bits);
-      unsigned prio = vm_pack_stream_priority(own_err_px);
-      unsigned prev = ::gl::atomicMax(&group_requests[child_group_id], prio);
-      if (prev == 0u)
-        ::gl::atomicAdd(&ctrl->requested_groups, 1u);
-    }
-
-    unsigned max_vis = u.max_visible;
-    unsigned vis_idx = ::gl::atomicAdd(&ctrl->total_vis_clusters, 1u);
-    if (vis_idx >= max_vis)
+    if (!vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
+                                 clusters_raw, page_pool, visible_list, ctrl))
       return;
     ::gl::atomicAdd(&ctrl->phase2_rescued, 1u);
-
-    unsigned page_stride_words = u.page_stride_words;
-    unsigned cluster_base_word = slot * page_stride_words + cluster_data_off;
-    bool has_uvs = u.has_uvs != 0u;
-    unsigned h0 = page_pool[cluster_base_word + 0u];
-    unsigned h1 = page_pool[cluster_base_word + 1u];
-    unsigned h2 = page_pool[cluster_base_word + 2u];
-    unsigned uv_min = 0, bu = 0, bv = 0;
-    if (has_uvs) {
-      uv_min = page_pool[cluster_base_word + 3u];
-      unsigned h4 = page_pool[cluster_base_word + 4u];
-      bu = h4 & 31u;
-      bv = (h4 >> 5) & 31u;
-    }
-    unsigned bx = (h1 >> 16) & 31u, by = (h1 >> 21) & 31u, bz = (h1 >> 26) & 31u;
-    unsigned vert_bits = bx + by + bz + (has_uvs ? 16u : 22u) + bu + bv;
-    unsigned h2_packed = (h2 & 0xFFFF00FFu) | ((vert_bits & 0xFFu) << 8);
-    unsigned data_base_word = cluster_base_word + (has_uvs ? 5u : 3u);
-    unsigned global_inst_idx = u.global_inst_offset + vis_slot;
-    unsigned group_id_plus_1 = (u.group_index + 1u) & 31u;
-    unsigned vert_count = clusters_raw[cold_base + 13u] & 0xFFFFu;
-
-    visible_list[vis_idx].cluster_id = cid;
-    visible_list[vis_idx].global_inst_and_vert =
-        ((bu & 31u) << 23) | ((vert_count & 511u) << 14) | (global_inst_idx & 0x3FFFu);
-    visible_list[vis_idx].inst_and_tri =
-        ((bv & 31u) << 25) | (group_id_plus_1 << 20) | ((tri_cnt & 0xFFu) << 12) |
-        (vis_slot & 0xFFFu);
-    visible_list[vis_idx].data_base_word = data_base_word;
-    visible_list[vis_idx].h0 = h0;
-    visible_list[vis_idx].h1 = h1;
-    visible_list[vis_idx].h2_packed = h2_packed;
-    visible_list[vis_idx].uv_min = uv_min;
-
-    if ((u.flags & 128u) != 0u) {
-      ::gl::atomicAdd(&ctrl->visible_clusters, 1u);
-      ::gl::atomicAdd(&ctrl->visible_triangles, tri_cnt);
-    }
+    if ((u.flags & 128u) != 0u)
+      vm_record_visible_stats(ctrl, tri_cnt, is_fallback);
   }
 };
 using VmCullPhase2Program = ::gl::ComputeProgram<float, VmCullPhase2>;
 
-template<typename T>
-struct VmShadowCull {
-  COMPUTE_SHADER(VmShadowCull, T, 64, 1, 1);
-  UNIFORM(u, vm_scene_uniforms);
-  BUFFER(clusters_raw, unsigned*);
-  BUFFER(page_table, unsigned*);
-  BUFFER(instances, vm_mesh_instance*);
-  BUFFER(shadow_visible_list, vm_visible_cluster*);
-  BUFFER(ctrl, vm_scene_control*);
-  BUFFER(page_pool, unsigned*);
-
-  void main() {
-    unsigned cid = gl_GlobalInvocationID.x;
-    unsigned vis_slot = gl_GlobalInvocationID.y;
-    unsigned total_clusters = u.total_clusters;
-    unsigned instance_count = static_cast<unsigned>(u.instance_count);
-    if (cid >= total_clusters || vis_slot >= instance_count)
-      return;
-
-    unsigned flags = u.flags;
-    unsigned shadow_stop_lod = u.shadow_stop_lod;
-    unsigned hot_base = cid * 6u;
-    unsigned lod_and_group = clusters_raw[hot_base + 5u];
-    unsigned own_lod = lod_and_group & 0xFFu;
-    unsigned own_group_id = (lod_and_group >> 8) & 0xFFFFFFu;
-    if (shadow_stop_lod > 0u && own_lod < shadow_stop_lod)
-      return;
-    bool has_bypass = (flags & 256u) != 0u && shadow_stop_lod == 0u;
-
-    vm_mesh_instance const& inst = instances[vis_slot];
-    float sc = inst.inst_info.x;
-    float error_threshold = u.shadow_error_threshold;
-    float proj_scale = u.shadow_proj_scale;
-
-    float parent_error = ::std::bit_cast<float>(clusters_raw[hot_base + 4u]);
-    float parent_err_px;
-    if (parent_error > 1e20f)
-      parent_err_px = 1e20f;
-    else if (parent_error < 0.0f)
-      parent_err_px = 0.0f;
-    else
-      parent_err_px = parent_error * sc * proj_scale;
-    if (parent_err_px <= error_threshold) {
-      if (!has_bypass ||
-          (vm_group_state(own_group_id, page_table, u.group_bits_word_offset) & 2u) == 0u)
-        return;
-    }
-
-    unsigned cold_base = total_clusters * 6u + cid * 14u;
-    unsigned page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
-    unsigned slot = page_table[page_id];
-    unsigned own_state = vm_group_state(own_group_id, page_table, u.group_bits_word_offset);
-    if (slot == vm_page_not_resident_u || (own_state & 1u) == 0u)
-      return;
-
-    unsigned child_group_id = clusters_raw[cold_base + 11u];
-    float own_error = ::std::bit_cast<float>(clusters_raw[cold_base + 8u]);
-    float own_err_px;
-    if (own_error < 0.0f)
-      own_err_px = 0.0f;
-    else if (own_error > 1e20f)
-      own_err_px = 1e20f;
-    else
-      own_err_px = own_error * sc * proj_scale;
-    bool wants_finer = child_group_id != vm_invalid_group_u &&
-        (shadow_stop_lod == 0u || own_lod > shadow_stop_lod) &&
-        (own_err_px > error_threshold ||
-         (has_bypass &&
-          (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 2u) != 0u));
-    if (wants_finer &&
-        (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u)
-      return;
-
-    vm_vec4 cull_sphere(
-        ::std::bit_cast<float>(clusters_raw[cold_base + 0u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 1u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 2u]),
-        ::std::bit_cast<float>(clusters_raw[cold_base + 3u]));
-    vm_vec4 w_cull = vm_transform_sphere(cull_sphere, inst.model, sc);
-    if (!vm_sphere_in_frustum(w_cull, u.shadow_planes, 1.0f))
-      return;
-
-    unsigned cluster_data_off = clusters_raw[cold_base + 12u];
-    unsigned tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
-    vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
-                            clusters_raw, page_pool, shadow_visible_list, ctrl);
-  }
-};
-using VmShadowCullProgram = ::gl::ComputeProgram<float, VmShadowCull>;
-
-template<typename T>
-struct VmShadowTriCull {
-  COMPUTE_SHADER(VmShadowTriCull, T, 128, 1, 1);
-  UNIFORM(u, vm_scene_uniforms);
-  BUFFER(visible_list, vm_visible_cluster*);
-  BUFFER(page_pool, unsigned*);
-  BUFFER(ctrl, vm_scene_control*);
-  BUFFER(surv_tris, vm_surv_triangle*);
-
-  SHARED(sm_mask, 4, unsigned);
-  SHARED(sm_start, 1, unsigned);
-  SHARED(sm_end, 1, unsigned);
-  SHARED(sm_base, 1, unsigned);
-
-  GROUP_MAIN() {
-    unsigned lid = gl_LocalInvocationIndex;
-    if (lid == 0) {
-      sm_start[0] = ctrl->vis_start_idx;
-      sm_end[0] = ctrl->clamped_vis_clusters;
-    }
-    co_await barrier();
-    unsigned start_cl = sm_start[0];
-    unsigned end_cl = sm_end[0];
-    unsigned max_surv = u.max_surv_tris;
-
-    for (unsigned vis_idx = start_cl + gl_WorkGroupID.x; vis_idx < end_cl;
-         vis_idx += 65535u) {
-      vm_visible_cluster const vis = visible_list[vis_idx];
-      if (lid < 4u)
-        sm_mask[lid] = 0u;
-      co_await barrier();
-      unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
-      unsigned tri_count = (vis.inst_and_tri >> 12) & 0xFFu;
-      unsigned group_id_plus_1 = (vis.inst_and_tri >> 20) & 31u;
-      unsigned data_base_word = vis.data_base_word;
-      vm_cluster_words cw = vm_parse_cluster_words(vis.h0, vis.h1, vis.h2_packed);
-      unsigned idx_bits = cw.idx_bits, tri_delta_bits = cw.tri_delta_bits;
-      unsigned tri_bits = idx_bits + 2u * tri_delta_bits;
-
-      bool keep = false;
-      unsigned packed_vis = 0, packed_idx = 0;
-      if (lid < tri_count) {
-        unsigned t_bit_pos = cw.tri_bit_off + lid * tri_bits;
-        unsigned t_raw = vm_read_pool_u32(page_pool, data_base_word, t_bit_pos);
-        unsigned i0, i1, i2;
-        vm_decode_tri_indices(t_raw, idx_bits, tri_delta_bits, i0, i1, i2);
-        keep = (i0 < vert_count && i1 < vert_count && i2 < vert_count);
-        if (keep) {
-          packed_vis = (group_id_plus_1 << 27) | ((vis_idx & 0xFFFFFu) << 7) |
-                       (lid & 0x7Fu);
-          packed_idx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10) | ((i2 & 0x3FFu) << 20);
-          ::gl::atomicOr(&sm_mask[lid >> 5], 1u << (lid & 31u));
-        }
-      }
-      co_await barrier();
-
-      unsigned m0 = sm_mask[0], m1 = sm_mask[1], m2 = sm_mask[2], m3 = sm_mask[3];
-      unsigned c0 = ::std::popcount(m0), c1 = ::std::popcount(m1), c2 = ::std::popcount(m2);
-      unsigned cnt = c0 + c1 + c2 + ::std::popcount(m3);
-      if (lid == 0 && cnt > 0u)
-        sm_base[0] = ::gl::atomicAdd(&ctrl->total_surv_tris, cnt);
-      co_await barrier();
-
-      if (keep) {
-        unsigned w_idx = lid >> 5, bit = lid & 31u;
-        unsigned mask_below = (bit == 0u) ? 0u : ((1u << bit) - 1u);
-        unsigned w_mask = m0, prefix = 0u;
-        if (w_idx == 1u) {
-          w_mask = m1;
-          prefix = c0;
-        } else if (w_idx == 2u) {
-          w_mask = m2;
-          prefix = c0 + c1;
-        } else if (w_idx == 3u) {
-          w_mask = m3;
-          prefix = c0 + c1 + c2;
-        }
-        unsigned dst = sm_base[0] + prefix + ::std::popcount(w_mask & mask_below);
-        if (dst < max_surv)
-          surv_tris[dst] = vm_surv_triangle{packed_vis, packed_idx};
-        else
-          ::gl::atomicAdd(&ctrl->overflow_tris, 1u);
-      }
-      co_await barrier();
-    }
-    co_return;
-  }
-};
-using VmShadowTriCullProgram = ::gl::ComputeProgram<float, VmShadowTriCull>;
 
 template<typename T>
 struct VmTileClassify {
-  COMPUTE_SHADER(VmTileClassify, T, 8, 8, 1);
+  COMPUTE_SHADER(VmTileClassify, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(vis_buf, unsigned*);
   BUFFER(tile_list, unsigned*);
   BUFFER(tile_args, ::gl::MeshTasksIndirect*);
 
-  SHARED(sm_asset_mask, 1, unsigned);
-
-  GROUP_MAIN() {
-    unsigned px = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x;
-    unsigned py = gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y;
-    if (gl_LocalInvocationIndex == 0)
-      sm_asset_mask[0] = 0u;
-    co_await barrier();
-
+  void main() {
     unsigned width = static_cast<unsigned>(u.viewport_w);
     unsigned height = static_cast<unsigned>(u.viewport_h);
-    if (px < width && py < height) {
-      unsigned v = vis_buf[py * width + px];
-      if (v != 0u) {
-        unsigned g_idx = (v >> 27);
-        if (g_idx != 0u && g_idx <= 32u)
-          ::gl::atomicOr(&sm_asset_mask[0], 1u << (g_idx - 1u));
+    unsigned base_x = gl_WorkGroupID.x * 8u;
+    unsigned base_y = gl_WorkGroupID.y * 8u;
+    unsigned mask = 0u;
+    for (unsigned ly = 0; ly < 8u && base_y + ly < height; ++ly)
+      for (unsigned lx = 0; lx < 8u && base_x + lx < width; ++lx) {
+        unsigned v = vis_buf[(base_y + ly) * width + base_x + lx];
+        if (v != 0u) {
+          unsigned g_idx = (v >> 27);
+          if (g_idx != 0u && g_idx <= 32u)
+            mask |= 1u << (g_idx - 1u);
+        }
       }
-    }
-    co_await barrier();
-
-    unsigned lid = gl_LocalInvocationIndex;
-    if (lid < 32u) {
-      unsigned mask = sm_asset_mask[0];
+    unsigned tile_stride = ((width + 7u) >> 3u) * ((height + 7u) >> 3u);
+    for (unsigned lid = 0; lid < 32u; ++lid) {
       if (((mask >> lid) & 1u) != 0u) {
-        unsigned tiles_x = (width + 7u) >> 3u;
-        unsigned tiles_y = (height + 7u) >> 3u;
-        unsigned tile_stride = tiles_x * tiles_y;
         unsigned slot = ::gl::atomicAdd(&tile_args[lid].task_count, 1u);
         if (slot < tile_stride)
           tile_list[lid * tile_stride + slot] = (gl_WorkGroupID.x << 16) | gl_WorkGroupID.y;
       }
     }
-    co_return;
   }
 };
 using VmTileClassifyProgram = ::gl::ComputeProgram<float, VmTileClassify>;
 
+template<typename Shader>
+void vm_screen_tile(Shader& shader) {
+  unsigned x0 = shader.gl_WorkGroupID.x * 8u;
+  unsigned y0 = shader.gl_WorkGroupID.y * 8u;
+  for (unsigned y = y0; y < y0 + 8u; ++y)
+    for (unsigned x = x0; x < x0 + 8u; ++x)
+      shader.pixel(x, y);
+}
+
 template<typename T>
 struct VmGtaoCompute {
-  COMPUTE_SHADER(VmGtaoCompute, T, 8, 8, 1);
+  COMPUTE_SHADER(VmGtaoCompute, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
-  IMAGE(depth, ::gl::Image2D);
+  BUFFER(depth_buf, float const*);
   BUFFER(ao_out, float*);
   BUFFER(z_out, float*);
 
   void main() {
-    unsigned gx = gl_GlobalInvocationID.x;
-    unsigned gy = gl_GlobalInvocationID.y;
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned gx, unsigned gy) {
     unsigned half_w = u.ao_half_w;
     unsigned half_h = u.ao_half_h;
     if (gx >= half_w || gy >= half_h)
@@ -1600,7 +1223,7 @@ struct VmGtaoCompute {
     unsigned h = static_cast<unsigned>(u.viewport_h);
     unsigned sx = ::std::min(2u * gx, w - 1u);
     unsigned py = ::std::min(2u * gy, h - 1u);
-    float d = ::gl::imageLoad<float>(depth, 0, sx, h - 1u - py);
+    float d = depth_buf[(h - 1u - py) * w + sx];
     if (d >= 0.99999f) {
       ao_out[gy * half_w + gx] = 1.0f;
       z_out[gy * half_w + gx] = 65500.0f;
@@ -1627,7 +1250,7 @@ struct VmGtaoCompute {
     auto z_at_color = [&](int cx, int cy) -> float {
       unsigned px = cx < 0 ? 0u : (unsigned(cx) >= w ? w - 1u : unsigned(cx));
       unsigned pyy = cy < 0 ? 0u : (unsigned(cy) >= h ? h - 1u : unsigned(cy));
-      return vm_lin_depth(::gl::imageLoad<float>(depth, 0, px, h - 1u - pyy), u.inv_proj);
+      return vm_lin_depth(depth_buf[(h - 1u - pyy) * w + px], u.inv_proj);
     };
     float z_l = z_at_color(int(2u * gx) - 1, int(2u * gy));
     float z_r = z_at_color(int(2u * gx) + 1, int(2u * gy));
@@ -1656,10 +1279,11 @@ struct VmGtaoCompute {
                      0.095f);
 
     float jitter = vm_ign(float(gx), float(gy));
-    float base_angle = jitter * 3.14159265f;
     float aspect = float(w) / ::std::max(float(h), 1.0f);
-    float rot_x = ::std::cos(base_angle);
-    float rot_y = ::std::sin(base_angle);
+    unsigned ti = unsigned(jitter * 32.0f) & 63u;
+    vm_trig64 const& tr = vm_trig64_tab();
+    float rot_x = tr.c[ti];
+    float rot_y = tr.s[ti];
     float occ_sum = 0.0f;
     float base_px = uv_x * float(w);
     float base_py = uv_y * float(h);
@@ -1681,8 +1305,7 @@ struct VmGtaoCompute {
             continue;
           unsigned tpx = static_cast<unsigned>(tx);
           unsigned tpy = static_cast<unsigned>(ty);
-          float sz = vm_lin_depth(
-              ::gl::imageLoad<float>(depth, 0, tpx, h - 1u - tpy), u.inv_proj);
+          float sz = vm_lin_depth(depth_buf[(h - 1u - tpy) * w + tpx], u.inv_proj);
           if (sz >= 60000.0f)
             continue;
           float ndc_tx = base_ndc_x + sgn * dir_ndc_x * s2;
@@ -1722,7 +1345,7 @@ using VmGtaoComputeProgram = ::gl::ComputeProgram<float, VmGtaoCompute>;
 
 template<typename T>
 struct VmGtaoBlur {
-  COMPUTE_SHADER(VmGtaoBlur, T, 8, 8, 1);
+  COMPUTE_SHADER(VmGtaoBlur, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(ao_in, float const*);
   BUFFER(z_in, float const*);
@@ -1730,8 +1353,10 @@ struct VmGtaoBlur {
   UNIFORM(dir, unsigned);
 
   void main() {
-    unsigned gx = gl_GlobalInvocationID.x;
-    unsigned gy = gl_GlobalInvocationID.y;
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned gx, unsigned gy) {
     unsigned half_w = u.ao_half_w;
     unsigned half_h = u.ao_half_h;
     if (gx >= half_w || gy >= half_h)
@@ -1776,27 +1401,34 @@ using VmGtaoBlurProgram = ::gl::ComputeProgram<float, VmGtaoBlur>;
 
 template<typename T>
 struct VmVolMarch {
-  COMPUTE_SHADER(VmVolMarch, T, 8, 8, 1);
+  COMPUTE_SHADER(VmVolMarch, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
-  IMAGE(depth, ::gl::Image2D);
+  BUFFER(depth_buf, float const*);
   BUFFER(shadow_map, float const*);
   BUFFER(vol_out, float*);
 
   void main() {
-    unsigned gx = gl_GlobalInvocationID.x;
-    unsigned gy = gl_GlobalInvocationID.y;
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned gx, unsigned gy) {
     unsigned full_w = static_cast<unsigned>(u.viewport_w);
     unsigned full_h = static_cast<unsigned>(u.viewport_h);
     unsigned half_w = (full_w + 1u) >> 1u;
     unsigned half_h = (full_h + 1u) >> 1u;
     if (gx >= half_w || gy >= half_h)
       return;
-    unsigned px = ::std::min(2u * gx, full_w - 1u);
-    unsigned py = ::std::min(2u * gy, full_h - 1u);
-    float d = ::gl::imageLoad<float>(depth, 0, px, full_h - 1u - py);
+    float uc = (float(gx) + 0.5f) / float(half_w);
+    float vc = (float(gy) + 0.5f) / float(half_h);
+    float fpx = uc * float(full_w);
+    float fpy = vc * float(full_h);
+    unsigned sx = ::std::min(full_w - 1u, static_cast<unsigned>(fpx));
+    unsigned sy = ::std::min(full_h - 1u, static_cast<unsigned>(fpy));
+    float d = depth_buf[(full_h - 1u - sy) * full_w + sx];
+    unsigned o = (gy * half_w + gx) * 4u;
 
-    float ndc_x = (float(px) + 0.5f) / float(full_w) * 2.0f - 1.0f;
-    float ndc_y = 1.0f - (float(py) + 0.5f) / float(full_h) * 2.0f;
+    float ndc_x = uc * 2.0f - 1.0f;
+    float ndc_y = 1.0f - vc * 2.0f;
     float dc = ::std::min(d, 0.99995f);
     vm_vec4 p_hit = u.inv_view_proj * vm_vec4(ndc_x, ndc_y, 2.0f * dc - 1.0f, 1.0f);
     vm_vec3 world_hit(p_hit.x / p_hit.w, p_hit.y / p_hit.w, p_hit.z / p_hit.w);
@@ -1812,7 +1444,7 @@ struct VmVolMarch {
     float phase =
         (1.0f - g2) / (4.0f * 3.14159265f * denom * ::std::sqrt(denom)) * 1.55f + 0.07f;
 
-    float jitter = vm_ign(float(px), float(py));
+    float jitter = vm_ign(fpx, fpy);
     int num_steps = 20;
     float dt = march_dist / float(num_steps);
     float strength = u.scene_info.z;
@@ -1821,43 +1453,80 @@ struct VmVolMarch {
     vm_vec4 s_dir = u.shadow_view_proj * vm_vec4(ray_dir * dt, 0.0f);
     float suv_x = s_cam.x * 0.5f + 0.5f + s_dir.x * 0.5f * jitter;
     float suv_y = 0.5f - s_cam.y * 0.5f - s_dir.y * 0.5f * jitter;
-    float ref_z = 0.5f * s_cam.z + 0.5f - 0.0008f + 0.5f * s_dir.z * jitter;
+    float ref_z = 0.5f * s_cam.z + 0.5f - 0.0004f + 0.5f * s_dir.z * jitter;
     float uv_dir_x = s_dir.x * 0.5f;
     float uv_dir_y = -s_dir.y * 0.5f;
     float d_dir = 0.5f * s_dir.z;
     vm_vec3 w_step = ray_dir * dt;
-    vm_vec3 wp(u.cam_pos.x + w_step.x * jitter, u.cam_pos.y + w_step.y * jitter,
-               u.cam_pos.z + w_step.z * jitter);
+
+    float clip_o[3] = {suv_x, suv_y, ref_z};
+    float clip_d[3] = {uv_dir_x, uv_dir_y, d_dir};
+    float clip_lo[3] = {0.005f, 0.005f, 0.5f};
+    float clip_hi[3] = {0.995f, 0.995f, 1.0f};
+    float t_lo = 0.0f;
+    float t_hi = float(num_steps - 1);
+    bool dead = false;
+    for (int ax = 0; ax < 3; ++ax) {
+      float cd = clip_d[ax];
+      float co = clip_o[ax];
+      if (::std::abs(cd) < 1e-7f) {
+        if (co < clip_lo[ax] || co > clip_hi[ax]) {
+          dead = true;
+          break;
+        }
+      } else {
+        float inv = 1.0f / cd;
+        float t0 = (clip_lo[ax] - co) * inv;
+        float t1 = (clip_hi[ax] - co) * inv;
+        t_lo = ::std::max(t_lo, ::std::min(t0, t1));
+        t_hi = ::std::min(t_hi, ::std::max(t0, t1));
+      }
+    }
+    int i_start = ::std::max(0, static_cast<int>(::std::ceil(t_lo)));
+    int i_end = ::std::min(num_steps - 1, static_cast<int>(::std::floor(t_hi)));
+    if (dead || i_start > i_end) {
+      vol_out[o + 0] = 0.0f;
+      vol_out[o + 1] = 0.0f;
+      vol_out[o + 2] = 0.0f;
+      vol_out[o + 3] = 1.0f;
+      return;
+    }
+
+    float fi = float(i_start);
+    suv_x += uv_dir_x * fi;
+    suv_y += uv_dir_y * fi;
+    ref_z += d_dir * fi;
+    vm_vec3 wp(u.cam_pos.x + w_step.x * (jitter + fi),
+               u.cam_pos.y + w_step.y * (jitter + fi),
+               u.cam_pos.z + w_step.z * (jitter + fi));
 
     unsigned sw = u.shadow_map_w;
     unsigned sh = u.shadow_map_h;
     float accum = 0.0f;
-    for (int i = 0; i < num_steps; ++i) {
-      if (suv_x >= 0.005f && suv_x <= 0.995f && suv_y >= 0.005f && suv_y <= 0.995f &&
-          ref_z >= 0.0f && ref_z <= 1.0f) {
-        unsigned tx = ::std::min(sw - 1u, static_cast<unsigned>(suv_x * float(sw)));
-        unsigned ry = static_cast<unsigned>(suv_y * float(sh));
-        if (ry >= sh)
-          ry = sh - 1u;
-        float stored = shadow_map[(sh - 1u - ry) * sw + tx];
-      if (stored >= ref_z) {
-        float h_dens = ::std::exp(-::std::max(wp.y - 0.5f, 0.0f) * 0.048f);
+    float dens_ratio = ::std::exp(-w_step.y * 0.048f);
+    float dens = ::std::exp(-::std::max(wp.y - 0.5f, 0.0f) * 0.048f);
+    for (int i = i_start; i <= i_end; ++i) {
+      float weight = vm_shadow_tap(shadow_map, sw, sh, suv_x, suv_y, ref_z);
+      if (weight > 0.001f) {
         float zone = smoothstep(-28.0f, -10.0f, wp.z) * (1.0f - smoothstep(4.0f, 20.0f, wp.z));
-        accum += h_dens * (0.28f + 1.45f * zone);
-      }
+        accum += weight * dens * (0.28f + 1.45f * zone);
       }
       suv_x += uv_dir_x;
       suv_y += uv_dir_y;
       ref_z += d_dir;
       wp.x += w_step.x;
-      wp.y += w_step.y;
       wp.z += w_step.z;
+      float prev_y = wp.y;
+      wp.y += w_step.y;
+      if (wp.y > 0.5f)
+        dens = prev_y > 0.5f ? dens * dens_ratio : ::std::exp(-(wp.y - 0.5f) * 0.048f);
+      else
+        dens = 1.0f;
     }
 
     float beam_strength = accum * dt * phase * strength;
     float m = ::std::min(beam_strength, 1.15f);
     vm_vec3 beam_col(u.beam_color.x, u.beam_color.y, u.beam_color.z);
-    unsigned o = (gy * half_w + gx) * 4u;
     vol_out[o + 0] = beam_col.x * m;
     vol_out[o + 1] = beam_col.y * m;
     vol_out[o + 2] = beam_col.z * m;
@@ -1867,20 +1536,22 @@ struct VmVolMarch {
 using VmVolMarchProgram = ::gl::ComputeProgram<float, VmVolMarch>;
 
 struct VmVisPayload {
-  unsigned packed_vis;
-  unsigned packed_idx;
+  unsigned batch_start;
+  unsigned batch_valid;
 };
 
 template<typename T>
 struct VmVisTask {
   TASK_SHADER_EMIT(VmVisTask, T);
   TASK_PAYLOAD(VmVisPayload);
-  UNIFORM(surv_tris, vm_surv_triangle*);
+  UNIFORM(u, vm_scene_uniforms);
+  UNIFORM(ctrl, vm_scene_control*);
   void main() {
-    unsigned idx = gl_BaseInstance + gl_WorkGroupID.x;
-    vm_surv_triangle s = surv_tris[idx];
-    taskPayloadSharedEXT.packed_vis = s.packed_vis;
-    taskPayloadSharedEXT.packed_idx = s.packed_idx;
+    unsigned offset = gl_WorkGroupID.x * kVmVisBatch;
+    unsigned remain = ::std::min(ctrl->total_surv_tris, u.max_surv_tris) - gl_BaseInstance;
+    taskPayloadSharedEXT.batch_start = gl_BaseInstance + offset;
+    unsigned valid = remain - offset;
+    taskPayloadSharedEXT.batch_valid = valid < kVmVisBatch ? valid : kVmVisBatch;
     EmitMeshTasks(1, 1, 1);
   }
 };
@@ -1889,8 +1560,9 @@ template<typename T>
 struct VmVisMesh {
   MESH_SHADER(VmVisMesh, T);
   MESH_PAYLOAD(VmVisPayload);
-  static constexpr std::size_t gl_MaxVertices = 3;
+  static constexpr std::size_t gl_MaxVertices = 3 * kVmVisBatch;
   UNIFORM(u, vm_scene_uniforms);
+  UNIFORM(surv_tris, vm_surv_triangle*);
   UNIFORM(visible_list, vm_visible_cluster const*);
   UNIFORM(page_pool, unsigned const*);
   UNIFORM(inst_mvp_norm, vm_mat4 const*);
@@ -1898,32 +1570,36 @@ struct VmVisMesh {
 
   void
   main() {
-    unsigned packed_vis = taskPayloadSharedEXT.packed_vis;
-    unsigned packed_idx = taskPayloadSharedEXT.packed_idx;
-    unsigned vis_idx = (packed_vis >> 7) & 0xFFFFFu;
-    vm_visible_cluster const vis = visible_list[vis_idx];
-    unsigned mvp_idx = vis.global_inst_and_vert & 0x3FFFu;
-    unsigned data_base_word = vis.data_base_word;
-    unsigned h0 = vis.h0, h1 = vis.h1;
-    unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
-    unsigned l0 = packed_idx & 0x3FFu, l1 = (packed_idx >> 10u) & 0x3FFu,
-            l2 = (packed_idx >> 20u) & 0x3FFu;
-    if (l0 >= vert_count || l1 >= vert_count || l2 >= vert_count) {
-      gl_VertexCount = 0;
-      return;
+    unsigned start = taskPayloadSharedEXT.batch_start;
+    unsigned valid = taskPayloadSharedEXT.batch_valid;
+    unsigned out = 0;
+    for (unsigned k = 0; k < valid; ++k) {
+      vm_surv_triangle s = surv_tris[start + k];
+      unsigned packed_vis = s.packed_vis;
+      unsigned packed_idx = s.packed_idx;
+      unsigned vis_idx = (packed_vis >> 7) & 0xFFFFFu;
+      vm_visible_cluster const vis = visible_list[vis_idx];
+      unsigned mvp_idx = vis.global_inst_and_vert & 0x3FFFu;
+      unsigned data_base_word = vis.data_base_word;
+      unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
+      unsigned l0 = packed_idx & 0x3FFu, l1 = (packed_idx >> 10u) & 0x3FFu,
+               l2 = (packed_idx >> 20u) & 0x3FFu;
+      if (l0 >= vert_count || l1 >= vert_count || l2 >= vert_count)
+        continue;
+      vm_cluster_words cw = vm_parse_cluster_words(vis.h0, vis.h1, vis.h2_packed);
+      vm_mat4 mvp = inst_mvp_norm[mvp_idx];
+      unsigned locals[3] = {l0, l1, l2};
+      for (unsigned corner = 0; corner < 3; ++corner) {
+        vm_grid_pos gp =
+            vm_decode_grid_pos(page_pool, data_base_word, locals[corner], cw.vert_bits, cw);
+        gl_Position[out + corner] =
+            mvp * vm_vec4(static_cast<float>(gp.x), static_cast<float>(gp.y),
+                          static_cast<float>(gp.z), 1.0f);
+        vis_id[out + corner] = packed_vis;
+      }
+      out += 3u;
     }
-    vm_cluster_words cw = vm_parse_cluster_words(h0, h1, vis.h2_packed);
-    vm_mat4 mvp = inst_mvp_norm[mvp_idx];
-    unsigned locals[3] = {l0, l1, l2};
-
-    for (unsigned corner = 0; corner < 3; ++corner) {
-      vm_grid_pos gp =
-          vm_decode_grid_pos(page_pool, data_base_word, locals[corner], cw.vert_bits, cw);
-      gl_Position[corner] = mvp * vm_vec4(static_cast<float>(gp.x), static_cast<float>(gp.y),
-                                          static_cast<float>(gp.z), 1.0f);
-      vis_id[corner] = packed_vis;
-    }
-    gl_VertexCount = 3;
+    gl_VertexCount = out;
   }
 };
 
@@ -2251,35 +1927,22 @@ struct VmResolveFragment {
                            ::std::clamp((dq1.z * dbdy1 + dq2.z * dbdy2) * (a_ext_q.z * ts), -0.25f, 0.25f));
             vm_vec3 tri_diff(0.0f);
             vm_vec3 tri_perturb(0.0f);
-            if (w_sum.x > 0.0f) {
-              vm_vec4 d = vm_sample_tex_grad(diff_tex, local_pos.z * ts, local_pos.y * ts,
-                                             dlp_dx.z, dlp_dx.y, dlp_dy.z, dlp_dy.y);
-              vm_vec4 nr = vm_sample_tex_grad(norarm_tex, local_pos.z * ts, local_pos.y * ts,
-                                              dlp_dx.z, dlp_dx.y, dlp_dy.z, dlp_dy.y);
-              tri_diff = tri_diff + vm_vec3(d.x, d.y, d.z) * w_sum.x;
+            int const tri_u[3] = {2, 0, 0};
+            int const tri_v[3] = {1, 2, 1};
+            for (int plane = 0; plane < 3; ++plane) {
+              if (w_sum[plane] <= 0.0f)
+                continue;
+              int u_ax = tri_u[plane], v_ax = tri_v[plane];
+              vm_vec4 d = vm_sample_tex_grad(diff_tex, local_pos[u_ax] * ts,
+                                             local_pos[v_ax] * ts, dlp_dx[u_ax], dlp_dx[v_ax],
+                                             dlp_dy[u_ax], dlp_dy[v_ax]);
+              vm_vec4 nr = vm_sample_tex_grad(norarm_tex, local_pos[u_ax] * ts,
+                                              local_pos[v_ax] * ts, dlp_dx[u_ax], dlp_dx[v_ax],
+                                              dlp_dy[u_ax], dlp_dy[v_ax]);
+              tri_diff = tri_diff + vm_vec3(d.x, d.y, d.z) * w_sum[plane];
               float tx = nr.x * 2.0f - 1.0f, ty = nr.y * 2.0f - 1.0f;
-              tri_perturb.y += ty * w_sum.x;
-              tri_perturb.z += tx * w_sum.x;
-            }
-            if (w_sum.y > 0.0f) {
-              vm_vec4 d = vm_sample_tex_grad(diff_tex, local_pos.x * ts, local_pos.z * ts,
-                                             dlp_dx.x, dlp_dx.z, dlp_dy.x, dlp_dy.z);
-              vm_vec4 nr = vm_sample_tex_grad(norarm_tex, local_pos.x * ts, local_pos.z * ts,
-                                              dlp_dx.x, dlp_dx.z, dlp_dy.x, dlp_dy.z);
-              tri_diff = tri_diff + vm_vec3(d.x, d.y, d.z) * w_sum.y;
-              float tx = nr.x * 2.0f - 1.0f, ty = nr.y * 2.0f - 1.0f;
-              tri_perturb.x += tx * w_sum.y;
-              tri_perturb.z += ty * w_sum.y;
-            }
-            if (w_sum.z > 0.0f) {
-              vm_vec4 d = vm_sample_tex_grad(diff_tex, local_pos.x * ts, local_pos.y * ts,
-                                             dlp_dx.x, dlp_dx.y, dlp_dy.x, dlp_dy.y);
-              vm_vec4 nr = vm_sample_tex_grad(norarm_tex, local_pos.x * ts, local_pos.y * ts,
-                                              dlp_dx.x, dlp_dx.y, dlp_dy.x, dlp_dy.y);
-              tri_diff = tri_diff + vm_vec3(d.x, d.y, d.z) * w_sum.z;
-              float tx = nr.x * 2.0f - 1.0f, ty = nr.y * 2.0f - 1.0f;
-              tri_perturb.x += tx * w_sum.z;
-              tri_perturb.y += ty * w_sum.z;
+              tri_perturb[u_ax] += tx * w_sum[plane];
+              tri_perturb[v_ax] += ty * w_sum[plane];
             }
             float c01 = ::std::clamp(cavity, 0.0f, 1.0f);
             float cav_pow = c01 * mix(::std::sqrt(c01), c01, 0.30f);
@@ -2383,7 +2046,9 @@ using VmResolveProgram =
 
 struct vm_floor_uniforms {
   vm_mat4 view_proj;
-  vm_mat4 inv_view_proj;
+  vm_vec3 ray_step_x;
+  vm_vec3 ray_step_y;
+  vm_vec3 ray_base;
   vm_mat4 shadow_view_proj;
   vm_vec3 cam_pos;
   float pad0;
@@ -2400,63 +2065,60 @@ struct vm_floor_uniforms {
 };
 
 inline vm_vec3
-vm_pixel_dir(vm_mat4 const& inv_view_proj, float fx, float fy, unsigned w, unsigned h) {
-  float ndc_x = fx / ::std::max(w, 1u) * 2.0f - 1.0f;
-  float ndc_y = 1.0f - fy / ::std::max(h, 1u) * 2.0f;
-  vm_vec4 pn = inv_view_proj * vm_vec4(ndc_x, ndc_y, -1.0f, 1.0f);
-  vm_vec4 pf = inv_view_proj * vm_vec4(ndc_x, ndc_y, 1.0f, 1.0f);
-  vm_vec3 nw(pn.x / pn.w, pn.y / pn.w, pn.z / pn.w);
-  vm_vec3 fw(pf.x / pf.w, pf.y / pf.w, pf.z / pf.w);
-  vm_vec3 dir = fw - nw;
-  float len = ::gl::length(dir);
-  return len > 1e-6f ? dir / len : vm_vec3(0.0f, 0.0f, 1.0f);
+vm_ray_dir(vm_floor_uniforms const& u, float fx, float fy) {
+  return fx * u.ray_step_x + fy * u.ray_step_y + u.ray_base;
 }
 
-inline bool
-vm_ray_ground(vm_vec3 const& ro, vm_vec3 const& rd, vm_mat4 const& view_proj,
-              float floor_y, vm_vec3 const& floor_center, float floor_radius,
-              vm_vec3* out_pos, float* out_depth) {
-  if (::std::abs(rd.y) < 1e-6f)
-    return false;
-  float t = (floor_y - ro.y) / rd.y;
-  if (t <= 0.0f)
-    return false;
-  vm_vec3 p(ro.x + rd.x * t, ro.y + rd.y * t, ro.z + rd.z * t);
-  float dx = p.x - floor_center.x;
-  float dz = p.z - floor_center.z;
-  if (dx * dx + dz * dz > floor_radius * floor_radius)
-    return false;
-  vm_vec4 cp = view_proj * vm_vec4(p.x, p.y, p.z, 1.0f);
-  if (cp.w <= 0.0f)
-    return false;
-  float nz = cp.z / cp.w;
-  if (nz < -1.0f || nz > 1.0f)
-    return false;
-  *out_pos = p;
-  *out_depth = 0.5f * (nz + 1.0f);
-  return true;
+inline vm_vec3
+vm_floor_pixel(vm_floor_uniforms const& u, float fx, float fy, float* du_dx, float* dv_dx,
+               float* du_dy, float* dv_dy) {
+  vm_vec3 n = vm_ray_dir(u, fx, fy);
+  float lam = (u.floor_y - u.cam_pos.y) / n.y;
+  float inv_ny = 1.0f / n.y;
+  float qx = lam * u.ray_step_x.y * inv_ny;
+  float qy = lam * u.ray_step_y.y * inv_ny;
+  *du_dx = 0.14f * (lam * u.ray_step_x.x - n.x * qx);
+  *dv_dx = 0.14f * (lam * u.ray_step_x.z - n.z * qx);
+  *du_dy = 0.14f * (lam * u.ray_step_y.x - n.x * qy);
+  *dv_dy = 0.14f * (lam * u.ray_step_y.z - n.z * qy);
+  return vm_vec3(u.cam_pos.x + n.x * lam, u.floor_y, u.cam_pos.z + n.z * lam);
 }
 
 template<typename T>
 struct VmFloorPrezCompute {
-  COMPUTE_SHADER(VmFloorPrezCompute, T, 8, 8, 1);
+  COMPUTE_SHADER(VmFloorPrezCompute, T, 1, 1, 1);
   UNIFORM(u, vm_floor_uniforms);
   BUFFER(depth_buf, float*);
   BUFFER(vis_buf, unsigned*);
 
   void main() {
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned x, unsigned y) {
     unsigned w = static_cast<unsigned>(u.screen_info.x);
     unsigned h = static_cast<unsigned>(u.screen_info.y);
-    unsigned x = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x;
-    unsigned y = gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y;
     if (x >= w || y >= h)
       return;
-    vm_vec3 rd = vm_pixel_dir(u.inv_view_proj, float(x) + 0.5f, float(y) + 0.5f, w, h);
-    vm_vec3 p(0.0f);
-    float d = 0.0f;
-    if (!vm_ray_ground(u.cam_pos, rd, u.view_proj, u.floor_y, u.floor_center,
-                       u.floor_radius, &p, &d))
+    vm_vec3 n = vm_ray_dir(u, float(x) + 0.5f, float(y) + 0.5f);
+    float len = ::gl::length(n);
+    if (len <= 1e-6f || ::std::abs(n.y) < 1e-6f * len)
       return;
+    float lam = (u.floor_y - u.cam_pos.y) / n.y;
+    if (lam <= 0.0f)
+      return;
+    vm_vec3 p(u.cam_pos.x + n.x * lam, u.floor_y, u.cam_pos.z + n.z * lam);
+    float dx = p.x - u.floor_center.x;
+    float dz = p.z - u.floor_center.z;
+    if (dx * dx + dz * dz > u.floor_radius * u.floor_radius)
+      return;
+    vm_vec4 cp = u.view_proj * vm_vec4(p.x, p.y, p.z, 1.0f);
+    if (cp.w <= 0.0f)
+      return;
+    float nz = cp.z / cp.w;
+    if (nz < -1.0f || nz > 1.0f)
+      return;
+    float d = 0.5f * (nz + 1.0f);
     unsigned di = (h - 1u - y) * w + x;
     if (d < depth_buf[di]) {
       depth_buf[di] = d;
@@ -2468,7 +2130,7 @@ using VmFloorPrezComputeProgram = ::gl::ComputeProgram<float, VmFloorPrezCompute
 
 template<typename T>
 struct VmBgFillCompute {
-  COMPUTE_SHADER(VmBgFillCompute, T, 8, 8, 1);
+  COMPUTE_SHADER(VmBgFillCompute, T, 1, 1, 1);
   UNIFORM(u, vm_floor_uniforms);
   UNIFORM(gtao_buf, float const*);
   UNIFORM(shadow_map, float const*);
@@ -2479,34 +2141,40 @@ struct VmBgFillCompute {
   BUFFER(hdr_out, float*);
 
   void main() {
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned x, unsigned y) {
     unsigned w = static_cast<unsigned>(u.screen_info.x);
     unsigned h = static_cast<unsigned>(u.screen_info.y);
-    unsigned x = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x;
-    unsigned y = gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y;
     if (x >= w || y >= h)
       return;
     if (vis_buf[y * w + x] != 0u)
       return;
     float fx = float(x) + 0.5f;
     float fy = float(y) + 0.5f;
-    vm_vec3 rd = vm_pixel_dir(u.inv_view_proj, fx, fy, w, h);
-    vm_vec3 wp(0.0f);
-    float d = 0.0f;
     float stored = depth_buf[(h - 1u - y) * w + x];
-    bool ground = stored < 0.99999f &&
-                  vm_ray_ground(u.cam_pos, rd, u.view_proj, u.floor_y, u.floor_center,
-                                u.floor_radius, &wp, &d);
     vm_vec3 col;
-    if (ground) {
+    if (stored >= 0.99999f) {
+      vm_vec3 n = vm_ray_dir(u, fx, fy);
+      float len = ::gl::length(n);
+      vm_vec3 rd = len > 1e-6f ? n / len : vm_vec3(0.0f, 0.0f, 1.0f);
+      col = vm_eval_scene_sky(rd, u.sun_dir);
+    } else {
+      float du_dx = 0.0f, dv_dx = 0.0f, du_dy = 0.0f, dv_dy = 0.0f;
+      vm_vec3 wp = vm_floor_pixel(u, fx, fy, &du_dx, &dv_dx, &du_dy, &dv_dy);
       vm_vec3 n(0.0f, 1.0f, 0.0f);
-      vm_vec3 albedo = vm_srgb_to_linear(vm_vec3(0.5f)) * 0.72f;
+      static vm_vec3 const k_floor_base = vm_srgb_to_linear(vm_vec3(0.5f)) * 0.72f;
+      vm_vec3 albedo = k_floor_base;
       if (floor_diff_tex.data != nullptr) {
         float const tu = wp.x * 0.14f;
         float const tv = wp.z * 0.14f;
-        vm_vec4 d = vm_sample_tex_grad(floor_diff_tex, tu, tv, 0.0f, 0.0f, 0.0f, 0.0f);
+        vm_vec4 d =
+            vm_sample_tex_grad(floor_diff_tex, tu, tv, du_dx, dv_dx, du_dy, dv_dy);
         albedo = vm_vec3(d.x * 0.82f, d.y * 0.54f, d.z * 0.36f);
         if (floor_nor_tex.data != nullptr) {
-          vm_vec4 nr = vm_sample_tex_grad(floor_nor_tex, tu, tv, 0.0f, 0.0f, 0.0f, 0.0f);
+          vm_vec4 nr =
+              vm_sample_tex_grad(floor_nor_tex, tu, tv, du_dx, dv_dx, du_dy, dv_dy);
           float nx = nr.x * 2.0f - 1.0f;
           float ny = nr.y * 2.0f - 1.0f;
           n = ::gl::normalize(vm_vec3(nx * 0.65f, 1.0f, ny * 0.65f));
@@ -2516,10 +2184,8 @@ struct VmBgFillCompute {
                                   static_cast<unsigned>(u.screen_info.w), fx / w, fy / h);
       float sun_vis = vm_shadow_pcf(wp, n, u.sun_dir, shadow_map, u.shadow_w, u.shadow_h,
                                     u.shadow_view_proj, u.inv_shadow_size, fx, fy);
-      col = vm_shade_surface_core(wp, n, albedo, vm_vec3(0.04f), 0.85f, 0.0f, gtao,
+      col = vm_shade_surface_core(wp, n, albedo, vm_vec3(0.04f), 0.88f, 0.0f, gtao,
                                   sun_vis, u.cam_pos, u.sun_dir, u.fog_start);
-    } else {
-      col = vm_eval_scene_sky(rd, u.sun_dir);
     }
     std::size_t o = (std::size_t(y) * w + x) * 4u;
     hdr_out[o + 0u] = ::std::max(col.x, 0.0f);
@@ -2551,8 +2217,8 @@ struct vm_blur_uniforms {
 };
 
 struct vm_composite_uniforms {
-  float width;
-  float height;
+  unsigned width;
+  unsigned height;
   float exposure;
   float bloom_intensity;
   float vol_strength;
@@ -2565,202 +2231,136 @@ struct vm_composite_uniforms {
   unsigned vol_h;
 };
 
-template<typename T>
-struct VmFullTask {
-  TASK_SHADER(VmFullTask, T);
-  void main() {
-    gl_TaskCount = 1;
-  }
-};
+inline void
+vm_store_rgb(float* out, vm_vec3 rgb) {
+  out[0] = rgb.x;
+  out[1] = rgb.y;
+  out[2] = rgb.z;
+  out[3] = 1.0f;
+}
 
 template<typename T>
-struct VmFullMesh {
-  MESH_SHADER(VmFullMesh, T);
-  static constexpr std::size_t gl_MaxVertices = 3;
-
-  void main() {
-    gl_Position[0] = vm_vec4(-1.0f, -1.0f, 0.0f, 1.0f);
-    gl_Position[1] = vm_vec4(3.0f, -1.0f, 0.0f, 1.0f);
-    gl_Position[2] = vm_vec4(-1.0f, 3.0f, 0.0f, 1.0f);
-    gl_VertexCount = 3;
-  }
-};
-
-template<typename T>
-struct VmBloomExtractFragment {
-  FRAGMENT_SHADER(VmBloomExtractFragment, T);
+struct VmBloomExtract {
+  COMPUTE_SHADER(VmBloomExtract, T, 1, 1, 1);
   UNIFORM(u, vm_extract_uniforms);
-  UNIFORM(src, float const*);
-  UNIFORM(vol, float const*);
+  BUFFER(src, float const*);
+  BUFFER(vol, float const*);
+  BUFFER(dst, float*);
 
   void main() {
-    float out_r[::gl::lane::width] = {};
-    float out_g[::gl::lane::width] = {};
-    float out_b[::gl::lane::width] = {};
-    float out_a[::gl::lane::width] = {};
-    unsigned sw = u.src_w, sh = u.src_h;
-    for (int l = 0; l < ::gl::lane::width; ++l) {
-      if (!gl_CoverageMask[l])
-        continue;
-      float fx = gl_FragCoord.x[l];
-      float fy = gl_FragCoord.y[l];
-      int px = static_cast<int>(fx);
-      int py = static_cast<int>(fy);
-      float ar = 0.0f, ag = 0.0f, ab = 0.0f;
-      for (int dy = 0; dy < 2; ++dy)
-        for (int dx = 0; dx < 2; ++dx) {
-          unsigned sx = ::std::min(unsigned(2 * px + dx), sw - 1u);
-          unsigned sy = ::std::min(unsigned(2 * py + dy), sh - 1u);
-          unsigned o = (sy * sw + sx) * 4u;
-          ar += src[o];
-          ag += src[o + 1];
-          ab += src[o + 2];
-        }
-      ar *= 0.25f;
-      ag *= 0.25f;
-      ab *= 0.25f;
-      if (u.vol_strength > 0.0f) {
-        unsigned vx = ::std::min(px, int(u.target_w) - 1);
-        unsigned vy = ::std::min(py, int(u.target_h) - 1);
-        unsigned vo = (vy * u.target_w + vx) * 4u;
-        ar += vol[vo] * u.vol_strength;
-        ag += vol[vo + 1] * u.vol_strength;
-        ab += vol[vo + 2] * u.vol_strength;
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned x, unsigned y) {
+    if (x >= u.target_w || y >= u.target_h)
+      return;
+    unsigned o = (y * u.target_w + x) * 4u;
+    vm_vec3 rgb(0.0f);
+    for (unsigned dy = 0; dy < 2; ++dy)
+      for (unsigned dx = 0; dx < 2; ++dx) {
+        unsigned sx = ::std::min(2 * x + dx, u.src_w - 1u);
+        unsigned sy = ::std::min(2 * y + dy, u.src_h - 1u);
+        unsigned i = (sy * u.src_w + sx) * 4u;
+        rgb = rgb + vm_vec3(src[i], src[i + 1], src[i + 2]);
       }
-      ar = ::std::min(ar, 12.0f);
-      ag = ::std::min(ag, 12.0f);
-      ab = ::std::min(ab, 12.0f);
-      float luma = ::std::max(ar, ::std::max(ag, ab));
-      float thresh = 1.05f;
-      float knee = 0.52f;
-      float soft = ::std::clamp(luma - thresh + knee, 0.0f, 2.0f * knee);
-      float soft_contrib = soft * soft / (4.0f * knee + 1e-5f);
-      float contrib = ::std::max(luma - thresh, soft_contrib) / ::std::max(luma, 1e-5f);
-      float k = ::std::max(contrib, 0.0f);
-      out_r[l] = ar * k;
-      out_g[l] = ag * k;
-      out_b[l] = ab * k;
-      out_a[l] = 1.0f;
-    }
-    gl_FragColor = ::gl::lane::vec<4>(::gl::lane::pack(out_r), ::gl::lane::pack(out_g),
-                                      ::gl::lane::pack(out_b), ::gl::lane::pack(out_a));
+    rgb = rgb * 0.25f;
+    if (u.vol_strength > 0.0f)
+      rgb = rgb + vm_vec3(vol[o], vol[o + 1], vol[o + 2]) * u.vol_strength;
+    for (int i = 0; i < 3; ++i)
+      rgb[i] = ::std::min(rgb[i], 12.0f);
+    float luma = ::std::max({rgb.x, rgb.y, rgb.z});
+    float thresh = 1.05f, knee = 0.52f;
+    float soft = ::std::clamp(luma - thresh + knee, 0.0f, 2.0f * knee);
+    float contrib = ::std::max(luma - thresh, soft * soft / (4.0f * knee + 1e-5f));
+    vm_store_rgb(dst + o, rgb * (contrib / ::std::max(luma, 1e-5f)));
   }
 };
 
 template<typename T>
-struct VmBloomBlurFragment {
-  FRAGMENT_SHADER(VmBloomBlurFragment, T);
+struct VmBloomBlur {
+  COMPUTE_SHADER(VmBloomBlur, T, 1, 1, 1);
   UNIFORM(u, vm_blur_uniforms);
-  UNIFORM(src, float const*);
+  BUFFER(src, float const*);
+  BUFFER(dst, float*);
 
   void main() {
-    float out_r[::gl::lane::width] = {};
-    float out_g[::gl::lane::width] = {};
-    float out_b[::gl::lane::width] = {};
-    float out_a[::gl::lane::width] = {};
-    float tw = static_cast<float>(u.target_w);
-    float th = static_cast<float>(u.target_h);
-    for (int l = 0; l < ::gl::lane::width; ++l) {
-      if (!gl_CoverageMask[l])
-        continue;
-      float fx = gl_FragCoord.x[l];
-      float fy = gl_FragCoord.y[l];
-      int px = static_cast<int>(fx);
-      int py = static_cast<int>(fy);
-      float uvx = (float(px) + 0.5f) / tw;
-      float uvy = (float(py) + 0.5f) / th;
-      float step_x = u.dir_x / float(u.src_w);
-      float step_y = u.dir_y / float(u.src_h);
-      vm_vec3 sum =
-          vm_bilinear_rgb(src, u.src_w, u.src_h, uvx, uvy) * 0.22702703f;
-      vm_vec3 o1 = vm_bilinear_rgb(src, u.src_w, u.src_h, uvx + step_x * 1.9846f,
-                                   uvy + step_y * 1.9846f);
-      vm_vec3 o2 = vm_bilinear_rgb(src, u.src_w, u.src_h, uvx - step_x * 1.9846f,
-                                   uvy - step_y * 1.9846f);
-      vm_vec3 o3 = vm_bilinear_rgb(src, u.src_w, u.src_h, uvx + step_x * 5.4615f,
-                                   uvy + step_y * 5.4615f);
-      vm_vec3 o4 = vm_bilinear_rgb(src, u.src_w, u.src_h, uvx - step_x * 5.4615f,
-                                   uvy - step_y * 5.4615f);
-      sum = sum + (o1 + o2) * 0.3162162f + (o3 + o4) * 0.0702703f;
-      out_r[l] = sum.x;
-      out_g[l] = sum.y;
-      out_b[l] = sum.z;
-      out_a[l] = 1.0f;
-    }
-    gl_FragColor = ::gl::lane::vec<4>(::gl::lane::pack(out_r), ::gl::lane::pack(out_g),
-                                      ::gl::lane::pack(out_b), ::gl::lane::pack(out_a));
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned x, unsigned y) {
+    if (x >= u.target_w || y >= u.target_h)
+      return;
+    float uvx = (float(x) + 0.5f) / u.target_w;
+    float uvy = (float(y) + 0.5f) / u.target_h;
+    auto sample = [&](float d) {
+      return vm_bilinear_rgb(src, u.src_w, u.src_h, uvx + d * (u.dir_x / u.src_w),
+                             uvy + d * (u.dir_y / u.src_h));
+    };
+    vm_vec3 sum = sample(0.0f) * 0.22702703f +
+                  (sample(1.9846f) + sample(-1.9846f)) * 0.3162162f +
+                  (sample(5.4615f) + sample(-5.4615f)) * 0.0702703f;
+    vm_store_rgb(dst + (y * u.target_w + x) * 4u, sum);
   }
 };
 
 template<typename T>
-struct VmTonemapFragment {
-  FRAGMENT_SHADER(VmTonemapFragment, T);
+struct VmTonemap {
+  COMPUTE_SHADER(VmTonemap, T, 1, 1, 1);
   UNIFORM(u, vm_composite_uniforms);
-  UNIFORM(hdr_buf, float const*);
-  UNIFORM(bloom_buf, float const*);
-  UNIFORM(vol_buf, float const*);
+  BUFFER(hdr_buf, float const*);
+  BUFFER(bloom_buf, float const*);
+  BUFFER(vol_buf, float const*);
+  BUFFER(dst, unsigned char*);
 
   void main() {
-    float out_r[::gl::lane::width] = {};
-    float out_g[::gl::lane::width] = {};
-    float out_b[::gl::lane::width] = {};
-    float out_a[::gl::lane::width] = {};
-    unsigned fw = static_cast<unsigned>(u.width);
-    for (int l = 0; l < ::gl::lane::width; ++l) {
-      if (!gl_CoverageMask[l])
-        continue;
-      float fx = gl_FragCoord.x[l];
-      float fy = gl_FragCoord.y[l];
-      unsigned px = static_cast<unsigned>(fx);
-      unsigned py = static_cast<unsigned>(fy);
-      float uvx = (float(px) + 0.5f) / u.width;
-      float uvy = (float(py) + 0.5f) / u.height;
-      unsigned ho = (py * fw + px) * 4u;
-      vm_vec3 hdr(hdr_buf[ho], hdr_buf[ho + 1], hdr_buf[ho + 2]);
-      vm_vec3 bloom = vm_bilinear_rgb(bloom_buf, u.bloom_w, u.bloom_h, uvx, uvy);
-      vm_vec3 vol(0.0f);
-      if (u.vol_strength > 0.0f) {
-        float vdx = u.inv_vol_w * 0.72f;
-        float vdy = u.inv_vol_h * 0.72f;
-        vm_vec3 s0 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy + vdy);
-        vm_vec3 s1 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy + vdy);
-        vm_vec3 s2 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy - vdy);
-        vm_vec3 s3 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy - vdy);
-        vol = (s0 + s1 + s2 + s3) * (0.25f * u.vol_strength);
-      }
-      vm_vec3 col(::std::max(hdr.x, 0.0f), ::std::max(hdr.y, 0.0f),
-                  ::std::max(hdr.z, 0.0f));
-      col = col + vol + bloom * u.bloom_intensity;
-      col = col * u.exposure;
-      vm_vec3 mapped = aces(col);
-      float lum = mapped.x * 0.2126f + mapped.y * 0.7152f + mapped.z * 0.0722f;
-      mapped = vm_vec3(lum) + (mapped - vm_vec3(lum)) * 1.12f;
-      mapped = vm_vec3(::std::clamp(mapped.x, 0.0f, 1.0f),
-                       ::std::clamp(mapped.y, 0.0f, 1.0f),
-                       ::std::clamp(mapped.z, 0.0f, 1.0f));
-      vm_vec3 sc(mapped.x * mapped.x * (3.0f - 2.0f * mapped.x),
-                 mapped.y * mapped.y * (3.0f - 2.0f * mapped.y),
-                 mapped.z * mapped.z * (3.0f - 2.0f * mapped.z));
-      mapped = mix3(mapped, sc, 0.12f);
-      float dx = uvx - 0.5f;
-      float dy = uvy - 0.5f;
-      float vig = 1.0f - (dx * dx + dy * dy) * 0.24f;
-      mapped = mapped * ::std::clamp(vig, 0.78f, 1.0f);
-      out_r[l] = ::std::pow(::std::clamp(mapped.x, 0.0f, 1.0f), 1.0f / 2.2f);
-      out_g[l] = ::std::pow(::std::clamp(mapped.y, 0.0f, 1.0f), 1.0f / 2.2f);
-      out_b[l] = ::std::pow(::std::clamp(mapped.z, 0.0f, 1.0f), 1.0f / 2.2f);
-      out_a[l] = 1.0f;
+    vm_screen_tile(*this);
+  }
+
+  void pixel(unsigned px, unsigned py) {
+    if (px >= u.width || py >= u.height)
+      return;
+    float uvx = (float(px) + 0.5f) / u.width;
+    float uvy = (float(py) + 0.5f) / u.height;
+    unsigned ho = (py * u.width + px) * 4u;
+    vm_vec3 hdr(hdr_buf[ho], hdr_buf[ho + 1], hdr_buf[ho + 2]);
+    vm_vec3 bloom = vm_bilinear_rgb(bloom_buf, u.bloom_w, u.bloom_h, uvx, uvy);
+    vm_vec3 vol(0.0f);
+    if (u.vol_strength > 0.0f) {
+      float vdx = u.inv_vol_w * 0.72f;
+      float vdy = u.inv_vol_h * 0.72f;
+      vm_vec3 s0 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy + vdy);
+      vm_vec3 s1 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy + vdy);
+      vm_vec3 s2 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy - vdy);
+      vm_vec3 s3 = vm_bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy - vdy);
+      vol = (s0 + s1 + s2 + s3) * (0.25f * u.vol_strength);
     }
-    gl_FragColor = ::gl::lane::vec<4>(::gl::lane::pack(out_r), ::gl::lane::pack(out_g),
-                                      ::gl::lane::pack(out_b), ::gl::lane::pack(out_a));
+    vm_vec3 col(::std::max(hdr.x, 0.0f), ::std::max(hdr.y, 0.0f),
+                ::std::max(hdr.z, 0.0f));
+    col = col + vol + bloom * u.bloom_intensity;
+    col = col * u.exposure;
+    vm_vec3 mapped = aces(col);
+    float lum = mapped.x * 0.2126f + mapped.y * 0.7152f + mapped.z * 0.0722f;
+    mapped = vm_vec3(lum) + (mapped - vm_vec3(lum)) * 1.12f;
+    mapped = vm_vec3(::std::clamp(mapped.x, 0.0f, 1.0f),
+                     ::std::clamp(mapped.y, 0.0f, 1.0f),
+                     ::std::clamp(mapped.z, 0.0f, 1.0f));
+    vm_vec3 sc(mapped.x * mapped.x * (3.0f - 2.0f * mapped.x),
+               mapped.y * mapped.y * (3.0f - 2.0f * mapped.y),
+               mapped.z * mapped.z * (3.0f - 2.0f * mapped.z));
+    mapped = mix3(mapped, sc, 0.12f);
+    float dx = uvx - 0.5f;
+    float dy = uvy - 0.5f;
+    float vig = 1.0f - (dx * dx + dy * dy) * 0.24f;
+    mapped = mapped * ::std::clamp(vig, 0.78f, 1.0f);
+    dst[ho] = ::gl::unorm8(vm_gamma_22(mapped.z));
+    dst[ho + 1] = ::gl::unorm8(vm_gamma_22(mapped.y));
+    dst[ho + 2] = ::gl::unorm8(vm_gamma_22(mapped.x));
+    dst[ho + 3] = 255;
   }
 };
 
-using VmBloomExtractProgram =
-    ::gl::RenderProgram<float, VmFullTask, VmFullMesh, VmBloomExtractFragment>;
-using VmBloomBlurProgram =
-    ::gl::RenderProgram<float, VmFullTask, VmFullMesh, VmBloomBlurFragment>;
-using VmTonemapProgram =
-    ::gl::RenderProgram<float, VmFullTask, VmFullMesh, VmTonemapFragment>;
+using VmBloomExtractProgram = ::gl::ComputeProgram<float, VmBloomExtract>;
+using VmBloomBlurProgram = ::gl::ComputeProgram<float, VmBloomBlur>;
+using VmTonemapProgram = ::gl::ComputeProgram<float, VmTonemap>;
 
 }

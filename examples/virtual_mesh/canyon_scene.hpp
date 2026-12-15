@@ -53,7 +53,7 @@ inline const std::vector<AssetSpec> kAssets = {
      "cs_rocks_01_arm.jpg", true, 3, {1.02f, 0.56f, 0.36f}, 1.02f, 0.1f},
     {"cs_rockface_01", "cs_rockface_01", "cs_rockface_01_diff.jpg", "cs_rockface_01_nor.jpg",
      "cs_rockface_01_arm.jpg", true, 2, {1.08f, 0.54f, 0.34f}, 1.06f, 0.1f},
-    {"cs_ruin_gate", "cs_ruin_arch", "cs_ruin_arch_diff.jpg", "cs_ruin_arch_nor.jpg",
+    {"cs_ruin_gate", "cs_ruin_gate", "cs_ruin_arch_diff.jpg", "cs_ruin_arch_nor.jpg",
      "cs_ruin_arch_arm.jpg", true, 2, {0.92f, 0.62f, 0.42f}, 1.0f, 0.1f},
     {"cs_statue_zenobia", "cs_statue_zenobia", "cs_sandstone_diff.jpg", "cs_sandstone_nor.jpg",
      "cs_boulder_02_arm.jpg", false, 9, {1.14f, 0.94f, 0.74f}, 0.66f, 0.42f},

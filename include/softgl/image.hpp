@@ -96,91 +96,84 @@ namespace gl {
   };
 
   namespace detail {
-    template<typename P>
-    inline P *
-    image_texel(Image2D const& image, ::std::size_t level,
-                ::std::size_t x, ::std::size_t y) {
-      if (!image.valid())
-        throw ::std::runtime_error("the image descriptor is invalid");
-      if (level >= image.levels)
-        throw ::std::runtime_error("the image level is out of range");
-      if (x >= ::gl::image_level_width(image.width, level)
-          || y >= ::gl::image_level_height(image.height, level))
-        throw ::std::runtime_error("the image coordinate is out of bounds");
-
-      ::std::size_t const stride =
-        ::gl::image_level_width(image.width, level);
-      auto *base = static_cast<P *>(image.pixel[level]);
-      return base + y * stride + x;
-    }
-
+    template<typename P, typename Img>
     inline unsigned char *
-    image_rgba8_texel(Image2D const& image, ::std::size_t level,
-                      ::std::size_t x, ::std::size_t y) {
-      if (!image.valid())
-        throw ::std::runtime_error("the image descriptor is invalid");
+    image_texel_address(Img const& image, ::std::size_t level,
+                        ::std::size_t x, ::std::size_t y) {
+      if constexpr (::std::is_same_v<Img, ::gl::Image2D>) {
+        if (!image.valid())
+          throw ::std::runtime_error("the image descriptor is invalid");
+      }
+
       if (level >= image.levels)
         throw ::std::runtime_error("the image level is out of range");
-      if (x >= ::gl::image_level_width(image.width, level)
+
+      ::std::size_t const stride = ::gl::image_level_width(image.width, level);
+      if (x >= stride
           || y >= ::gl::image_level_height(image.height, level))
         throw ::std::runtime_error("the image coordinate is out of bounds");
 
-      ::std::size_t const stride =
-        ::gl::image_level_width(image.width, level);
-      auto *base = static_cast<unsigned char *>(image.pixel[level]);
-      return base + (y * stride + x) * 4;
+      ::std::size_t const offset = y * stride + x;
+      return static_cast<unsigned char *>(image.pixel[level])
+           + offset * sizeof(P);
     }
-  }
 
-  template<typename T>
-  inline T
-  imageLoad(Image2D const& image, ::std::size_t level,
-            ::std::size_t x, ::std::size_t y) {
-    static_assert(::std::is_same_v<T, float>
-                    || ::std::is_same_v<T, unsigned>
-                    || ::std::is_same_v<T, ::gl::vec<4,float>>,
-                  "imageLoad needs float, unsigned or vec<4,float>");
+    template<typename T>
+    inline bool
+    image_format_matches(ImageFormat format) {
+      if constexpr (::std::is_same_v<T, ::gl::vec<4,float>>)
+        return format == ImageFormat::RGBA8_UNORM;
 
-    if (image.format == ImageFormat::RGBA8_UNORM) {
+      if constexpr (::std::is_same_v<T, float>)
+        return format == ImageFormat::R32_SFLOAT
+            || format == ImageFormat::D32_SFLOAT;
+
+      return format == ImageFormat::R32_UINT;
+    }
+
+    template<typename T, typename Img>
+    inline T
+    image_load(Img const& image, ::std::size_t level,
+               ::std::size_t x, ::std::size_t y) {
+      static_assert(::std::is_same_v<T, float>
+                      || ::std::is_same_v<T, unsigned>
+                      || ::std::is_same_v<T, ::gl::vec<4,float>>,
+                    "imageLoad needs float, unsigned or vec<4,float>");
+
+      if (!image_format_matches<T>(image.format))
+        throw ::std::runtime_error(
+          "the image format does not match the imageLoad type");
+
       if constexpr (::std::is_same_v<T, ::gl::vec<4,float>>) {
         unsigned char const *texel =
-          ::gl::detail::image_rgba8_texel(image, level, x, y);
+          image_texel_address<unsigned>(image, level, x, y);
         return ::gl::vec<4,float>(texel[0] / 255.0f, texel[1] / 255.0f,
                                   texel[2] / 255.0f, texel[3] / 255.0f);
       } else {
-        throw ::std::runtime_error(
-          "the image format does not match the imageLoad type");
+        return *reinterpret_cast<T *>(
+          image_texel_address<T>(image, level, x, y));
       }
     }
 
-    if constexpr (::std::is_same_v<T, ::gl::vec<4,float>>)
-      throw ::std::runtime_error(
-        "the image format does not match the imageLoad type");
+    template<typename T, typename Img>
+    inline void
+    image_store(Img const& image, ::std::size_t level,
+                ::std::size_t x, ::std::size_t y, T value) {
+      static_assert(::std::is_same_v<T, float>
+                      || ::std::is_same_v<T, unsigned>
+                      || ::std::is_same_v<T, ::gl::vec<4,float>>,
+                    "imageStore needs float, unsigned or vec<4,float>");
 
-    bool const float_format =
-      image.format == ImageFormat::R32_SFLOAT
-      || image.format == ImageFormat::D32_SFLOAT;
+      if (!image_format_matches<T>(image.format))
+        throw ::std::runtime_error(
+          "the image format does not match the imageStore type");
+      if (image.format == ImageFormat::D32_SFLOAT)
+        throw ::std::runtime_error(
+          "a D32_SFLOAT image is read-only and cannot be stored");
 
-    if (::std::is_same_v<T, float> != float_format)
-      throw ::std::runtime_error(
-        "the image format does not match the imageLoad type");
-
-    return *::gl::detail::image_texel<T>(image, level, x, y);
-  }
-
-  template<typename T>
-  inline void
-  imageStore(Image2D const& image, ::std::size_t level,
-             ::std::size_t x, ::std::size_t y, T value) {
-    static_assert(::std::is_same_v<T, float>
-                    || ::std::is_same_v<T, unsigned>
-                    || ::std::is_same_v<T, ::gl::vec<4,float>>,
-                  "imageStore needs float, unsigned or vec<4,float>");
-
-    if (image.format == ImageFormat::RGBA8_UNORM) {
       if constexpr (::std::is_same_v<T, ::gl::vec<4,float>>) {
         unsigned char *texel =
-          ::gl::detail::image_rgba8_texel(image, level, x, y);
+          image_texel_address<unsigned>(image, level, x, y);
         float channels[4] = {value.x, value.y, value.z, value.w};
         for (int c = 0; c < 4; ++c) {
           float v = ::std::clamp(channels[c], 0.0f, 1.0f) * 255.0f;
@@ -188,27 +181,72 @@ namespace gl {
             ::std::floor(v + 0.5f));
         }
       } else {
-        throw ::std::runtime_error(
-          "the image format does not match the imageStore type");
+        *reinterpret_cast<T *>(
+          image_texel_address<T>(image, level, x, y)) = value;
       }
-      return;
+    }
+  }
+
+  struct CheckedImage2D {
+    const ImageFormat format;
+    const ::std::size_t width;
+    const ::std::size_t height;
+    const ::std::size_t levels;
+
+    explicit CheckedImage2D(Image2D const& image)
+      : format(image.format), width(image.width), height(image.height),
+        levels(image.levels) {
+      if (!image.valid())
+        throw ::std::runtime_error("the image descriptor is invalid");
+
+      for (::std::size_t i = 0; i < Image2D::max_levels; ++i)
+        pixel[i] = image.pixel[i];
     }
 
-    if constexpr (::std::is_same_v<T, ::gl::vec<4,float>>)
-      throw ::std::runtime_error(
-        "the image format does not match the imageStore type");
+   private:
+    void *pixel[Image2D::max_levels];
 
-    bool const float_format =
-      image.format == ImageFormat::R32_SFLOAT
-      || image.format == ImageFormat::D32_SFLOAT;
+    template<typename P, typename Img>
+    friend unsigned char *detail::image_texel_address(
+      Img const&, ::std::size_t, ::std::size_t, ::std::size_t);
+  };
 
-    if (::std::is_same_v<T, float> != float_format)
-      throw ::std::runtime_error(
-        "the image format does not match the imageStore type");
-    if (image.format == ImageFormat::D32_SFLOAT)
-      throw ::std::runtime_error(
-        "a D32_SFLOAT image is read-only and cannot be stored");
+  template<typename T, typename = void>
+  struct checked_image_of;
 
-    *::gl::detail::image_texel<T>(image, level, x, y) = value;
+  template<>
+  struct checked_image_of<Image2D> {
+    using type = CheckedImage2D;
+  };
+
+  template<typename T>
+  using checked_image_t = typename checked_image_of<T>::type;
+
+  template<typename T>
+  inline T
+  imageLoad(Image2D const& image, ::std::size_t level,
+            ::std::size_t x, ::std::size_t y) {
+    return ::gl::detail::image_load<T>(image, level, x, y);
+  }
+
+  template<typename T>
+  inline T
+  imageLoad(CheckedImage2D const& image, ::std::size_t level,
+            ::std::size_t x, ::std::size_t y) {
+    return ::gl::detail::image_load<T>(image, level, x, y);
+  }
+
+  template<typename T>
+  inline void
+  imageStore(Image2D const& image, ::std::size_t level,
+             ::std::size_t x, ::std::size_t y, T value) {
+    ::gl::detail::image_store<T>(image, level, x, y, value);
+  }
+
+  template<typename T>
+  inline void
+  imageStore(CheckedImage2D const& image, ::std::size_t level,
+             ::std::size_t x, ::std::size_t y, T value) {
+    ::gl::detail::image_store<T>(image, level, x, y, value);
   }
 }
