@@ -87,6 +87,22 @@ parse_args(int argc, char** argv, Options* opt) {
     }
     return argv[i + 1];
   };
+  auto set_long = [&](int i, char const* name, long* dst) -> bool {
+    char const* v = need_value(i, name);
+    if (!v || !parse_long(v, dst)) {
+      ::std::fprintf(stderr, "error: %s needs an integer\n", name);
+      return false;
+    }
+    return true;
+  };
+  auto set_float = [&](int i, char const* name, float* dst) -> bool {
+    char const* v = need_value(i, name);
+    if (!v || !parse_float(v, dst)) {
+      ::std::fprintf(stderr, "error: %s needs a number\n", name);
+      return false;
+    }
+    return true;
+  };
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -100,25 +116,16 @@ parse_args(int argc, char** argv, Options* opt) {
       opt->assets.emplace_back(v);
       ++i;
     } else if (arg == "--frames") {
-      char const* v = need_value(i, "--frames");
-      if (!v || !parse_long(v, &opt->frames)) {
-        ::std::fprintf(stderr, "error: --frames needs an integer\n");
+      if (!set_long(i, "--frames", &opt->frames))
         return false;
-      }
       ++i;
     } else if (arg == "--width") {
-      char const* v = need_value(i, "--width");
-      if (!v || !parse_long(v, &opt->width)) {
-        ::std::fprintf(stderr, "error: --width needs an integer\n");
+      if (!set_long(i, "--width", &opt->width))
         return false;
-      }
       ++i;
     } else if (arg == "--height") {
-      char const* v = need_value(i, "--height");
-      if (!v || !parse_long(v, &opt->height)) {
-        ::std::fprintf(stderr, "error: --height needs an integer\n");
+      if (!set_long(i, "--height", &opt->height))
         return false;
-      }
       ++i;
     } else if (arg == "--output") {
       char const* v = need_value(i, "--output");
@@ -126,48 +133,30 @@ parse_args(int argc, char** argv, Options* opt) {
       opt->output = v;
       ++i;
     } else if (arg == "--pool-pages") {
-      char const* v = need_value(i, "--pool-pages");
-      if (!v || !parse_long(v, &opt->pool_pages)) {
-        ::std::fprintf(stderr, "error: --pool-pages needs an integer\n");
+      if (!set_long(i, "--pool-pages", &opt->pool_pages))
         return false;
-      }
       opt->pool_pages_set = true;
       ++i;
     } else if (arg == "--page-budget") {
-      char const* v = need_value(i, "--page-budget");
-      if (!v || !parse_long(v, &opt->page_budget)) {
-        ::std::fprintf(stderr, "error: --page-budget needs an integer\n");
+      if (!set_long(i, "--page-budget", &opt->page_budget))
         return false;
-      }
       ++i;
     } else if (arg == "--lod") {
-      char const* v = need_value(i, "--lod");
-      if (!v || !parse_float(v, &opt->lod)) {
-        ::std::fprintf(stderr, "error: --lod needs a number\n");
+      if (!set_float(i, "--lod", &opt->lod))
         return false;
-      }
       opt->lod_set = true;
       ++i;
     } else if (arg == "--mode") {
-      char const* v = need_value(i, "--mode");
-      if (!v || !parse_long(v, &opt->mode)) {
-        ::std::fprintf(stderr, "error: --mode needs an integer\n");
+      if (!set_long(i, "--mode", &opt->mode))
         return false;
-      }
       ++i;
     } else if (arg == "--instances") {
-      char const* v = need_value(i, "--instances");
-      if (!v || !parse_long(v, &opt->instances)) {
-        ::std::fprintf(stderr, "error: --instances needs an integer\n");
+      if (!set_long(i, "--instances", &opt->instances))
         return false;
-      }
       ++i;
     } else if (arg == "--orbit") {
-      char const* v = need_value(i, "--orbit");
-      if (!v || !parse_float(v, &opt->orbit)) {
-        ::std::fprintf(stderr, "error: --orbit needs a number\n");
+      if (!set_float(i, "--orbit", &opt->orbit))
         return false;
-      }
       ++i;
     } else if (arg == "--textures") {
       if (i + 3 >= argc) {
@@ -180,11 +169,8 @@ parse_args(int argc, char** argv, Options* opt) {
     } else if (arg == "--no-hiz") {
       opt->no_hiz = true;
     } else if (arg == "--pool-mb") {
-      char const* v = need_value(i, "--pool-mb");
-      if (!v || !parse_long(v, &opt->pool_mb)) {
-        ::std::fprintf(stderr, "error: --pool-mb needs an integer\n");
+      if (!set_long(i, "--pool-mb", &opt->pool_mb))
         return false;
-      }
       opt->pool_mb_set = true;
       ++i;
     } else if (arg == "--dump-dir") {
@@ -263,22 +249,10 @@ main(int argc, char** argv) {
   try {
     for (std::string const& path : opt.assets)
       renderer.asset(path);
-  } catch (std::exception const& e) {
-    ::std::fprintf(stderr, "error: %s\n", e.what());
-    return 1;
-  }
-
-  if (!opt.textures.empty()) {
-    try {
+    if (!opt.textures.empty()) {
       for (unsigned a = 0; a < unsigned(opt.assets.size()); ++a)
         renderer.set_material_textures(a, opt.textures[0], opt.textures[1], opt.textures[2]);
-    } catch (std::exception const& e) {
-      ::std::fprintf(stderr, "error: %s\n", e.what());
-      return 1;
     }
-  }
-
-  try {
     for (unsigned a = 0; a < opt.assets.size(); ++a) {
       virtual_mesh::Renderer::AssetInfo ai = renderer.asset_info(a);
       float const spacing = 2.5f * ai.bound_radius + 0.25f;
@@ -310,6 +284,18 @@ main(int argc, char** argv) {
 
   std::vector<unsigned char> buffer(std::size_t(width) * height * 4);
   auto pixels = (unsigned char (*)[4])buffer.data();
+  auto write_ppm = [](char const* path, unsigned char const* data, int w, int h) -> bool {
+    FILE* const f = ::std::fopen(path, "wb");
+    if (!f)
+      return false;
+    ::std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+      unsigned char rgb[3] = {data[i * 4 + 2], data[i * 4 + 1], data[i * 4 + 0]};
+      ::std::fwrite(rgb, 1, 3, f);
+    }
+    ::std::fclose(f);
+    return true;
+  };
 
   double const orbit_dx = opt.orbit != 0.0f
                              ? -(opt.orbit * 3.14159265358979f / 180.0f) / 0.005f
@@ -352,19 +338,10 @@ main(int argc, char** argv) {
     if (!opt.dump_dir.empty()) {
       char name[600];
       ::std::snprintf(name, sizeof(name), "%s/f%03ld.ppm", opt.dump_dir.c_str(), i);
-      FILE* df = ::std::fopen(name, "wb");
-      if (!df) {
+      if (!write_ppm(name, buffer.data(), width, height)) {
         ::std::fprintf(stderr, "error: cannot open '%s'\n", name);
         return 1;
       }
-      ::std::fprintf(df, "P6\n%d %d\n255\n", width, height);
-      for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x) {
-          unsigned char const* p = &buffer[(std::size_t(y) * width + x) * 4];
-          unsigned char rgb[3] = {p[2], p[1], p[0]};
-          ::std::fwrite(rgb, 1, 3, df);
-        }
-      ::std::fclose(df);
       ::std::printf("frame %ld: %.2f ms vis %zu surv %zu p2 %zu occ %zu inst %zu ev %zu\n",
                     i, frame_ms, stats.visible_clusters, stats.surviving_triangles,
                     stats.phase2_visible, stats.occluded_culled,
@@ -390,19 +367,10 @@ main(int argc, char** argv) {
     ::std::printf("shared pool: used %zu / capacity %zu bytes\n",
                   last.pool_used_bytes, last.pool_capacity_bytes);
 
-  FILE* f = ::std::fopen(opt.output.c_str(), "wb");
-  if (!f) {
+  if (!write_ppm(opt.output.c_str(), buffer.data(), width, height)) {
     ::std::fprintf(stderr, "error: cannot open output '%s'\n", opt.output.c_str());
     return 1;
   }
-  ::std::fprintf(f, "P6\n%d %d\n255\n", width, height);
-  for (int y = 0; y < height; ++y)
-    for (int x = 0; x < width; ++x) {
-      unsigned char const* p = &buffer[(std::size_t(y) * width + x) * 4];
-      unsigned char rgb[3] = {p[2], p[1], p[0]};
-      ::std::fwrite(rgb, 1, 3, f);
-    }
-  ::std::fclose(f);
   ::std::printf("wrote %s\n", opt.output.c_str());
 
   ::std::sort(times.begin(), times.end());

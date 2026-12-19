@@ -109,6 +109,7 @@ struct vm_occ_candidate {
   unsigned global_inst;
   unsigned group_id;
   unsigned priority;
+  unsigned is_fallback;
 };
 
 struct vm_scene_control {
@@ -344,42 +345,8 @@ vm_srgb_to_linear(vm_vec3 c) {
   return vm_vec3(one(c.x), one(c.y), one(c.z));
 }
 
-inline float
-vm_gamma_22(float x) {
-  constexpr unsigned kN = 4096u;
-  static std::array<float, kN + 1u> const lut = [] {
-    std::array<float, kN + 1u> t{};
-    for (unsigned i = 0; i <= kN; ++i)
-      t[i] = ::std::pow(float(i) / float(kN), 1.0f / 2.2f);
-    return t;
-  }();
-  float f = (::std::clamp(x, 0.0f, 1.0f)) * float(kN);
-  if (f >= float(kN))
-    return lut[kN];
-  unsigned i = unsigned(f);
-  float const fr = f - float(i);
-  return lut[i] + (lut[i + 1u] - lut[i]) * fr;
-}
-
-inline float
-vm_ign(float px, float py) {
-  float d = px * 0.06711056f + py * 0.00583715f;
-  float f = d - ::std::floor(d);
-  float g = 52.9829189f * f;
-  return g - ::std::floor(g);
-}
-
-inline float
-vm_pow_tab(float x, float const* lut, unsigned n) {
-  float f = ::std::clamp(x, 0.0f, 1.0f) * float(n - 1u);
-  unsigned i = unsigned(f);
-  if (i + 1u >= n)
-    return lut[n - 1u];
-  return lut[i] + (lut[i + 1u] - lut[i]) * (f - float(i));
-}
-
 #define VM_SKY_POW_LUT(fn, exp)                                                \
-  inline float fn(float x) {                                                   \
+  inline float const* fn##_tab() {                                             \
     constexpr unsigned n = 513u;                                               \
     static std::array<float, n> const lut = [] {                               \
       std::array<float, n> t{};                                                \
@@ -387,8 +354,9 @@ vm_pow_tab(float x, float const* lut, unsigned n) {
         t[i] = ::std::pow(float(i) / float(n - 1u), exp);                      \
       return t;                                                                \
     }();                                                                       \
-    return vm_pow_tab(x, lut.data(), n);                                       \
-  }
+    return lut.data();                                                         \
+  }                                                                             \
+  inline float fn(float x) { return ::gl::lane::sample_lut(x, fn##_tab(), 513u); }
 
 VM_SKY_POW_LUT(vm_pow_14, 1.4f)
 VM_SKY_POW_LUT(vm_pow_145, 1.45f)
@@ -457,24 +425,6 @@ vm_eval_horizon_haze(vm_vec3 const& dir, vm_vec3 const& sun_dir) {
   return vm_eval_sky_base(dir, sun_dir);
 }
 
-template<typename T, typename At>
-inline T
-vm_bilinear_clamped(At const& at, unsigned w, unsigned h, float u, float v, T const& fallback) {
-  if (w == 0u || h == 0u)
-    return fallback;
-  float px = u * float(w) - 0.5f;
-  float py = v * float(h) - 0.5f;
-  int x0 = static_cast<int>(::std::floor(px));
-  int y0 = static_cast<int>(::std::floor(py));
-  float fx = px - static_cast<float>(x0);
-  float fy = py - static_cast<float>(y0);
-  T tl = at(x0, y0), tr = at(x0 + 1, y0);
-  T top = tl + (tr - tl) * fx;
-  T bl = at(x0, y0 + 1), br = at(x0 + 1, y0 + 1);
-  T bot = bl + (br - bl) * fx;
-  return top + (bot - top) * fy;
-}
-
 inline float
 vm_shadow_tap(float const* shadow_map, unsigned w, unsigned h, float su, float sv,
               float z_ref) {
@@ -485,7 +435,7 @@ vm_shadow_tap(float const* shadow_map, unsigned w, unsigned h, float su, float s
     unsigned cy = y < 0 ? 0u : (unsigned(y) >= h ? h - 1u : unsigned(y));
     return shadow_map[(h - 1u - cy) * w + cx] >= z_ref ? 1.0f : 0.0f;
   };
-  return vm_bilinear_clamped(at, w, h, su, sv, 1.0f);
+  return ::gl::lane::bilinear_clamped(at, w, h, su, sv, 1.0f);
 }
 
 inline float
@@ -508,7 +458,7 @@ vm_shadow_pcf(vm_vec3 const& world_pos, vm_vec3 const& n, vm_vec3 const& sun_dir
     return 1.0f;
   float z_ref = 0.5f * dw + 0.5f - 0.000275f;
   float rad = inv_shadow_size * 1.65f;
-  unsigned ti = unsigned(vm_ign(px, py) * 64.0f) & 63u;
+  unsigned ti = unsigned(::gl::lane::ign(px, py) * 64.0f) & 63u;
   vm_trig64 const& tr = vm_trig64_tab();
   float ca = tr.c[ti] * rad;
   float sa = tr.s[ti] * rad;
@@ -606,7 +556,7 @@ vm_sample_gtao(float const* ao_buf, unsigned half_w, unsigned half_h, float u, f
     unsigned cy = y < 0 ? 0u : (unsigned(y) >= half_h ? half_h - 1u : unsigned(y));
     return ao_buf[cy * half_w + cx];
   };
-  return vm_bilinear_clamped(at, half_w, half_h, u, v, 1.0f);
+  return ::gl::lane::bilinear_clamped(at, half_w, half_h, u, v, 1.0f);
 }
 
 inline vm_vec3
@@ -617,7 +567,7 @@ vm_bilinear_rgb(float const* buf, unsigned w, unsigned h, float u, float v) {
     unsigned o = (cy * w + cx) * 4u;
     return vm_vec3(buf[o], buf[o + 1], buf[o + 2]);
   };
-  return vm_bilinear_clamped(at, w, h, u, v, vm_vec3(0.0f));
+  return ::gl::lane::bilinear_clamped(at, w, h, u, v, vm_vec3(0.0f));
 }
 
 inline vm_vec4
@@ -872,64 +822,95 @@ struct VmCullScene {
 
     vm_vec4 w_cull = vm_transform_sphere(cull_sphere, model, sc);
 
+    if (warmup) {
+      bool child_ready = child_group_id != vm_invalid_group_u &&
+          (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u;
+      bool needs_req = (!is_ready && !wants_finer) || (is_ready && wants_finer && !child_ready);
+      bool renderable_leaf = is_ready && (!wants_finer || !child_ready);
+      if (!needs_req && !renderable_leaf)
+        return;
+      if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f))
+        return;
+      if ((flags & 2u) != 0u &&
+          vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
+                                cull_cam_pos))
+        return;
+      if (enable_hiz &&
+          vm_is_occluded_by_hiz(w_cull, hiz_prev, u.cur_view, u.cur_proj, u.near_plane, flags,
+                                1.0f))
+        return;
+      if (no_feedback)
+        return;
+      if (renderable_leaf)
+        ::gl::atomicMax(&page_last_used[page_id], frame_index);
+      if (!is_ready)
+        vm_request_group(ctrl, group_requests, own_group_id,
+                         vm_pack_stream_priority(parent_err_px) | 0x80000000u);
+      else if (wants_finer)
+        vm_request_group(ctrl, group_requests, child_group_id,
+                         vm_pack_stream_priority(own_err_px));
+      return;
+    }
+
+    if (!is_ready) {
+      if (waiting_hiz_warmup || no_feedback)
+        return;
+      if (wants_finer)
+        return;
+      if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f))
+        return;
+      if ((flags & 2u) != 0u &&
+          vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
+                                cull_cam_pos))
+        return;
+      if (enable_hiz && prev_hiz_ready &&
+          vm_is_occluded_by_hiz(w_cull, hiz_prev, u.prev_view, u.prev_proj, u.near_plane,
+                                flags, vm_hiz_radius_scale(flags)))
+        return;
+      vm_request_group(ctrl, group_requests, own_group_id,
+                       vm_pack_stream_priority(parent_err_px) | 0x80000000u);
+      return;
+    }
+
     if (wants_finer) {
-      if (!is_ready || (vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u))
+      if ((vm_group_state(child_group_id, page_table, u.group_bits_word_offset) & 1u) != 0u)
         return;
       is_fallback = true;
     }
-    if (!is_ready && (no_feedback || (waiting_hiz_warmup && !warmup)))
-      return;
-
-    bool record_stats = !warmup && is_ready && ((flags & 128u) != 0u);
     if ((flags & 1u) != 0u && !vm_sphere_in_frustum(w_cull, u.frustum, 1.0f)) {
-      if (record_stats)
-        ::gl::atomicAdd(&ctrl->frustum_culled, 1u);
+      ::gl::atomicAdd(&ctrl->frustum_culled, 1u);
       return;
     }
     if ((flags & 2u) != 0u &&
         vm_is_backface_culled(cull_sphere, normal_cone, inst.normal_mat, inst_pos,
                               cull_cam_pos)) {
-      if (record_stats)
-        ::gl::atomicAdd(&ctrl->backface_culled, 1u);
+      ::gl::atomicAdd(&ctrl->backface_culled, 1u);
       return;
     }
-    unsigned grp = own_group_id;
-    unsigned prio = 0u;
-    if (!is_ready)
-      prio = vm_pack_stream_priority(parent_err_px) | 0x80000000u;
-    else if (is_fallback) {
-      grp = child_group_id;
-      prio = vm_pack_stream_priority(own_err_px);
-    }
     if (enable_hiz && prev_hiz_ready &&
-          vm_is_occluded_by_hiz(w_cull, hiz_prev, u.prev_view, u.prev_proj, u.near_plane, flags,
-                                vm_hiz_radius_scale(flags))) {
-      if ((flags & 512u) != 0u) {
+        vm_is_occluded_by_hiz(w_cull, hiz_prev, u.prev_view, u.prev_proj, u.near_plane,
+                              flags, vm_hiz_radius_scale(flags))) {
+      if ((flags & 128u) != 0u) {
+        ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+      } else {
         unsigned occ_idx = ::gl::atomicAdd(&ctrl->occluded_count, 1u);
         if (occ_idx < u.max_visible)
-          occ_candidates[occ_idx] = vm_occ_candidate{cid, vis_slot, grp, prio};
-      } else if (record_stats) {
-        ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+          occ_candidates[occ_idx] = vm_occ_candidate{cid, vis_slot,
+              is_fallback ? child_group_id : own_group_id,
+              is_fallback ? vm_pack_stream_priority(own_err_px) : 0u,
+              is_fallback ? 1u : 0u};
       }
       return;
     }
 
-    if (warmup && vm_is_occluded_by_hiz(w_cull, hiz_prev, u.cur_view, u.cur_proj, u.near_plane, flags, 1.0f))
-      return;
-    if (!no_feedback && (warmup || !waiting_hiz_warmup)) {
-      if (is_ready)
-        ::gl::atomicMax(&page_last_used[page_id], frame_index);
-      if (prio != 0u)
-        vm_request_group(ctrl, group_requests, grp, prio);
-    }
-    if (warmup || !is_ready)
-      return;
-
+    if (!waiting_hiz_warmup && !no_feedback)
+      ::gl::atomicMax(&page_last_used[page_id], frame_index);
+    if (is_fallback && !waiting_hiz_warmup && !no_feedback)
+      vm_request_group(ctrl, group_requests, child_group_id,
+                       vm_pack_stream_priority(own_err_px));
     if (vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
-                                clusters_raw, page_pool, visible_list, ctrl)) {
-      if ((flags & 128u) != 0u)
-        vm_record_visible_stats(ctrl, tri_cnt, is_fallback);
-    }
+                                clusters_raw, page_pool, visible_list, ctrl))
+      vm_record_visible_stats(ctrl, tri_cnt, is_fallback);
   }
 
 };
@@ -1111,8 +1092,6 @@ struct VmCullPhase2 {
     vm_occ_candidate c = occ_candidates[cand];
     unsigned cid = c.cluster_id;
     unsigned vis_slot = c.global_inst;
-    unsigned group = c.group_id;
-    unsigned prio = c.priority;
     unsigned total_clusters = u.total_clusters;
     unsigned cold_base = total_clusters * 6u + cid * 14u;
     vm_vec4 cull_sphere(
@@ -1122,37 +1101,25 @@ struct VmCullPhase2 {
         ::std::bit_cast<float>(clusters_raw[cold_base + 3u]));
     vm_mesh_instance const& inst = instances[vis_slot];
     vm_vec4 w_cull = vm_transform_sphere(cull_sphere, inst.model, inst.inst_info.x);
-    bool ready = (prio & 0x80000000u) == 0u;
     if (vm_is_occluded_by_hiz(w_cull, hiz_cur, u.cur_view, u.cur_proj, u.near_plane, u.flags,
                               1.0f)) {
-      if (ready && (u.flags & 128u) != 0u)
-        ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
+      ::gl::atomicAdd(&ctrl->occluded_culled, 1u);
       return;
     }
     bool no_feedback = (u.flags & 1024u) != 0u;
-    if (!ready) {
-      if (!no_feedback)
-        vm_request_group(ctrl, group_requests, group, prio);
-      return;
-    }
-
     unsigned page_id = clusters_raw[cold_base + 10u] & 0xFFFFu;
     unsigned cluster_data_off = clusters_raw[cold_base + 12u];
     unsigned tri_cnt = (clusters_raw[cold_base + 13u] >> 16) & 0x7FFFu;
     if (!no_feedback)
       ::gl::atomicMax(&page_last_used[page_id], u.frame_index);
-
-    bool is_fallback = prio != 0u;
-    if (is_fallback && !no_feedback)
-      vm_request_group(ctrl, group_requests, group, prio);
-
+    if (c.is_fallback != 0u && !no_feedback)
+      vm_request_group(ctrl, group_requests, c.group_id, c.priority);
     unsigned slot = page_table[page_id];
     if (!vm_pack_visible_cluster(cid, vis_slot, slot, cluster_data_off, tri_cnt, u,
                                  clusters_raw, page_pool, visible_list, ctrl))
       return;
     ::gl::atomicAdd(&ctrl->phase2_rescued, 1u);
-    if ((u.flags & 128u) != 0u)
-      vm_record_visible_stats(ctrl, tri_cnt, is_fallback);
+    vm_record_visible_stats(ctrl, tri_cnt, c.is_fallback != 0u);
   }
 };
 using VmCullPhase2Program = ::gl::ComputeProgram<float, VmCullPhase2>;
@@ -1203,11 +1170,10 @@ void vm_screen_tile(Shader& shader) {
 }
 
 template<typename T>
-struct VmGtaoCompute {
-  COMPUTE_SHADER(VmGtaoCompute, T, 1, 1, 1);
+struct VmGtaoDepthPrep {
+  COMPUTE_SHADER(VmGtaoDepthPrep, T, 1, 1, 1);
   UNIFORM(u, vm_scene_uniforms);
   BUFFER(depth_buf, float const*);
-  BUFFER(ao_out, float*);
   BUFFER(z_out, float*);
 
   void main() {
@@ -1225,14 +1191,199 @@ struct VmGtaoCompute {
     unsigned py = ::std::min(2u * gy, h - 1u);
     float d = depth_buf[(h - 1u - py) * w + sx];
     if (d >= 0.99999f) {
-      ao_out[gy * half_w + gx] = 1.0f;
       z_out[gy * half_w + gx] = 65500.0f;
       return;
     }
     float z0 = vm_lin_depth(d, u.inv_proj);
+    z_out[gy * half_w + gx] = z0 >= 60000.0f ? 65500.0f : ::std::max(z0, 0.1f);
+  }
+};
+using VmGtaoDepthPrepProgram = ::gl::ComputeProgram<float, VmGtaoDepthPrep>;
+
+inline void vm_gtao_lane(vm_scene_uniforms const& u, float const* z_in, float* ao_out,
+                         unsigned gx0, unsigned gy, unsigned half_w, unsigned half_h) {
+  using namespace ::gl::lane;
+  alignas(32) float gxf[width];
+  for (int i = 0; i < width; ++i)
+    gxf[i] = float(gx0 + i);
+  f gx_f = pack(gxf);
+  f gy_f = f(float(gy));
+  unsigned idx0 = gy * half_w + gx0;
+  f z0 = load(z_in + idx0);
+  alignas(32) float z0v[width];
+  z0.store(z0v);
+  f one = f(1.0f);
+  f all1 = ltf(f(0.0f), f(1.0f));
+  bool any = false;
+  for (int k = 0; k < width; ++k)
+    if (z0v[k] < 60000.0f) {
+      any = true;
+      break;
+    }
+  if (!any) {
+    one.store(ao_out + idx0);
+    return;
+  }
+  float inv_hw_s = 1.0f / float(half_w);
+  float inv_hh_s = 1.0f / float(half_h);
+  f uv_x = (gx_f + f(0.5f)) * f(inv_hw_s);
+  f uv_y = (gy_f + f(0.5f)) * f(inv_hh_s);
+  float ip00 = u.inv_proj[0][0];
+  float ip11 = u.inv_proj[1][1];
+  f ndc_scale_x = f(2.0f * ip00);
+  f ndc_scale_y = f(-2.0f * ip11);
+  f base_ndc_x = uv_x * ndc_scale_x - f(ip00);
+  f base_ndc_y = uv_y * ndc_scale_y + f(ip11);
+  f hwf_m1 = f(float(half_w - 1u)), hhf_m1 = f(float(half_h - 1u));
+  f nxm_f = max(gx_f - f(1.0f), f(0.0f));
+  f nxp_f = min(gx_f + f(1.0f), hwf_m1);
+  f nym_f = max(gy_f - f(1.0f), f(0.0f));
+  f nyp_f = min(gy_f + f(1.0f), hhf_m1);
+  alignas(32) unsigned ixm[width], ixp[width], iym[width], iyp[width];
+  f2i(nxm_f).store(ixm);
+  f2i(nxp_f).store(ixp);
+  f2i(nym_f).store(iym);
+  f2i(nyp_f).store(iyp);
+  alignas(32) float zl[width], zr[width], zu[width], zd[width];
+  for (int k = 0; k < width; ++k) {
+    zl[k] = z_in[gy * half_w + ixm[k]];
+    zr[k] = z_in[gy * half_w + ixp[k]];
+    zu[k] = z_in[iym[k] * half_w + gx0 + k];
+    zd[k] = z_in[iyp[k] * half_w + gx0 + k];
+  }
+  f z_l = pack(zl), z_r = pack(zr), z_u = pack(zu), z_d = pack(zd);
+  f use_l = ltf(absf(z_l - z0), absf(z_r - z0));
+  f use_u = ltf(absf(z_u - z0), absf(z_d - z0));
+  f z_x = select(use_l, z_l, z_r);
+  f z_y = select(use_u, z_u, z_d);
+  f dstep_x = f((2.0f * ip00) * inv_hw_s);
+  f dstep_y = f((-2.0f * ip11) * inv_hh_s);
+  vec<3> p(base_ndc_x * z0, base_ndc_y * z0, -z0);
+  vec<3> p_x((base_ndc_x + select(use_l, -dstep_x, dstep_x)) * z_x, base_ndc_y * z_x, -z_x);
+  vec<3> p_y(base_ndc_x * z_y, (base_ndc_y + select(use_u, -dstep_y, dstep_y)) * z_y, -z_y);
+  vec<3> d_px = select(use_l, p - p_x, p_x - p);
+  vec<3> d_py = select(use_u, p - p_y, p_y - p);
+  vec<3> cr(d_py.y * d_px.z - d_py.z * d_px.y, d_py.z * d_px.x - d_py.x * d_px.z,
+            d_py.x * d_px.y - d_py.y * d_px.x);
+  vec<3> n = cr / sqrt(dot(cr, cr));
+  float radius_m = u.light_info.z;
+  f max_r2 = f((radius_m * 1.8f) * (radius_m * 1.8f));
+  f inv_falloff_r2 = f(1.0f / ((radius_m * 1.65f) * (radius_m * 1.65f)));
+  float proj_scale = ::std::abs(ip00);
+  f view_dist = max(z0, f(0.1f));
+  f rad_den = max(view_dist * f(proj_scale) * f(2.0f), f(0.15f));
+  f rad_raw = f(radius_m) / rad_den;
+  f max_uv_rad = select(ltf(rad_raw, f(0.008f)), f(0.008f),
+                        select(gtf(rad_raw, f(0.095f)), f(0.095f), rad_raw));
+  f jitter = ign(gx_f, gy_f);
+  float aspect = float(u.viewport_w) / ::std::max(float(u.viewport_h), 1.0f);
+  alignas(32) unsigned tir[width];
+  f2i(floorf(jitter * f(32.0f))).store(tir);
+  vm_trig64 const& tr = vm_trig64_tab();
+  alignas(32) float rx[width], ry[width];
+  for (int k = 0; k < width; ++k) {
+    unsigned t = tir[k] & 63u;
+    rx[k] = tr.c[t];
+    ry[k] = tr.s[t];
+  }
+  f rot_x = pack(rx), rot_y = pack(ry);
+  f half_w_f = f(float(half_w)), half_h_f = f(float(half_h));
+  f base_px = uv_x * half_w_f;
+  f base_py = uv_y * half_h_f;
+  f occ_sum = f(0.0f);
+  for (int slice = 0; slice < 3; ++slice) {
+    f dir_rad_x = rot_x * max_uv_rad;
+    f dir_rad_y = rot_y * f(aspect) * max_uv_rad;
+    f dir_ndc_x = dir_rad_x * ndc_scale_x;
+    f dir_ndc_y = dir_rad_y * ndc_scale_y;
+    f dir_px_x = dir_rad_x * half_w_f;
+    f dir_px_y = dir_rad_y * half_h_f;
+    f max_sin_p = f(0.0f), max_sin_n = f(0.0f);
+    for (int si = 1; si <= 4; ++si) {
+      f step_frac = (f(float(si)) - f(0.35f) + jitter * f(0.45f)) * f(0.25f);
+      f s2 = step_frac * step_frac;
+      for (int sign = 0; sign < 2; ++sign) {
+        f sgn = f(sign == 0 ? 1.0f : -1.0f);
+        f tx = base_px + sgn * dir_px_x * s2;
+        f ty = base_py + sgn * dir_px_y * s2;
+        f valid = select(ltf(tx, f(0.0f)), f(0.0f),
+                         select(gtf(tx, half_w_f), f(0.0f),
+                                select(ltf(ty, f(0.0f)), f(0.0f),
+                                       select(gtf(ty, half_h_f), f(0.0f), all1))));
+        f tcx = clamp(tx, f(0.0f), hwf_m1), tcy = clamp(ty, f(0.0f), hhf_m1);
+        alignas(32) unsigned tix[width], tiy[width];
+        f2i(floorf(tcx)).store(tix);
+        f2i(floorf(tcy)).store(tiy);
+        alignas(32) float szl[width];
+        for (int k = 0; k < width; ++k)
+          szl[k] = z_in[tiy[k] * half_w + tix[k]];
+        f sz = select(valid, pack(szl), f(65500.0f));
+        f ndc_tx = base_ndc_x + sgn * dir_ndc_x * s2;
+        f ndc_ty = base_ndc_y + sgn * dir_ndc_y * s2;
+        vec<3> diff(ndc_tx * sz - p.x, ndc_ty * sz - p.y, -sz - p.z);
+        f d2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+        f gate = select(gtf(d2, f(0.0004f)), ltf(d2, max_r2), f(0.0f));
+        f nd = diff.x * n.x + diff.y * n.y + diff.z * n.z;
+        f sin_h = nd / sqrt(d2);
+        f fall_t = f(1.0f) - d2 * inv_falloff_r2;
+        f fall = select(ltf(fall_t, f(0.0f)), f(0.0f),
+                        select(gtf(fall_t, f(1.0f)), f(1.0f), fall_t));
+        f contrib = max(sin_h - f(0.14f), f(0.0f)) * fall;
+        f contrib_m = select(gtf(nd, f(0.0f)), select(gate, contrib, f(0.0f)), f(0.0f));
+        if (sign == 0)
+          max_sin_p = max(max_sin_p, contrib_m);
+        else
+          max_sin_n = max(max_sin_n, contrib_m);
+      }
+    }
+    occ_sum = occ_sum + (max_sin_p + max_sin_n);
+    f next_x = rot_x * f(0.5f) - rot_y * f(0.866025404f);
+    f next_y = rot_x * f(0.866025404f) + rot_y * f(0.5f);
+    rot_x = next_x;
+    rot_y = next_y;
+  }
+  f raw_val = f(1.0f) - (occ_sum * f(1.0f / 6.0f)) * f(u.light_info.w);
+  f raw_ao = select(ltf(raw_val, f(0.08f)), f(0.08f),
+                    select(gtf(raw_val, f(1.0f)), f(1.0f), raw_val));
+  f ao = raw_ao * mix(sqrt(raw_ao), raw_ao, f(0.30f));
+  ao = select(ltf(z0, f(60000.0f)), ao, one);
+  ao.store(ao_out + idx0);
+}
+
+template<typename T>
+struct VmGtaoCompute {
+  COMPUTE_SHADER(VmGtaoCompute, T, 1, 1, 1);
+  UNIFORM(u, vm_scene_uniforms);
+  BUFFER(z_in, float const*);
+  BUFFER(ao_out, float*);
+
+  void main() {
+    unsigned half_w = u.ao_half_w;
+    unsigned half_h = u.ao_half_h;
+    unsigned x0 = gl_WorkGroupID.x * 8u;
+    unsigned y0 = gl_WorkGroupID.y * 8u;
+    for (unsigned y = y0; y < y0 + 8u && y < half_h; ++y) {
+      for (unsigned x = x0; x < x0 + 8u; x += ::gl::lane::width) {
+        if (x + ::gl::lane::width <= half_w) {
+          vm_gtao_lane(u, z_in, ao_out, x, y, half_w, half_h);
+          continue;
+        }
+        for (unsigned xx = x; xx < x0 + 8u && xx < half_w; ++xx)
+          pixel(xx, y);
+        break;
+      }
+    }
+  }
+
+  void pixel(unsigned gx, unsigned gy) {
+    unsigned half_w = u.ao_half_w;
+    unsigned half_h = u.ao_half_h;
+    if (gx >= half_w || gy >= half_h)
+      return;
+    unsigned idx = gy * half_w + gx;
+    float z0 = z_in[idx];
     if (z0 >= 60000.0f) {
-      ao_out[gy * half_w + gx] = 1.0f;
-      z_out[gy * half_w + gx] = 65500.0f;
+      ao_out[idx] = 1.0f;
       return;
     }
 
@@ -1247,15 +1398,16 @@ struct VmGtaoCompute {
     float base_ndc_x = uv_x * ndc_scale_x - ip00;
     float base_ndc_y = uv_y * ndc_scale_y + ip11;
 
-    auto z_at_color = [&](int cx, int cy) -> float {
-      unsigned px = cx < 0 ? 0u : (unsigned(cx) >= w ? w - 1u : unsigned(cx));
-      unsigned pyy = cy < 0 ? 0u : (unsigned(cy) >= h ? h - 1u : unsigned(cy));
-      return vm_lin_depth(depth_buf[(h - 1u - pyy) * w + px], u.inv_proj);
-    };
-    float z_l = z_at_color(int(2u * gx) - 1, int(2u * gy));
-    float z_r = z_at_color(int(2u * gx) + 1, int(2u * gy));
-    float z_u = z_at_color(int(2u * gx), int(2u * gy) - 1);
-    float z_d = z_at_color(int(2u * gx), int(2u * gy) + 1);
+    int gx_i = int(gx), gy_i = int(gy);
+    int hw_i = int(half_w), hh_i = int(half_h);
+    unsigned nxm = gx_i - 1 < 0 ? 0u : unsigned(gx_i - 1);
+    unsigned nxp = gx_i + 1 >= hw_i ? unsigned(hw_i - 1) : unsigned(gx_i + 1);
+    unsigned nym = gy_i - 1 < 0 ? 0u : unsigned(gy_i - 1);
+    unsigned nyp = gy_i + 1 >= hh_i ? unsigned(hh_i - 1) : unsigned(gy_i + 1);
+    float z_l = z_in[gy * half_w + nxm];
+    float z_r = z_in[gy * half_w + nxp];
+    float z_u = z_in[nym * half_w + gx];
+    float z_d = z_in[nyp * half_w + gx];
     bool use_l = ::std::abs(z_l - z0) < ::std::abs(z_r - z0);
     bool use_u = ::std::abs(z_u - z0) < ::std::abs(z_d - z0);
     float z_x = use_l ? z_l : z_r;
@@ -1278,20 +1430,24 @@ struct VmGtaoCompute {
         ::std::clamp(radius_m / ::std::max(view_dist * proj_scale * 2.0f, 0.15f), 0.008f,
                      0.095f);
 
-    float jitter = vm_ign(float(gx), float(gy));
-    float aspect = float(w) / ::std::max(float(h), 1.0f);
+    float jitter = ::gl::lane::ign(float(gx), float(gy));
+    float aspect = float(u.viewport_w) / ::std::max(float(u.viewport_h), 1.0f);
     unsigned ti = unsigned(jitter * 32.0f) & 63u;
     vm_trig64 const& tr = vm_trig64_tab();
     float rot_x = tr.c[ti];
     float rot_y = tr.s[ti];
     float occ_sum = 0.0f;
-    float base_px = uv_x * float(w);
-    float base_py = uv_y * float(h);
+    float base_px = uv_x * float(half_w);
+    float base_py = uv_y * float(half_h);
+    float half_w_f = float(half_w);
+    float half_h_f = float(half_h);
     for (int slice = 0; slice < 3; ++slice) {
       float dir_rad_x = rot_x * max_uv_rad;
       float dir_rad_y = rot_y * aspect * max_uv_rad;
       float dir_ndc_x = dir_rad_x * ndc_scale_x;
       float dir_ndc_y = dir_rad_y * ndc_scale_y;
+      float dir_px_x = dir_rad_x * half_w_f;
+      float dir_px_y = dir_rad_y * half_h_f;
       float max_sin_p = 0.0f;
       float max_sin_n = 0.0f;
       for (int si = 1; si <= 4; ++si) {
@@ -1299,13 +1455,13 @@ struct VmGtaoCompute {
         float s2 = step_frac * step_frac;
         for (int sign = 0; sign < 2; ++sign) {
           float sgn = sign == 0 ? 1.0f : -1.0f;
-          float tx = base_px + sgn * dir_rad_x * float(w) * s2;
-          float ty = base_py + sgn * dir_rad_y * float(h) * s2;
-          if (tx < 0.0f || tx >= float(w) || ty < 0.0f || ty >= float(h))
+          float tx = base_px + sgn * dir_px_x * s2;
+          float ty = base_py + sgn * dir_px_y * s2;
+          if (tx < 0.0f || tx >= half_w_f || ty < 0.0f || ty >= half_h_f)
             continue;
           unsigned tpx = static_cast<unsigned>(tx);
           unsigned tpy = static_cast<unsigned>(ty);
-          float sz = vm_lin_depth(depth_buf[(h - 1u - tpy) * w + tpx], u.inv_proj);
+          float sz = z_in[tpy * half_w + tpx];
           if (sz >= 60000.0f)
             continue;
           float ndc_tx = base_ndc_x + sgn * dir_ndc_x * s2;
@@ -1337,8 +1493,7 @@ struct VmGtaoCompute {
     float raw_ao = ::std::clamp(1.0f - (occ_sum * (1.0f / 6.0f)) * u.light_info.w, 0.08f,
                                 1.0f);
     float ao = raw_ao * mix(::std::sqrt(raw_ao), raw_ao, 0.30f);
-    ao_out[gy * half_w + gx] = ao;
-    z_out[gy * half_w + gx] = view_dist;
+    ao_out[idx] = ao;
   }
 };
 using VmGtaoComputeProgram = ::gl::ComputeProgram<float, VmGtaoCompute>;
@@ -1444,7 +1599,7 @@ struct VmVolMarch {
     float phase =
         (1.0f - g2) / (4.0f * 3.14159265f * denom * ::std::sqrt(denom)) * 1.55f + 0.07f;
 
-    float jitter = vm_ign(fpx, fpy);
+    float jitter = ::gl::lane::ign(fpx, fpy);
     int num_steps = 20;
     float dt = march_dist / float(num_steps);
     float strength = u.scene_info.z;
@@ -1590,8 +1745,8 @@ struct VmVisMesh {
       vm_mat4 mvp = inst_mvp_norm[mvp_idx];
       unsigned locals[3] = {l0, l1, l2};
       for (unsigned corner = 0; corner < 3; ++corner) {
-        vm_grid_pos gp =
-            vm_decode_grid_pos(page_pool, data_base_word, locals[corner], cw.vert_bits, cw);
+        vm_grid_pos gp = vm_decode_grid_pos(page_pool, data_base_word, locals[corner],
+                                            cw.vert_bits, cw);
         gl_Position[out + corner] =
             mvp * vm_vec4(static_cast<float>(gp.x), static_cast<float>(gp.y),
                           static_cast<float>(gp.z), 1.0f);
@@ -1750,47 +1905,52 @@ struct VmResolveFragment {
       vm_visible_cluster const vis = visible_list[vis_idx];
       unsigned inst_idx = vis.inst_and_tri & 0xFFFu;
       vm_mesh_instance const& inst = instances[inst_idx];
-      unsigned mvp_idx = vis.global_inst_and_vert & 0x3FFFu;
-      vm_mat4 mvp_q = inst_mvp_norm[mvp_idx];
 
-      unsigned data_base_word = vis.data_base_word;
-      unsigned h0 = vis.h0, h1 = vis.h1, h2p = vis.h2_packed;
-      unsigned min_u = vis.uv_min & 0xFFFFu, min_v = vis.uv_min >> 16;
-      unsigned bu = (vis.global_inst_and_vert >> 23) & 31u;
-      unsigned bv = (vis.inst_and_tri >> 25) & 31u;
-      unsigned min_x = h0 & 0xFFFFu, min_y = h0 >> 16, min_z = h1 & 0xFFFFu;
-      unsigned bx = (h1 >> 16) & 31u, by = (h1 >> 21) & 31u, bz = (h1 >> 26) & 31u;
-      unsigned idx_bits = h2p & 15u, tri_delta_bits = (h2p >> 4) & 15u;
-      unsigned vert_bits = (h2p >> 8) & 255u, tri_bit_off = h2p >> 16;
+      vm_decoded_vertex d0, d1, d2;
+      vm_vec4 c0, c1, c2;
+      {
+        unsigned mvp_idx = vis.global_inst_and_vert & 0x3FFFu;
+        vm_mat4 mvp_q = inst_mvp_norm[mvp_idx];
 
-      unsigned tri_bits = idx_bits + 2u * tri_delta_bits;
-      unsigned t_bit_pos = tri_bit_off + tri_idx * tri_bits;
-      unsigned t_raw = vm_read_pool_u32(page_pool, data_base_word, t_bit_pos);
-      unsigned i0, i1, i2;
-      vm_decode_tri_indices(t_raw, idx_bits, tri_delta_bits, i0, i1, i2);
-      unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
-      if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
-        continue;
+        unsigned data_base_word = vis.data_base_word;
+        unsigned h0 = vis.h0, h1 = vis.h1, h2p = vis.h2_packed;
+        unsigned min_u = vis.uv_min & 0xFFFFu, min_v = vis.uv_min >> 16;
+        unsigned bu = (vis.global_inst_and_vert >> 23) & 31u;
+        unsigned bv = (vis.inst_and_tri >> 25) & 31u;
+        unsigned min_x = h0 & 0xFFFFu, min_y = h0 >> 16, min_z = h1 & 0xFFFFu;
+        unsigned bx = (h1 >> 16) & 31u, by = (h1 >> 21) & 31u, bz = (h1 >> 26) & 31u;
+        unsigned idx_bits = h2p & 15u, tri_delta_bits = (h2p >> 4) & 15u;
+        unsigned vert_bits = (h2p >> 8) & 255u, tri_bit_off = h2p >> 16;
 
-      vm_cluster_words cw;
-      cw.min_x = min_x; cw.min_y = min_y; cw.min_z = min_z;
-      cw.bx = bx; cw.by = by; cw.bz = bz;
-      cw.idx_bits = idx_bits; cw.tri_delta_bits = tri_delta_bits;
-      cw.tri_bit_off = tri_bit_off; cw.vert_bits = vert_bits;
+        unsigned tri_bits = idx_bits + 2u * tri_delta_bits;
+        unsigned t_bit_pos = tri_bit_off + tri_idx * tri_bits;
+        unsigned t_raw = vm_read_pool_u32(page_pool, data_base_word, t_bit_pos);
+        unsigned i0, i1, i2;
+        vm_decode_tri_indices(t_raw, idx_bits, tri_delta_bits, i0, i1, i2);
+        unsigned vert_count = ::std::min(256u, (vis.global_inst_and_vert >> 14) & 511u);
+        if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
+          continue;
 
-      vm_decoded_vertex d0 = vm_decode_vertex(page_pool, data_base_word, i0, vert_bits, cw,
-                                              has_uvs, min_u, min_v, bu, bv);
-      vm_decoded_vertex d1 = vm_decode_vertex(page_pool, data_base_word, i1, vert_bits, cw,
-                                              has_uvs, min_u, min_v, bu, bv);
-      vm_decoded_vertex d2 = vm_decode_vertex(page_pool, data_base_word, i2, vert_bits, cw,
-                                              has_uvs, min_u, min_v, bu, bv);
+        vm_cluster_words cw;
+        cw.min_x = min_x; cw.min_y = min_y; cw.min_z = min_z;
+        cw.bx = bx; cw.by = by; cw.bz = bz;
+        cw.idx_bits = idx_bits; cw.tri_delta_bits = tri_delta_bits;
+        cw.tri_bit_off = tri_bit_off; cw.vert_bits = vert_bits;
 
-      vm_vec4 c0 = mvp_q * vm_vec4(static_cast<float>(d0.gx), static_cast<float>(d0.gy),
-                                   static_cast<float>(d0.gz), 1.0f);
-      vm_vec4 c1 = mvp_q * vm_vec4(static_cast<float>(d1.gx), static_cast<float>(d1.gy),
-                                   static_cast<float>(d1.gz), 1.0f);
-      vm_vec4 c2 = mvp_q * vm_vec4(static_cast<float>(d2.gx), static_cast<float>(d2.gy),
-                                   static_cast<float>(d2.gz), 1.0f);
+        d0 = vm_decode_vertex(page_pool, data_base_word, i0, vert_bits, cw,
+                              has_uvs, min_u, min_v, bu, bv);
+        d1 = vm_decode_vertex(page_pool, data_base_word, i1, vert_bits, cw,
+                              has_uvs, min_u, min_v, bu, bv);
+        d2 = vm_decode_vertex(page_pool, data_base_word, i2, vert_bits, cw,
+                              has_uvs, min_u, min_v, bu, bv);
+
+        c0 = mvp_q * vm_vec4(static_cast<float>(d0.gx), static_cast<float>(d0.gy),
+                             static_cast<float>(d0.gz), 1.0f);
+        c1 = mvp_q * vm_vec4(static_cast<float>(d1.gx), static_cast<float>(d1.gy),
+                             static_cast<float>(d1.gz), 1.0f);
+        c2 = mvp_q * vm_vec4(static_cast<float>(d2.gx), static_cast<float>(d2.gy),
+                             static_cast<float>(d2.gz), 1.0f);
+      }
 
       float inv_wh_x = 1.0f / ::std::max(width, 1u);
       float inv_wh_y = 1.0f / ::std::max(height, 1u);
@@ -1895,8 +2055,10 @@ struct VmResolveFragment {
                         (dq1.z * dbdy1 + dq2.z * dbdy2) * a_ext_q.z, 0.0f);
             vm_vec3 dwp_dx(dwp_dx_h.x, dwp_dx_h.y, dwp_dx_h.z);
             vm_vec3 dwp_dy(dwp_dy_h.x, dwp_dy_h.y, dwp_dy_h.z);
-            vm_vec4 diff = vm_sample_tex_grad(diff_tex, uv_u, uv_v, du_dx, dv_dx, du_dy, dv_dy);
-            vm_vec4 na = vm_sample_tex_grad(norarm_tex, uv_u, uv_v, du_dx, dv_dx, du_dy, dv_dy);
+            vm_vec4 diff =
+                vm_sample_tex_grad(diff_tex, uv_u, uv_v, du_dx, dv_dx, du_dy, dv_dy);
+            vm_vec4 na =
+                vm_sample_tex_grad(norarm_tex, uv_u, uv_v, du_dx, dv_dx, du_dy, dv_dy);
             float nor_x = na.x * 2.0f - 1.0f;
             float nor_y = na.y * 2.0f - 1.0f;
             float nor_z = ::std::sqrt(::std::max(1.0f - (nor_x * nor_x + nor_y * nor_y), 0.04f));
@@ -2128,6 +2290,251 @@ struct VmFloorPrezCompute {
 };
 using VmFloorPrezComputeProgram = ::gl::ComputeProgram<float, VmFloorPrezCompute>;
 
+inline vm_vec3 vm_floor_base_albedo() {
+  static vm_vec3 const k = vm_srgb_to_linear(vm_vec3(0.5f)) * 0.72f;
+  return k;
+}
+
+inline ::gl::lane::f vm_lane_shadow_tap_v(float const* shadow_map, unsigned w, unsigned h,
+                                          ::gl::lane::f su, ::gl::lane::f sv,
+                                          ::gl::lane::f z_ref) {
+  using namespace ::gl::lane;
+  f const swf = f(float(w)), shf = f(float(h));
+  f const wm1 = f(float(w - 1u)), hm1 = f(float(h - 1u));
+  f px = su * swf - f(0.5f);
+  f py = sv * shf - f(0.5f);
+  f x0f = floorf(px), y0f = floorf(py);
+  f fx = px - i2f(f2i(x0f));
+  f fy = py - i2f(f2i(y0f));
+  f cx0 = clamp(x0f, f(0.0f), wm1), cx1 = clamp(x0f + f(1.0f), f(0.0f), wm1);
+  f cy0 = clamp(y0f, f(0.0f), hm1), cy1 = clamp(y0f + f(1.0f), f(0.0f), hm1);
+  f row0 = hm1 - cy0, row1 = hm1 - cy1;
+  f i00 = row0 * swf + cx0, i01 = row0 * swf + cx1;
+  f i10 = row1 * swf + cx0, i11 = row1 * swf + cx1;
+  alignas(32) unsigned a[width], b[width], c[width], d[width];
+  f2i(i00).store(a);
+  f2i(i01).store(b);
+  f2i(i10).store(c);
+  f2i(i11).store(d);
+  alignas(32) float va[width], vb[width], vc[width], vd[width];
+  for (int k = 0; k < width; ++k) {
+    va[k] = shadow_map[a[k]];
+    vb[k] = shadow_map[b[k]];
+    vc[k] = shadow_map[c[k]];
+    vd[k] = shadow_map[d[k]];
+  }
+  f tl = select(lef(z_ref, pack(va)), f(1.0f), f(0.0f));
+  f tr = select(lef(z_ref, pack(vb)), f(1.0f), f(0.0f));
+  f bl = select(lef(z_ref, pack(vc)), f(1.0f), f(0.0f));
+  f br = select(lef(z_ref, pack(vd)), f(1.0f), f(0.0f));
+  f top = tl + (tr - tl) * fx;
+  f bot = bl + (br - bl) * fx;
+  return top + (bot - top) * fy;
+}
+
+inline void vm_bgfill_floor_group(vm_floor_uniforms const& u, float const* gtao_buf,
+                                  float const* shadow_map, float* hdr_out, unsigned x,
+                                  unsigned y, unsigned w, unsigned h) {
+  using namespace ::gl::lane;
+  unsigned const hw = static_cast<unsigned>(u.screen_info.z);
+  unsigned const hh = static_cast<unsigned>(u.screen_info.w);
+  alignas(32) float fxa[width];
+  for (int i = 0; i < width; ++i)
+    fxa[i] = float(x + i) + 0.5f;
+  f fx = pack(fxa);
+  f fy = f(float(y) + 0.5f);
+  vec<3> n = fx * v3(u.ray_step_x) + fy * v3(u.ray_step_y) +
+             v3(u.ray_base);
+  f lam = (f(u.floor_y) - f(u.cam_pos.y)) / n.y;
+  vec<3> wp(f(u.cam_pos.x) + n.x * lam, f(u.floor_y), f(u.cam_pos.z) + n.z * lam);
+
+  f gpx = (fx / f(float(w))) * f(float(hw)) - f(0.5f);
+  f gpy = (fy / f(float(h))) * f(float(hh)) - f(0.5f);
+  f gx0 = floorf(gpx), gy0 = floorf(gpy);
+  f gfx = gpx - i2f(f2i(gx0));
+  f gfy = gpy - i2f(f2i(gy0));
+  f hwf = f(float(hw)), hm1 = f(float(hw - 1u));
+  f hhf = f(float(hh)), hmh1 = f(float(hh - 1u));
+  f cx0 = clamp(gx0, f(0.0f), hm1), cx1 = clamp(gx0 + f(1.0f), f(0.0f), hm1);
+  f cy0 = clamp(gy0, f(0.0f), hmh1), cy1 = clamp(gy0 + f(1.0f), f(0.0f), hmh1);
+  f gi00 = cy0 * hwf + cx0, gi01 = cy0 * hwf + cx1;
+  f gi10 = cy1 * hwf + cx0, gi11 = cy1 * hwf + cx1;
+  alignas(32) unsigned ga[width], gb[width], gc[width], gd[width];
+  f2i(gi00).store(ga);
+  f2i(gi01).store(gb);
+  f2i(gi10).store(gc);
+  f2i(gi11).store(gd);
+  alignas(32) float gva[width], gvb[width], gvc[width], gvd[width];
+  for (int k = 0; k < width; ++k) {
+    gva[k] = gtao_buf[ga[k]];
+    gvb[k] = gtao_buf[gb[k]];
+    gvc[k] = gtao_buf[gc[k]];
+    gvd[k] = gtao_buf[gd[k]];
+  }
+  f g_tl = pack(gva), g_tr = pack(gvb), g_bl = pack(gvc), g_br = pack(gvd);
+  f gtop = g_tl + (g_tr - g_tl) * gfx;
+  f gbot = g_bl + (g_br - g_bl) * gfx;
+  f gtao = gtop + (gbot - gtop) * gfy;
+
+  f sun_vis;
+  if (u.sun_dir.y <= -0.02f) {
+    sun_vis = f(0.0f);
+  } else {
+    vec<3> sd = v3(u.sun_dir);
+    vec<3> bp(wp.x + sd.x * f(0.10f), wp.y + f(0.14f) + sd.y * f(0.10f),
+              wp.z + sd.z * f(0.10f));
+    vec<3> ndc = mat4_v3(u.shadow_view_proj, bp.x, bp.y, bp.z);
+    f su = ndc.x * f(0.5f) + f(0.5f);
+    f sv = f(0.5f) - ndc.y * f(0.5f);
+    f dw = ndc.z;
+    f in_box = smoothstep(0.0f, 0.06f, su) *
+               smoothstep(0.0f, 0.06f, f(1.0f) - su) *
+               smoothstep(0.0f, 0.06f, sv) *
+               smoothstep(0.0f, 0.06f, f(1.0f) - sv) *
+               select(lef(f(0.0f), dw), f(1.0f), f(0.0f)) *
+               select(lef(dw, f(1.0f)), f(1.0f), f(0.0f));
+    alignas(32) float ib[width];
+    in_box.store(ib);
+    bool any = false;
+    for (int i = 0; i < width; ++i)
+      if (ib[i] > 0.001f) {
+        any = true;
+        break;
+      }
+    if (!any) {
+      sun_vis = f(1.0f);
+    } else {
+      f z_ref = dw * f(0.5f) + f(0.5f) - f(0.000275f);
+      float rad_s = u.inv_shadow_size * 1.65f;
+      f ign64 = ign(fx, fy) * f(64.0f);
+      alignas(32) unsigned ti[width];
+      f2i(floorf(ign64)).store(ti);
+      vm_trig64 const& tr = vm_trig64_tab();
+      alignas(32) float ca[width], sa[width];
+      for (int i = 0; i < width; ++i) {
+        ca[i] = tr.c[ti[i] & 63u] * rad_s;
+        sa[i] = tr.s[ti[i] & 63u] * rad_s;
+      }
+      f ca_v = pack(ca), sa_v = pack(sa);
+      f cu = clamp(su, f(0.002f), f(0.998f)), cv = clamp(sv, f(0.002f), f(0.998f));
+      f sum = vm_lane_shadow_tap_v(shadow_map, u.shadow_w, u.shadow_h, cu, cv, z_ref);
+      sum += vm_lane_shadow_tap_v(shadow_map, u.shadow_w, u.shadow_h, cu + ca_v, cv + sa_v,
+                                  z_ref);
+      sum += vm_lane_shadow_tap_v(shadow_map, u.shadow_w, u.shadow_h, cu - ca_v, cv - sa_v,
+                                  z_ref);
+      sum += vm_lane_shadow_tap_v(shadow_map, u.shadow_w, u.shadow_h, cu - sa_v, cv + ca_v,
+                                  z_ref);
+      sum += vm_lane_shadow_tap_v(shadow_map, u.shadow_w, u.shadow_h, cu + sa_v, cv - ca_v,
+                                  z_ref);
+      sun_vis = select(lef(in_box, f(0.001f)), f(1.0f),
+                       mix(f(1.0f), sum * f(0.2f), in_box));
+    }
+  }
+
+  vec<3> to_cam(f(u.cam_pos.x) - wp.x, f(u.cam_pos.y) - wp.y, f(u.cam_pos.z) - wp.z);
+  f dist = length(to_cam);
+  vec<3> v = to_cam / max(dist, f(0.001f));
+  vm_vec3 const k_alb = vm_floor_base_albedo();
+  vec<3> albedo(f(k_alb.x), f(k_alb.y), f(k_alb.z));
+  f ndotv = max(v.y, f(0.001f));
+  vec<3> lo;
+  float const ndotl_s = ::std::max(u.sun_dir.y, 0.0f);
+  if (ndotl_s <= 0.0f) {
+    lo = vec<3>(f(0.0f), f(0.0f), f(0.0f));
+  } else {
+    float roughness = ::std::sqrt(::std::clamp(0.88f * 0.88f, 0.06f, 0.96f));
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+    float inv_k = 1.0f - k;
+    vec<3> hs = v + v3(u.sun_dir);
+    vec<3> hv = hs / sqrt(dot(hs, hs));
+    f ndoth = max(hv.y, f(0.0f));
+    f vdoth = max(dot(v, hv), f(0.0f));
+    f denom_d = ndoth * ndoth * f(a2 - 1.0f) + f(1.0f);
+    f d = f(a2) / (f(3.14159265f) * denom_d * denom_d + f(1e-5f));
+    float k2 = ndotl_s * inv_k + k;
+    f vis = f(0.25f) / max((ndotv * f(inv_k) + f(k)) * f(k2), f(1e-5f));
+    f f1 = f(1.0f) - vdoth;
+    f f2 = f1 * f1;
+    f t3 = f2 * f2 * f1;
+    vec<3> fres(f(0.04f) + f(0.96f) * t3, f(0.04f) + f(0.96f) * t3,
+                f(0.04f) + f(0.96f) * t3);
+    vec<3> spec = (d * vis) * fres;
+    vec<3> kd(f(1.0f) - fres.x, f(1.0f) - fres.y, f(1.0f) - fres.z);
+    lo = (kd * albedo * f(0.318309886f) + spec) * vec<3>(f(5.40f), f(3.65f), f(2.02f)) *
+         (f(ndotl_s) * sun_vis);
+    lo = select(lef(sun_vis, f(0.001f)), vec<3>(f(0.0f), f(0.0f), f(0.0f)), lo);
+  }
+  f outside_factor = f(1.0f) - smoothstep(-28.0f, -10.0f, wp.z);
+  vec<3> sky_col = mix3(vec<3>(f(0.018f), f(0.036f), f(0.082f)),
+                                vec<3>(f(0.11f), f(0.21f), f(0.42f)), outside_factor);
+  static vm_vec3 const portal_dir = ::gl::normalize(vm_vec3(0.08f, -0.15f, -0.98f));
+  float pb_t = ::std::max(portal_dir.y * 0.55f + 0.45f, 0.0f);
+  vec<3> pb42(f(0.42f * pb_t * 0.42f), f(0.17f * pb_t * 0.42f), f(0.075f * pb_t * 0.42f));
+  vec<3> to_bounce(f(0.4f) - wp.x, f(0.8f) - wp.y, f(-4.5f) - wp.z);
+  f b_dist = length(to_bounce);
+  vec<3> b_dir = to_bounce / max(b_dist, f(0.25f));
+  f b_atten = f(1.0f) / (f(1.0f) + b_dist * b_dist * f(0.018f));
+  f b_ndot = max(b_dir.y * f(0.65f) + f(0.35f), f(0.0f));
+  vec<3> cavern(f(1.28f) * b_atten * b_ndot * f(1.15f), f(0.68f) * b_atten * b_ndot * f(1.15f),
+                f(0.32f) * b_atten * b_ndot * f(1.15f));
+  vec<3> indirect = ((sky_col + pb42) + cavern) * albedo * gtao;
+  f r1 = f(1.0f) - ndotv;
+  f r2 = r1 * r1;
+  float s_rim = ::std::max(u.sun_dir.y * 0.5f + 0.5f, 0.0f);
+  f rim = (r2 * r2) * f(s_rim) * (f(0.08f) + f(0.42f) * sun_vis);
+  vec<3> rim_t(f(1.05f) * rim * gtao * f(0.28f), f(0.52f) * rim * gtao * f(0.28f),
+               f(0.18f) * rim * gtao * f(0.28f));
+  vec<3> color = (lo + indirect) + rim_t;
+  f fog_on = gtf(dist, f(u.fog_start));
+  alignas(32) float fm[width];
+  fog_on.store(fm);
+  bool any_fog = false;
+  for (int i = 0; i < width; ++i)
+    if (fm[i] != 0.0f) {
+      any_fog = true;
+      break;
+    }
+  if (any_fog) {
+    vec<3> vd(-v.x, -v.y, -v.z);
+    vec<3> hd(vd.x, max(vd.y, f(0.03f)), vd.z);
+    vec<3> hnd = hd / sqrt(dot(hd, hd));
+    f sun_dot = max(dot(hnd, v3(u.sun_dir)), f(0.0f));
+    f t = f(1.0f) - clamp(hnd.y, f(0.0f), f(1.0f));
+    vec<3> sky = mix3(vec<3>(f(0.032f), f(0.135f), f(0.44f)),
+                              vec<3>(f(0.15f), f(0.34f), f(0.64f)),
+                              sample_lut(t, vm_pow_145_tab(), 513u));
+    vec<3> h_tint = mix3(vec<3>(f(0.52f), f(0.56f), f(0.68f)),
+                                 vec<3>(f(1.15f), f(0.66f), f(0.36f)),
+                                 sample_lut(sun_dot, vm_pow_14_tab(), 513u) * f(0.78f) +
+                                     f(0.22f));
+    sky = mix3(sky, h_tint, sample_lut(t, vm_pow_42_tab(), 513u) * f(0.88f));
+    f sd2 = sun_dot * sun_dot;
+    f glow6 = sd2 * sd2 * sd2 * f(0.48f);
+    vec<3> haze(sky.x + f(1.65f) * glow6, sky.y + f(0.92f) * glow6, sky.z + f(0.40f) * glow6);
+    vec<3> dust_col = mix3(vec<3>(f(0.72f), f(0.38f), f(0.20f)), haze * f(0.58f),
+                                   f(0.42f));
+    f ex = exp2f((f(0.0f) - (dist - f(u.fog_start)) * f(0.0022f)) *
+                 f(1.4426950408889634f));
+    f fog_amt = clamp((f(1.0f) - ex) * f(0.48f), f(0.0f), f(0.48f));
+    color = select(fog_on, mix3(color, dust_col, fog_amt), color);
+  }
+
+  alignas(32) float cx[width], cyv[width], czv[width];
+  color.x.store(cx);
+  color.y.store(cyv);
+  color.z.store(czv);
+  std::size_t o = (std::size_t(y) * w + x) * 4u;
+  for (int i = 0; i < width; ++i) {
+    std::size_t oi = o + std::size_t(i) * 4u;
+    hdr_out[oi + 0u] = ::std::max(cx[i], 0.0f);
+    hdr_out[oi + 1u] = ::std::max(cyv[i], 0.0f);
+    hdr_out[oi + 2u] = ::std::max(czv[i], 0.0f);
+    hdr_out[oi + 3u] = 1.0f;
+  }
+}
+
 template<typename T>
 struct VmBgFillCompute {
   COMPUTE_SHADER(VmBgFillCompute, T, 1, 1, 1);
@@ -2141,7 +2548,35 @@ struct VmBgFillCompute {
   BUFFER(hdr_out, float*);
 
   void main() {
-    vm_screen_tile(*this);
+    unsigned w = static_cast<unsigned>(u.screen_info.x);
+    unsigned h = static_cast<unsigned>(u.screen_info.y);
+    unsigned x0 = gl_WorkGroupID.x * 8u;
+    unsigned y0 = gl_WorkGroupID.y * 8u;
+    bool lane_ok = floor_diff_tex.data == nullptr &&
+                   static_cast<unsigned>(u.screen_info.z) > 0u &&
+                   static_cast<unsigned>(u.screen_info.w) > 0u && u.shadow_w > 0u &&
+                   u.shadow_h > 0u;
+    for (unsigned y = y0; y < y0 + 8u && y < h; ++y) {
+      for (unsigned x = x0; x < x0 + 8u; x += ::gl::lane::width) {
+        if (lane_ok && x + ::gl::lane::width <= w) {
+          unsigned vo = y * w + x;
+          unsigned di = (h - 1u - y) * w + x;
+          bool ok = true;
+          for (unsigned i = 0; i < ::gl::lane::width; ++i)
+            if (vis_buf[vo + i] != 0u || depth_buf[di + i] >= 0.99999f) {
+              ok = false;
+              break;
+            }
+          if (ok) {
+            vm_bgfill_floor_group(u, gtao_buf, shadow_map, hdr_out, x, y, w, h);
+            continue;
+          }
+        }
+        for (unsigned xx = x; xx < x0 + 8u && xx < w; ++xx)
+          pixel(xx, y);
+        break;
+      }
+    }
   }
 
   void pixel(unsigned x, unsigned y) {
@@ -2164,8 +2599,7 @@ struct VmBgFillCompute {
       float du_dx = 0.0f, dv_dx = 0.0f, du_dy = 0.0f, dv_dy = 0.0f;
       vm_vec3 wp = vm_floor_pixel(u, fx, fy, &du_dx, &dv_dx, &du_dy, &dv_dy);
       vm_vec3 n(0.0f, 1.0f, 0.0f);
-      static vm_vec3 const k_floor_base = vm_srgb_to_linear(vm_vec3(0.5f)) * 0.72f;
-      vm_vec3 albedo = k_floor_base;
+      vm_vec3 albedo = vm_floor_base_albedo();
       if (floor_diff_tex.data != nullptr) {
         float const tu = wp.x * 0.14f;
         float const tv = wp.z * 0.14f;
@@ -2303,6 +2737,89 @@ struct VmBloomBlur {
   }
 };
 
+inline void vm_tonemap_lane(vm_composite_uniforms const& u, float const* hdr_buf,
+                            float const* bloom_buf, float const* vol_buf,
+                            unsigned char* dst, unsigned x, unsigned y) {
+  using namespace ::gl::lane;
+  alignas(32) float fxa[width];
+  for (int i = 0; i < width; ++i)
+    fxa[i] = float(x + i) + 0.5f;
+  f uvx = pack(fxa) / f(float(u.width));
+  f uvy = f(float(y) + 0.5f) / f(float(u.height));
+  std::size_t o = (std::size_t(y) * u.width + x) * 4u;
+  alignas(32) float hr[width], hg[width], hb[width];
+  for (int k = 0; k < width; ++k) {
+    hr[k] = hdr_buf[o + std::size_t(k) * 4u];
+    hg[k] = hdr_buf[o + std::size_t(k) * 4u + 1u];
+    hb[k] = hdr_buf[o + std::size_t(k) * 4u + 2u];
+  }
+  f col_r = select(ltf(pack(hr), f(0.0f)), f(0.0f), pack(hr));
+  f col_g = select(ltf(pack(hg), f(0.0f)), f(0.0f), pack(hg));
+  f col_b = select(ltf(pack(hb), f(0.0f)), f(0.0f), pack(hb));
+  vec<3> bloom = bilinear_rgb(bloom_buf, u.bloom_w, u.bloom_h, uvx, uvy);
+  vec<3> vol;
+  if (u.vol_strength > 0.0f) {
+    f vdx = f(u.inv_vol_w) * f(0.72f);
+    f vdy = f(u.inv_vol_h) * f(0.72f);
+    vec<3> s0 = bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy + vdy);
+    vec<3> s1 = bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy + vdy);
+    vec<3> s2 = bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx + vdx, uvy - vdy);
+    vec<3> s3 = bilinear_rgb(vol_buf, u.vol_w, u.vol_h, uvx - vdx, uvy - vdy);
+    vol = ((s0 + s1) + s2) + s3;
+    vol = vol * f(0.25f * u.vol_strength);
+  } else {
+    vol = vec<3>(f(0.0f), f(0.0f), f(0.0f));
+  }
+  f bi = f(u.bloom_intensity);
+  col_r = (col_r + vol.x) + bloom.x * bi;
+  col_g = (col_g + vol.y) + bloom.y * bi;
+  col_b = (col_b + vol.z) + bloom.z * bi;
+  f exposure = f(u.exposure);
+  col_r *= exposure;
+  col_g *= exposure;
+  col_b *= exposure;
+  auto aces_ch = [](f cx) {
+    f num = cx * (f(2.51f) * cx + f(0.03f));
+    f den = cx * (f(2.43f) * cx + f(0.59f)) + f(0.14f);
+    f v = num / den;
+    return select(ltf(v, f(0.0f)), f(0.0f), select(gtf(v, f(1.0f)), f(1.0f), v));
+  };
+  f mx = aces_ch(col_r), my = aces_ch(col_g), mz = aces_ch(col_b);
+  f lum = (mx * f(0.2126f) + my * f(0.7152f)) + mz * f(0.0722f);
+  mx = lum + (mx - lum) * f(1.12f);
+  my = lum + (my - lum) * f(1.12f);
+  mz = lum + (mz - lum) * f(1.12f);
+  auto clamp01 = [](f v) {
+    return select(ltf(v, f(0.0f)), f(0.0f), select(gtf(v, f(1.0f)), f(1.0f), v));
+  };
+  mx = clamp01(mx);
+  my = clamp01(my);
+  mz = clamp01(mz);
+  f sx = mx * mx * (f(3.0f) - f(2.0f) * mx);
+  f sy = my * my * (f(3.0f) - f(2.0f) * my);
+  f sz = mz * mz * (f(3.0f) - f(2.0f) * mz);
+  mx = mx + (sx - mx) * f(0.12f);
+  my = my + (sy - my) * f(0.12f);
+  mz = mz + (sz - mz) * f(0.12f);
+  f dx = uvx - f(0.5f);
+  f dy = uvy - f(0.5f);
+  f vig = f(1.0f) - (dx * dx + dy * dy) * f(0.24f);
+  f vg = select(ltf(vig, f(0.78f)), f(0.78f), select(gtf(vig, f(1.0f)), f(1.0f), vig));
+  mx *= vg;
+  my *= vg;
+  mz *= vg;
+  alignas(32) float vz[width], vy[width], vx[width];
+  sample_lut(mz, gamma_22_tab(), 4097u).store(vz);
+  sample_lut(my, gamma_22_tab(), 4097u).store(vy);
+  sample_lut(mx, gamma_22_tab(), 4097u).store(vx);
+  for (int k = 0; k < width; ++k) {
+    dst[o + std::size_t(k) * 4u] = ::gl::unorm8(vz[k]);
+    dst[o + std::size_t(k) * 4u + 1u] = ::gl::unorm8(vy[k]);
+    dst[o + std::size_t(k) * 4u + 2u] = ::gl::unorm8(vx[k]);
+    dst[o + std::size_t(k) * 4u + 3u] = 255;
+  }
+}
+
 template<typename T>
 struct VmTonemap {
   COMPUTE_SHADER(VmTonemap, T, 1, 1, 1);
@@ -2313,7 +2830,21 @@ struct VmTonemap {
   BUFFER(dst, unsigned char*);
 
   void main() {
-    vm_screen_tile(*this);
+    unsigned w = u.width;
+    unsigned h = u.height;
+    unsigned x0 = gl_WorkGroupID.x * 8u;
+    unsigned y0 = gl_WorkGroupID.y * 8u;
+    for (unsigned y = y0; y < y0 + 8u && y < h; ++y) {
+      for (unsigned x = x0; x < x0 + 8u; x += ::gl::lane::width) {
+        if (x + ::gl::lane::width <= w) {
+          vm_tonemap_lane(u, hdr_buf, bloom_buf, vol_buf, dst, x, y);
+          continue;
+        }
+        for (unsigned xx = x; xx < x0 + 8u && xx < w; ++xx)
+          pixel(xx, y);
+        break;
+      }
+    }
   }
 
   void pixel(unsigned px, unsigned py) {
@@ -2352,9 +2883,9 @@ struct VmTonemap {
     float dy = uvy - 0.5f;
     float vig = 1.0f - (dx * dx + dy * dy) * 0.24f;
     mapped = mapped * ::std::clamp(vig, 0.78f, 1.0f);
-    dst[ho] = ::gl::unorm8(vm_gamma_22(mapped.z));
-    dst[ho + 1] = ::gl::unorm8(vm_gamma_22(mapped.y));
-    dst[ho + 2] = ::gl::unorm8(vm_gamma_22(mapped.x));
+    dst[ho] = ::gl::unorm8(::gl::lane::gamma_22(mapped.z));
+    dst[ho + 1] = ::gl::unorm8(::gl::lane::gamma_22(mapped.y));
+    dst[ho + 2] = ::gl::unorm8(::gl::lane::gamma_22(mapped.x));
     dst[ho + 3] = 255;
   }
 };

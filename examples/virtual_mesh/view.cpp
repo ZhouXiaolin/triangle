@@ -239,26 +239,14 @@ main(int argc, char **argv) {
       return 1;
     }
   } else {
+    float const identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     try {
       for (std::string const& path : assets)
         renderer.asset(path);
-    } catch (std::exception const& e) {
-      ::std::fprintf(stderr, "error: %s\n", e.what());
-      return 1;
-    }
-
-    if (!textures.empty()) {
-      try {
+      if (!textures.empty()) {
         for (std::size_t i = 0; i < assets.size(); ++i)
           renderer.set_material_textures(unsigned(i), textures[0], textures[1], textures[2]);
-      } catch (std::exception const& e) {
-        ::std::fprintf(stderr, "error: %s\n", e.what());
-        return 1;
       }
-    }
-
-    float const identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    try {
       for (std::size_t i = 0; i < assets.size(); ++i)
         renderer.instance(unsigned(i), identity, virtual_mesh::Renderer::Material{});
     } catch (std::exception const& e) {

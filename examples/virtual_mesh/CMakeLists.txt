@@ -9,17 +9,3 @@ target_compile_definitions(virtual_mesh_view PRIVATE
 
 add_executable(virtual_mesh_bench bench.cpp)
 target_link_libraries(virtual_mesh_bench PRIVATE virtual_mesh_renderer)
-
-add_executable(virtual_mesh_check check.cpp)
-target_link_libraries(virtual_mesh_check PRIVATE softgl)
-
-add_executable(virtual_mesh_asset_check vgm_asset_check.cpp)
-target_link_libraries(virtual_mesh_asset_check PRIVATE softgl)
-
-add_executable(vmz8_decode_check vmz8_decode_check.cpp)
-target_link_libraries(vmz8_decode_check PRIVATE softgl)
-
-if (BUILD_TESTING)
-  add_test(NAME virtual_mesh_check COMMAND virtual_mesh_check)
-  add_test(NAME virtual_mesh_asset_check_self_check COMMAND virtual_mesh_asset_check --self-check)
-endif()

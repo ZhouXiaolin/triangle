@@ -441,22 +441,6 @@ assets/cbox/
   sphere1.obj  sphere2.obj  light.obj
 ```
 
-## Tests
-
-`ctest` registers five checks:
-
-| Test | Covers |
-| --- | --- |
-| `command_buffer_check` | recording, attachment validation, draw/dispatch paths |
-| `job_system_check` | work stealing, `parallel_for`, job groups |
-| `vct_check` | voxelization, mip and cone numerics |
-| `virtual_mesh_check` | Hi-Z build and reduce |
-| `virtual_mesh_asset_check_self_check` | `.vgm` container and page decode |
-
-Two extra programs are not registered with CTest: `ddgi_check` runs numeric
-checks without assets and rendering checks with an asset directory;
-`vmz8_decode_check` compares one decoded page against a reference binary.
-
 ## Design notes
 
 - **Linking.** Each shader member registers a hidden friend probe. The

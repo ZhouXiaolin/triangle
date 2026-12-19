@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+
+#include "math.hpp"
 
 #if defined(__AVX2__) && defined(SOFTGL_LANE8)
 #include <immintrin.h>
@@ -426,6 +429,9 @@ struct f {
 };
 
 inline f
+load(float const* p) { return f(backend::load(p)); }
+
+inline f
 pack(float const (&a)[width]) {
   return f(backend::load(a));
 }
@@ -448,6 +454,12 @@ inline u32
 pack_u32(unsigned const (&a)[width]) {
   return u32(backend::load_i(a));
 }
+
+inline f
+i2f(u32 a) { return f(backend::i2f(a.v)); }
+
+inline u32
+f2i(f a) { return u32(backend::f2i(a.v)); }
 
 inline f
 operator+(f a, f b) { return backend::add(a.v, b.v); }
@@ -519,6 +531,12 @@ template<int L>
 inline vec<L>
 mix(vec<L> const& a, vec<L> const& b, f t) { return a + (b - a) * t; }
 
+template<int L>
+inline vec<L>
+mix3(vec<L> const& a, vec<L> const& b, f t) {
+  return mix(a, b, clamp(t, f(0.0f), f(1.0f)));
+}
+
 template<int L> struct vec;
 
 template<>
@@ -561,6 +579,23 @@ struct vec<4> {
 using vec2 = vec<2>;
 using vec3 = vec<3>;
 using vec4 = vec<4>;
+
+inline vec<3>
+v3(::gl::vec3 const& v) {
+  return vec<3>(f(v.x), f(v.y), f(v.z));
+}
+
+inline vec<3>
+mat4_v3(::gl::mat4 const& m, f x, f y, f z) {
+  auto comp = [&](int i) {
+    f s = f(m[0].comp(i)) * x;
+    s += f(m[1].comp(i)) * y;
+    s += f(m[2].comp(i)) * z;
+    s += f(m[3].comp(i));
+    return s;
+  };
+  return vec<3>(comp(0), comp(1), comp(2));
+}
 
 #define GL_LANE_VEC_OP(OP)                                              \
   template<int L>                                                       \
@@ -712,6 +747,145 @@ inline f
 powf(f x, f y) { return exp2f(y * log2f(x)); }
 
 inline f
+sample_lut(f x, float const* lut, unsigned n) {
+  f t = clamp(x, f(0.0f), f(1.0f)) * f(float(n - 1u));
+  alignas(32) float tv[width];
+  t.store(tv);
+  alignas(32) unsigned idx[width];
+  f2i(floorf(t)).store(idx);
+  alignas(32) float r[width];
+  for (int k = 0; k < width; ++k) {
+    unsigned i = idx[k];
+    if (i + 1u >= n)
+      r[k] = lut[n - 1u];
+    else
+      r[k] = lut[i] + (lut[i + 1u] - lut[i]) * (tv[k] - float(i));
+  }
+  return pack(r);
+}
+
+inline float
+sample_lut(float x, float const* lut, unsigned n) {
+  float fx = ::std::clamp(x, 0.0f, 1.0f) * float(n - 1u);
+  unsigned i = unsigned(fx);
+  if (i + 1u >= n)
+    return lut[n - 1u];
+  return lut[i] + (lut[i + 1u] - lut[i]) * (fx - float(i));
+}
+
+inline vec<3>
+bilinear_rgb(float const* buf, unsigned w, unsigned h, f u, f v) {
+  if (w == 0u || h == 0u)
+    return vec<3>(f(0.0f), f(0.0f), f(0.0f));
+  f const fw = f(float(w)), fh = f(float(h));
+  f const wm1 = f(float(w - 1u)), hm1 = f(float(h - 1u));
+  f px = u * fw - f(0.5f);
+  f py = v * fh - f(0.5f);
+  f x0f = floorf(px), y0f = floorf(py);
+  f fx = px - i2f(f2i(x0f));
+  f fy = py - i2f(f2i(y0f));
+  f cx0 = clamp(x0f, f(0.0f), wm1), cx1 = clamp(x0f + f(1.0f), f(0.0f), wm1);
+  f cy0 = clamp(y0f, f(0.0f), hm1), cy1 = clamp(y0f + f(1.0f), f(0.0f), hm1);
+  f q00 = cy0 * fw + cx0, q01 = cy0 * fw + cx1, q10 = cy1 * fw + cx0, q11 = cy1 * fw + cx1;
+  alignas(32) unsigned a[width], b[width], c[width], d[width];
+  f2i(q00).store(a);
+  f2i(q01).store(b);
+  f2i(q10).store(c);
+  f2i(q11).store(d);
+  for (int k = 0; k < width; ++k) {
+    a[k] *= 4u;
+    b[k] *= 4u;
+    c[k] *= 4u;
+    d[k] *= 4u;
+  }
+  alignas(32) float ar[width], ag[width], ab[width], br[width], bg[width], bb[width],
+    cr[width], cg[width], cb[width], dr[width], dg[width], db[width];
+  for (int k = 0; k < width; ++k) {
+    ar[k] = buf[a[k]];
+    ag[k] = buf[a[k] + 1u];
+    ab[k] = buf[a[k] + 2u];
+    br[k] = buf[b[k]];
+    bg[k] = buf[b[k] + 1u];
+    bb[k] = buf[b[k] + 2u];
+    cr[k] = buf[c[k]];
+    cg[k] = buf[c[k] + 1u];
+    cb[k] = buf[c[k] + 2u];
+    dr[k] = buf[d[k]];
+    dg[k] = buf[d[k] + 1u];
+    db[k] = buf[d[k] + 2u];
+  }
+  f tl_x = pack(ar), tl_y = pack(ag), tl_z = pack(ab);
+  f tr_x = pack(br), tr_y = pack(bg), tr_z = pack(bb);
+  f bl_x = pack(cr), bl_y = pack(cg), bl_z = pack(cb);
+  f br_x = pack(dr), br_y = pack(dg), br_z = pack(db);
+  f top_x = tl_x + (tr_x - tl_x) * fx;
+  f top_y = tl_y + (tr_y - tl_y) * fx;
+  f top_z = tl_z + (tr_z - tl_z) * fx;
+  f bot_x = bl_x + (br_x - bl_x) * fx;
+  f bot_y = bl_y + (br_y - bl_y) * fx;
+  f bot_z = bl_z + (br_z - bl_z) * fx;
+  return vec<3>(top_x + (bot_x - top_x) * fy, top_y + (bot_y - top_y) * fy,
+                top_z + (bot_z - top_z) * fy);
+}
+
+template<typename T, typename At>
+inline T
+bilinear_clamped(At const& at, unsigned w, unsigned h, float u, float v, T const& fallback) {
+  if (w == 0u || h == 0u)
+    return fallback;
+  float px = u * float(w) - 0.5f;
+  float py = v * float(h) - 0.5f;
+  int x0 = static_cast<int>(::std::floor(px));
+  int y0 = static_cast<int>(::std::floor(py));
+  float fx = px - static_cast<float>(x0);
+  float fy = py - static_cast<float>(y0);
+  T tl = at(x0, y0), tr = at(x0 + 1, y0);
+  T top = tl + (tr - tl) * fx;
+  T bl = at(x0, y0 + 1), br = at(x0 + 1, y0 + 1);
+  T bot = bl + (br - bl) * fx;
+  return top + (bot - top) * fy;
+}
+
+inline float
+ign(float px, float py) {
+  float d = px * 0.06711056f + py * 0.00583715f;
+  float t = d - ::std::floor(d);
+  float g = 52.9829189f * t;
+  return g - ::std::floor(g);
+}
+
+inline f
+ign(f px, f py) {
+  f d = px * f(0.06711056f) + py * f(0.00583715f);
+  d = d - floorf(d);
+  f g = d * f(52.9829189f);
+  return g - floorf(g);
+}
+
+inline float const* gamma_22_tab() {
+  constexpr unsigned kN = 4096u;
+  static std::array<float, kN + 1u> const lut = [] {
+    std::array<float, kN + 1u> t{};
+    for (unsigned i = 0; i <= kN; ++i)
+      t[i] = ::std::pow(float(i) / float(kN), 1.0f / 2.2f);
+    return t;
+  }();
+  return lut.data();
+}
+
+inline float
+gamma_22(float x) {
+  constexpr unsigned kN = 4096u;
+  float const* const lut = gamma_22_tab();
+  float fx = (::std::clamp(x, 0.0f, 1.0f)) * float(kN);
+  if (fx >= float(kN))
+    return lut[kN];
+  unsigned i = unsigned(fx);
+  float const fr = fx - float(i);
+  return lut[i] + (lut[i + 1u] - lut[i]) * fr;
+}
+
+inline f
 atan_poly(f z) {
   f t = z * z;
   f p = f(-0.0040540580f);
@@ -755,6 +929,14 @@ acosf(f x) {
 inline f
 smoothstepf(f x) {
   f t = clamp(x, f(0.0f), f(1.0f));
+  return t * t * (f(3.0f) - f(2.0f) * t);
+}
+
+inline f
+smoothstep(float e0, float e1, f x) {
+  f const lo = f(e0);
+  f const hi = f(e1);
+  f t = select(ltf(x, lo), f(0.0f), select(gtf(x, hi), f(1.0f), (x - lo) / (hi - lo)));
   return t * t * (f(3.0f) - f(2.0f) * t);
 }
 

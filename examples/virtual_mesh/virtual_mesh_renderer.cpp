@@ -399,7 +399,7 @@ struct Renderer::Impl {
   int mode = 0;
   float lod_threshold = 1.0f;
   unsigned pool_pages_hint = 0xFFFFFFFFu;
-  unsigned page_budget = 64u;
+  unsigned page_budget = 512u;
   bool use_hiz_enabled = true;
   bool shadow_enabled = true;
 
@@ -424,6 +424,7 @@ struct Renderer::Impl {
   bool shadow_valid = false;
   bool shadow_pending = false;
   bool shadow_vp_dirty = true;
+  std::size_t shadow_vis_hash = 0;
   float inv_shadow_size = 1.0f / 1024.0f;
   float shadow_proj_scale = 1000.0f;
 
@@ -499,6 +500,7 @@ struct Renderer::Impl {
   ::gl::ComputePipeline<VmTileClassifyProgram> classify_pipe{VmTileClassifyProgram{}};
   ::gl::ComputePipeline<HiZBaseProgram> hiz_base_pipe{HiZBaseProgram{}};
   ::gl::ComputePipeline<HiZReduceProgram> hiz_reduce_pipe{HiZReduceProgram{}};
+  ::gl::ComputePipeline<VmGtaoDepthPrepProgram> gtao_prep_pipe{VmGtaoDepthPrepProgram{}};
   ::gl::ComputePipeline<VmGtaoComputeProgram> gtao_compute_pipe{VmGtaoComputeProgram{}};
   ::gl::ComputePipeline<VmGtaoBlurProgram> gtao_blur_pipe{VmGtaoBlurProgram{}};
   ::gl::ComputePipeline<VmVolMarchProgram> vol_pipe{VmVolMarchProgram{}};
@@ -518,6 +520,7 @@ struct Renderer::Impl {
   ::gl::DescriptorSet<HiZBaseProgram> hiz_base_set;
   ::gl::DescriptorSet<HiZReduceProgram> hiz_reduce_set;
   ::gl::DescriptorSet<VmTileClassifyProgram> classify_set;
+  ::gl::DescriptorSet<VmGtaoDepthPrepProgram> gtao_prep_set;
   ::gl::DescriptorSet<VmGtaoComputeProgram> gtao_set;
   ::gl::DescriptorSet<VmGtaoBlurProgram> gtao_blur_h_set;
   ::gl::DescriptorSet<VmGtaoBlurProgram> gtao_blur_v_set;
@@ -649,10 +652,12 @@ struct Renderer::Impl {
     classify_set.set_buffer("vis_buf", &vis_buf_ptr);
     classify_set.set_buffer("tile_list", &tile_list_ptr);
     classify_set.set_buffer("tile_args", &tile_args_ptr);
+    gtao_prep_set.set_uniform("u", &u0);
+    gtao_prep_set.set_buffer("depth_buf", &depth_ro_ptr);
+    gtao_prep_set.set_buffer("z_out", &z_half_ptr);
     gtao_set.set_uniform("u", &u0);
-    gtao_set.set_buffer("depth_buf", &depth_ro_ptr);
+    gtao_set.set_buffer("z_in", &z_ro_ptr);
     gtao_set.set_buffer("ao_out", &ao_a_ptr);
-    gtao_set.set_buffer("z_out", &z_half_ptr);
     gtao_blur_h_set.set_uniform("u", &u0);
     gtao_blur_h_set.set_buffer("ao_in", &gtao_ro_ptr);
     gtao_blur_h_set.set_buffer("z_in", &z_ro_ptr);
@@ -1111,8 +1116,6 @@ struct Renderer::Impl {
     for (auto& a : assets)
       ev_after += a->pool.total_evictions;
     ev = ev_after - ev_before;
-    if (inst || ev)
-      shadow_pending = true;
   }
 
   void cull_clusters(AssetRuntime& a, Visibility& v, unsigned warmup) {
@@ -1183,6 +1186,7 @@ struct Renderer::Impl {
 
   void run_post_chain(unsigned char (*bgra)[4], ::gl::DepthView const& depth_view) {
     if (mode == 0) {
+      compute_pass(gtao_prep_pipe, gtao_prep_set, half_w, half_h);
       compute_pass(gtao_compute_pipe, gtao_set, half_w, half_h);
       compute_pass(gtao_blur_pipe, gtao_blur_h_set, half_w, half_h, "dir", 0u);
       compute_pass(gtao_blur_pipe, gtao_blur_v_set, half_w, half_h, "dir", 1u);
@@ -1307,21 +1311,23 @@ struct Renderer::Impl {
     }
     update_instance_matrices(shadow_vp_now);
 
-    bool const shadow_chain =
-        mode == 0 && !assets.empty() && shadow_enabled && (!shadow_valid || shadow_pending);
+    bool const shadow_ok = mode == 0 && !assets.empty() && shadow_enabled;
+    bool const shadow_redraw = shadow_ok && (!shadow_valid || shadow_pending);
+    bool const shadow_probe = !shadow_redraw && shadow_ok &&
+        (inst_pages != 0u || ev_pages != 0u);
     bool const prev_hiz_ready = use_hiz_enabled && hiz_valid && !teleported;
     bool const cam_active = cam_hold != 0u;
     bool const hold_active = tri_hiz_hold != 0u;
     bool const tri_hiz_on = prev_hiz_ready && !hold_active;
     bool const phase2_now =
         prev_hiz_ready && (cam_active || inst_pages != 0u || ev_pages != 0u);
-    unsigned base_flags = 128u;
+    unsigned base_flags = 0;
     if (culling & 1u) base_flags |= 1u;
     if (culling & 2u) base_flags |= 2u;
     if (use_hiz_enabled) base_flags |= 16u;
     if (prev_hiz_ready) base_flags |= 32u;
     if (cam_active) base_flags |= 64u;
-    if (phase2_now) base_flags |= 512u;
+    if (!phase2_now) base_flags |= 128u;
     if (tri_hiz_on) base_flags |= 2048u;
     fill_uniforms(base_flags);
 
@@ -1371,12 +1377,26 @@ struct Renderer::Impl {
           redo = true;
         }
       };
-      if (shadow_chain) {
+      bool shadow_draw = false;
+      if (shadow_redraw || shadow_probe) {
         cull_until_fits(&AssetRuntime::shadow, shadow_vis_pipe_cap, shadow_vis_pipe, false);
+        std::size_t h = 0;
+        for (auto& a : assets) {
+          unsigned const n = ::std::min(a->shadow.ctrl.total_vis_clusters,
+                                        unsigned(a->shadow.visible.size()));
+          for (unsigned i = 0; i < n; ++i) {
+            vm_visible_cluster const& e = a->shadow.visible[i];
+            h += std::size_t(e.cluster_id) * 0x9E3779B97F4A7C15ull +
+                 std::size_t(e.global_inst_and_vert & 0x3FFFu) * 0xC2B2AE3D27D4EB4Full;
+          }
+        }
+        shadow_draw = shadow_redraw || h != shadow_vis_hash;
+        shadow_vis_hash = h;
+      }
+      if (shadow_draw)
         draw_visible({}, {kShadowMapSize, kShadowMapSize, shadow_depth.data()},
                      ::gl::LoadOp::Clear, shadow_vis_pipe, &AssetRuntime::shadow_vis_set,
                      &AssetRuntime::shadow);
-      }
       cull_until_fits(&AssetRuntime::main, vis_pipe_cap, vis_pipe, false);
       draw_visible(vis, z, ::gl::LoadOp::Clear, vis_pipe, &AssetRuntime::vis_set,
                    &AssetRuntime::main);
@@ -1411,7 +1431,7 @@ struct Renderer::Impl {
       hiz_view = cur_view;
       hiz_proj = cur_proj;
     }
-    if (shadow_chain) {
+    if (shadow_redraw) {
       shadow_valid = true;
       shadow_pending = false;
     }
